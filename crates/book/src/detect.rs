@@ -801,6 +801,10 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
                 while h.top < h.bottom && title_row(g, &h) {
                     h.top += 1;
                 }
+                // the columns of the headings themselves may differ from those under a title
+                if h.top > r && spans(g, h.top).iter().any(|s| s.0 <= h.c1 && s.1 > h.c2) {
+                    continue;
+                }
                 let blocked = |r: u32| {
                     open.iter().any(|o| {
                         o.head.c1 <= h.c2
