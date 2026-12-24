@@ -405,11 +405,17 @@ impl Mask {
 pub fn amount_column(c: &model::Column) -> bool {
     c.kind == Kind::Num || amounts(&c.cells)
 }
-/// Amounts are the number columns that have decimals somewhere.
+/// Amounts are the number columns with decimals; one slipped point does not make them so.
 pub fn amounts<'a>(cells: impl IntoIterator<Item = &'a Value>) -> bool {
-    cells
-        .into_iter()
-        .any(|v| matches!(v, Value::Num(x) if x.fract() != 0.0))
+    let (mut all, mut with) = (0, 0);
+    for v in cells {
+        match v {
+            Value::Num(x) if x.fract() != 0.0 => (all, with) = (all + 1, with + 1),
+            Value::Num(_) | Value::Int(_) => all += 1,
+            _ => {}
+        }
+    }
+    with * 50 > all
 }
 
 #[cfg(test)]
