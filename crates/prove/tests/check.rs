@@ -235,3 +235,15 @@ fn crossed_keys() {
     );
     assert_eq!(wrong.len(), 3, "{wrong:?}");
 }
+/// Right on 95 of 100, and one too little on all the others: a rule nearby, not slips of people.
+#[test]
+fn the_same_step_again_and_again() {
+    let w = world("step");
+    let q = RIGHT.replace(
+        "amt \"",
+        "amt - (CAST(substr(no, 3) AS INTEGER) % 25 = 3) \"",
+    );
+    let p = run(&w, TOML, &q).unwrap();
+    assert!(p.text.contains("workbook = SELECT +1"), "{}", p.text);
+    assert_eq!(say(&p, "AMOUNT"), Say::NotSure);
+}

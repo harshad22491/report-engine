@@ -621,7 +621,19 @@ pub fn check(
                     if !settled {
                         notes.push(t);
                     } else if t.lines().any(|l| l.starts_with("  ->") && !slipped(l)) {
-                        c.why = "but its differences have something in common, see below: is another rule nearer?".into();
+                        // the same step again and again is never a slip of the hand
+                        let step = t.lines().any(|l| {
+                            l.contains(" times ")
+                                && (l.contains("workbook = SELECT") || l.contains("days later"))
+                                && !slipped(l)
+                        });
+                        c.why = if step {
+                            c.say = Say::NotSure;
+                            "the differences are the same step again and again: another rule is nearer"
+                        } else {
+                            "but its differences have something in common, see below: is another rule nearer?"
+                        }
+                        .into();
                         notes.push(t);
                     }
                 }

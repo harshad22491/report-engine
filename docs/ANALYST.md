@@ -3,7 +3,7 @@ The automatic finder (`crates/find`) sets a company up without help. The second 
 
 ## What proves a rule
 - The latest quarter of each report's dates (at least one; every fourth line when a report has no dates) is kept aside. `open` leaves those lines out of everything it writes; `prove` gives a percentage for them and no example. The database itself is not cut: it holds the later dates too, as it will in daily use.
-- A `sql` column is accepted when it is right on 95% of the lines kept aside and 85% of the open ones, clearly beats shuffled lines, and the SELECT names no single lines. Rows are accepted when 95% are found and at most 5% are extra on the kept dates, and one day asked alone gives the same as that day within the whole period.
+- A `sql` column is accepted when it is right on 95% of the lines kept aside (one slip is allowed among 8 lines, two among 20) and 85% of the open ones, clearly beats shuffled lines, its misses are not the same step again and again, and the SELECT names no single lines and copies no list from the workbook. Rows are accepted when 95% are found and at most 5% are extra on the kept dates, and one day asked alone gives the same as that day within the whole period.
 - Asking again and again wears the kept dates out. `prove` counts versions and says so after 15.
 - This stops an honest analyst from fooling itself. It is no lock: whoever runs commands on this PC could open the workbooks. The work folder's settings tell Claude Code not to read them, and the skill says so.
 
