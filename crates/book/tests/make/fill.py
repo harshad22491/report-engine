@@ -11,6 +11,7 @@ import copy
 import datetime as dt
 import glob
 import json
+import multiprocessing
 import os
 import re
 import subprocess
@@ -193,8 +194,9 @@ def check(path, old, name, new, n):
         return f"openpyxl: {e!r}", None
     try:
         # the copy keeps the name of the book, which may say the year
-        os.makedirs(f"{out}/as", exist_ok=True)
-        as_name = f"{out}/as/{base}.xlsx"
+        where = f"{out}/as/{n}{name}"
+        os.makedirs(where, exist_ok=True)
+        as_name = f"{where}/{base}.xlsx"
         with open(to, "rb") as a, open(as_name, "wb") as b:
             b.write(a.read())
         after = regions(as_name)
@@ -267,14 +269,17 @@ def check(path, old, name, new, n):
     return None, to
 
 
-results = []
-for path in sorted(glob.glob(f"{folder}/*.xlsx")):
-    if os.path.basename(path).startswith("~"):
-        continue
+def book(path):
+    got = []
     for n, region in enumerate(regions(path)):
         for name, new in plans(region):
             why, to = check(path, region, name, new, n)
-            results.append((os.path.basename(path), region["id"], name, why, to, path))
+            got.append((os.path.basename(path), region["id"], name, why, to, path))
+    return got
+
+
+with multiprocessing.Pool(3) as pool:
+    results = [r for g in pool.map(book, sorted(glob.glob(f"{folder}/*.xlsx")), 4) for r in g]
 
 # LibreOffice: every copy opens, and no formula turns into an error
 made = [r for r in results if r[4]]

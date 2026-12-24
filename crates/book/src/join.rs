@@ -706,7 +706,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
     f.rows = rows;
     f.keys = keys;
 }
-fn section_date(v: &Value, ctx: &Ctx) -> Option<NaiveDate> {
+pub(crate) fn section_date(v: &Value, ctx: &Ctx) -> Option<NaiveDate> {
     if let Some(d) = v.as_date() {
         return Some(d);
     }

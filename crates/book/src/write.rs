@@ -1,6 +1,6 @@
 //! Puts records into a copy of a workbook, in place: everything that is not touched stays as it was.
 use crate::cross::{heading, show};
-use crate::detect::Table;
+use crate::detect::{Line, Table};
 use crate::grid::{follow, formula_of, prefix_of, CellX, SheetX, Shift};
 use crate::join::{self, align, Family, Flat, Period};
 use crate::pack::{relation, rels_name, with_attr, Pack};
@@ -184,18 +184,20 @@ fn step<'r>(
     match to {
         Some(i) => {
             job.samples = samples(&books[0], &places, i);
-            let sections = places[i]
-                .flat
-                .table
-                .body
-                .iter()
-                .any(|l| l.section.is_some())
-                || (kind.is_none() && places.len() > 1 && crossed.is_none());
-            if sections {
-                return Err(
-                    "This list is cut into parts by label rows; adding to it is not supported yet."
-                        .into(),
-                );
+            if places[i].flat.cross.is_none() {
+                if let Some(k) = label_field(&places, region, i) {
+                    // the parts under one label row each; one label at a time
+                    let label = mine[0]
+                        .cells
+                        .get(k)
+                        .map(|c| c.value.clone())
+                        .unwrap_or_default();
+                    let is = |r: &&Record| r.cells.get(k).is_some_and(|c| c.value == label);
+                    let (now, later): (Vec<&Record>, Vec<&Record>) =
+                        mine.iter().partition(|r| is(r));
+                    job.section(&places, i, &label, &now)?;
+                    return Ok((job.finish()?, later.into_iter().chain(rest).collect()));
+                }
             }
             if places[i].flat.cross.is_some() {
                 if job.cross(&places[i], region, &mine)? {
@@ -226,6 +228,38 @@ fn step<'r>(
             Ok((job.finish()?, new.to_vec()))
         }
     }
+}
+/// The values of new records by column.
+fn values(p: &Place, new: &[&Record]) -> Vec<Vec<(u32, Value)>> {
+    new.iter()
+        .map(|r| {
+            p.fields
+                .iter()
+                .zip(&r.cells)
+                .filter_map(|(f, c)| {
+                    let h = &p.flat.fields[(*f)?];
+                    (!h.derived).then(|| (h.c, c.value.clone()))
+                })
+                .collect()
+        })
+        .collect()
+}
+/// The field that says under which label row a record stands, when the list is cut into parts.
+fn label_field(places: &[Place], region: &Region, i: usize) -> Option<usize> {
+    let on: Vec<&Place> = places
+        .iter()
+        .filter(|p| p.flat.sheet == places[i].flat.sheet)
+        .collect();
+    let cut = on
+        .iter()
+        .any(|p| p.flat.table.body.iter().any(|l| l.section.is_some()));
+    if !cut && on.len() < 2 {
+        return None;
+    }
+    // the label comes before the period of the sheet
+    region.fields.iter().position(|f| {
+        f.derived && (f.heading.starts_with("Section") || f.heading.starts_with("Date"))
+    })
 }
 fn samples(book: &Book, places: &[Place], i: usize) -> BTreeMap<u32, Value> {
     let mut out = BTreeMap::new();
@@ -445,22 +479,363 @@ impl Job<'_> {
 
     // ------------------------------------------------------------ lists
     fn list(&mut self, p: &Place, new: &[&Record]) -> Result<(), String> {
-        let rows: Vec<Vec<(u32, Value)>> = new
-            .iter()
-            .map(|r| {
-                p.fields
-                    .iter()
-                    .zip(&r.cells)
-                    .filter_map(|(f, c)| {
-                        let h = &p.flat.fields[(*f)?];
-                        (!h.derived).then(|| (h.c, c.value.clone()))
-                    })
-                    .collect()
-            })
-            .collect();
+        let rows = values(p, new);
         let i = p.flat.sheet;
         let mut s = self.open(i)?;
         self.append(p.flat, &mut s, &rows, &|_| false)?;
+        self.close(i, s);
+        Ok(())
+    }
+
+    /// Adds records under their label row; a new label gets a copy of the last part.
+    fn section(
+        &mut self,
+        places: &[Place],
+        home: usize,
+        label: &Value,
+        new: &[&Record],
+    ) -> Result<(), String> {
+        let i = places[home].flat.sheet;
+        // every part of the sheet: its place, label and records
+        struct Part<'p, 'f> {
+            place: &'p Place<'f>,
+            label: Value,
+            body: Vec<Line>,
+        }
+        let mut parts: Vec<Part> = vec![];
+        for p in places.iter().filter(|p| p.flat.sheet == i) {
+            let titled = !p.flat.table.body.iter().any(|l| l.section.is_some());
+            for l in &p.flat.table.body {
+                let label = if titled {
+                    let title = p
+                        .flat
+                        .table
+                        .titles
+                        .first()
+                        .map(Value::text)
+                        .unwrap_or_default();
+                    p.flat
+                        .title
+                        .as_ref()
+                        .and_then(|w| w.full())
+                        .map_or(title, Value::Date)
+                } else {
+                    let v = l.section.clone().unwrap_or_default();
+                    join::section_date(&v, &p.flat.ctx).map_or(v, Value::Date)
+                };
+                match parts.last_mut() {
+                    Some(q) if std::ptr::eq(q.place, p) && q.label == label => {
+                        q.body.push(l.clone())
+                    }
+                    _ => parts.push(Part {
+                        place: p,
+                        label,
+                        body: vec![l.clone()],
+                    }),
+                }
+            }
+        }
+        parts.sort_by_key(|p| p.body[0].r);
+        let same = |a: &Value, b: &Value| {
+            a == b || (!a.is_blank() && text::norm(&show(a)) == text::norm(&show(b)))
+        };
+        let mut s = self.open(i)?;
+        if let Some(p) = parts.iter().rfind(|p| same(&p.label, label)) {
+            let mut flat = p.place.flat.clone();
+            flat.table.body = p.body.clone();
+            self.append(&flat, &mut s, &values(p.place, new), &|_| false)?;
+            self.close(i, s);
+            return Ok(());
+        }
+        let last = parts.last().ok_or("This list has no part to copy.")?;
+        let t = &last.place.flat.table;
+        let sheet = &self.book.sheets[i];
+        let (c1, c2) = ends(t).ok_or("The list has no columns.")?;
+        let used = |r: u32| {
+            (c1..=c2).any(|c| {
+                sheet
+                    .get(r, c)
+                    .is_some_and(|x| !x.value.is_blank() || x.formula.is_some())
+            })
+        };
+        let all: Vec<&Table> = places
+            .iter()
+            .filter(|p| p.flat.sheet == i)
+            .map(|p| &p.flat.table)
+            .collect();
+        let is_total = |r: u32| all.iter().any(|t| t.totals.contains(&r));
+        let totals_after = |p: &Part| {
+            (p.body[p.body.len() - 1].r + 1..)
+                .take_while(|r| is_total(*r))
+                .count() as u32
+        };
+        let first = last.body[0].r;
+        let end = last.body[last.body.len() - 1].r;
+        let k = parts[..parts.len() - 1]
+            .iter()
+            .map(totals_after)
+            .min()
+            .unwrap_or(1)
+            .min(totals_after(last));
+        let floor = parts.len().checked_sub(2).map(|q| {
+            let q = &parts[q];
+            q.body[q.body.len() - 1].r + totals_after(q)
+        });
+        // up to the label row, with the headings repeated under it
+        let mut start = first;
+        let limit = floor
+            .map(|f| f + 1)
+            .or(t
+                .body
+                .first()
+                .filter(|l| l.section.is_some())
+                .and(t.head)
+                .map(|h| h.1 + 1))
+            .unwrap_or(0);
+        while start > limit && used(start - 1) {
+            start -= 1;
+        }
+        if start == first {
+            return Err("The label rows of this list are not where they were expected, so nothing was added.".into());
+        }
+        let gap = floor.map_or(0, |f| start.saturating_sub(f + 1)).min(5);
+        let block_end = end + k;
+        let n = new.len() as u32;
+        let size = (first - start) + n + k;
+        let more = sheet.rows.iter().any(|r| r.r > block_end && used(r.r));
+        let sh = Shift {
+            sheet: self.head.sheets[i].0.clone(),
+            columns: false,
+            at: block_end + 1,
+            n: if more { (gap + size) as i64 } else { 0 },
+            grow: gap + size,
+            first: parts[0].body[0].r,
+            lo: 0,
+            hi: 16_383,
+        };
+        self.shift(i, &mut s, &sh);
+        let to = block_end + 1 + gap;
+        let by = to as i64 - start as i64;
+        // from the old part to the new one: the records have another number of rows
+        let map = |r: u32| -> u32 {
+            if r <= first {
+                (r as i64 + by) as u32
+            } else if r >= end && r <= block_end {
+                (r as i64 + by) as u32 + n - 1 - (end - first)
+            } else {
+                r
+            }
+        };
+        let moved = |f: &str| {
+            formula::map_refs(f, |prefix, a, b| {
+                let go = |mut e: formula::End| {
+                    if let Some((r, fixed)) = e
+                        .row
+                        .filter(|r| prefix.is_empty() && r.0 >= start && r.0 <= block_end)
+                    {
+                        e.row = Some((map(r), fixed));
+                    }
+                    e
+                };
+                let mut z = b.map(go);
+                if let (Some(b), Some(z)) = (b, &mut z) {
+                    if b.row.is_some_and(|r| r.0 == end) && prefix.is_empty() {
+                        z.row = b.row.map(|r| ((first as i64 + by) as u32 + n - 1, r.1));
+                    }
+                }
+                Some((go(a), z))
+            })
+        };
+        let old_rows: Vec<u32> = (start..first).chain(end + 1..=block_end).collect();
+        for r in old_rows {
+            let Some(row) = s.rows.get(&r).cloned() else {
+                continue;
+            };
+            let q = if r < first {
+                (r as i64 + by) as u32
+            } else {
+                (first as i64 + by) as u32 + n + (r - end - 1)
+            };
+            s.row(q).attrs = drop_hidden(&row.attrs);
+            for (c, mut x) in row.cells {
+                if x.has_formula() {
+                    let f = sheet
+                        .get(r, c)
+                        .and_then(|x| x.formula.as_ref())
+                        .map_or(String::new(), |f| f.to_string());
+                    x = CellX {
+                        attrs: style_attr(x.style().unwrap_or(0)),
+                        inner: format!("<f>{}</f>", escape(&moved(&f))),
+                    };
+                } else if r > end
+                    && !matches!(sheet.get(r, c).map(|x| &x.value), Some(Value::Text(_)))
+                {
+                    // a total typed as a number: the sum of the new records
+                    let field = last
+                        .place
+                        .flat
+                        .fields
+                        .iter()
+                        .position(|h| !h.derived && h.c == c);
+                    let k =
+                        field.and_then(|f| last.place.fields.iter().position(|x| *x == Some(f)));
+                    let sum: Option<f64> = k.and_then(|k| {
+                        new.iter()
+                            .filter_map(|r| r.cells.get(k))
+                            .filter(|c| !c.value.is_blank())
+                            .map(|c| c.value.as_f64())
+                            .sum()
+                    });
+                    let style = x.style().unwrap_or(0);
+                    if !x.is_empty() {
+                        x = self.cell(
+                            &sum.map_or(Value::Null, |v| Value::Num((v * 1e6).round() / 1e6)),
+                            style,
+                            None,
+                        );
+                    }
+                }
+                s.put(q, c, x);
+            }
+        }
+        // the label itself
+        let was = &last.label;
+        for r in start..first {
+            for raw in sheet
+                .index
+                .get(&r)
+                .iter()
+                .flat_map(|k| &sheet.rows[**k].cells)
+            {
+                let new = match (&raw.value, was, label) {
+                    (Value::Date(d), Value::Date(o), Value::Date(_)) if d == o => {
+                        Some(label.clone())
+                    }
+                    (Value::DateTime(d), Value::Date(o), Value::Date(_)) if d.date() == *o => {
+                        Some(label.clone())
+                    }
+                    (Value::Text(t), Value::Date(o), Value::Date(d)) => {
+                        rename(t, *o, *d, Period::Day, false).map(Value::text)
+                    }
+                    (Value::Text(t), Value::Text(o), l) if t.contains(&**o) => {
+                        Some(Value::text(t.replacen(&**o, &show(l), 1)))
+                    }
+                    _ => None,
+                };
+                if let Some(v) = new {
+                    let x = self.cell(&v, raw.style, None);
+                    s.put((r as i64 + by) as u32, raw.c, x);
+                }
+            }
+        }
+        let merges: Vec<[u32; 4]> = s
+            .merges()
+            .into_iter()
+            .filter(|m| m[0] >= start && m[2] < first)
+            .map(|m| {
+                [
+                    (m[0] as i64 + by) as u32,
+                    m[1],
+                    (m[2] as i64 + by) as u32,
+                    m[3],
+                ]
+            })
+            .collect();
+        s.add_merges(&merges);
+        // the records, after the pattern of the last one
+        let model = s.rows.get(&end).cloned().unwrap_or_default();
+        let recent: Vec<u32> = parts
+            .iter()
+            .rev()
+            .flat_map(|p| p.body.iter().rev())
+            .take(30)
+            .map(|l| l.r)
+            .collect();
+        let serial = serial_columns(
+            sheet,
+            &Table {
+                body: last.body.clone(),
+                ..t.clone()
+            },
+        );
+        for (k, cells) in values(last.place, new).into_iter().enumerate() {
+            let r = (first as i64 + by) as u32 + k as u32;
+            s.row(r).attrs = drop_hidden(&model.attrs);
+            for c in c1..=c2 {
+                let style = model.cells.get(&c).and_then(|x| x.style()).unwrap_or(0);
+                let v = cells
+                    .iter()
+                    .find(|v| v.0 == c)
+                    .map(|v| v.1.clone())
+                    .unwrap_or_default();
+                if let Some((f, r0)) = column_formula(sheet, &recent, c) {
+                    s.put(
+                        r,
+                        c,
+                        CellX {
+                            attrs: style_attr(style),
+                            inner: format!(
+                                "<f>{}</f>",
+                                escape(&formula::shift(&f, r as i64 - r0 as i64, 0))
+                            ),
+                        },
+                    );
+                    if !v.is_blank() {
+                        self.cached(&mut s, r, c, &v);
+                    }
+                    continue;
+                }
+                let v = if v.is_blank() && serial.contains(&c) {
+                    Value::Int(k as i64 + 1)
+                } else {
+                    v
+                };
+                let sample = recent
+                    .iter()
+                    .filter_map(|q| sheet.get(*q, c))
+                    .map(|x| &x.value)
+                    .find(|v| !v.is_blank())
+                    .cloned();
+                if v.is_blank() && style == 0 {
+                    continue;
+                }
+                let x = self.cell(&v, style, sample.as_ref());
+                s.put(r, c, x);
+            }
+        }
+        // a grand total that names the parts one by one: `D9+D17` gets `+D25`
+        if k > 0 {
+            let old_total = end + 1;
+            let new_total = to + (first - start) + n;
+            let from = to + size;
+            let mut fixed = vec![];
+            for (r, row) in s.rows.range(from..) {
+                for (c, x) in &row.cells {
+                    let Some(f) = formula_of(&x.inner) else {
+                        continue;
+                    };
+                    let own = formula::a1(old_total, *c);
+                    let names = formula::parts(&f.text).iter().any(|p| matches!(p, formula::Part::Ref("", a, None) if a.row.map(|r| r.0) == Some(old_total) && a.col.map(|v| v.0) == Some(*c)));
+                    if names && f.text.ends_with(&own) && !f.text.contains(['*', '/', '(']) {
+                        fixed.push((
+                            *r,
+                            *c,
+                            format!(
+                                "{}<f>{}+{}</f>",
+                                &x.inner[..f.at.0],
+                                escape(&f.text),
+                                formula::a1(new_total, *c)
+                            ),
+                        ));
+                    }
+                }
+            }
+            for (r, c, inner) in fixed {
+                if let Some(x) = s.row(r).cells.get_mut(&c) {
+                    x.inner = inner;
+                }
+            }
+        }
         self.close(i, s);
         Ok(())
     }

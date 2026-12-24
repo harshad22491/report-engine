@@ -333,6 +333,23 @@ fn spans(g: &Grid, r: u32) -> Vec<(u32, u32)> {
             .filter(|(_, n)| **n >= need && next.len() >= 2)
             .map(|(c, _)| *c),
     );
+    // a second heading line that fills the space between the names of this one
+    let (lo, hi) = (
+        own.iter().min().copied().unwrap_or(0),
+        own.iter().max().copied().unwrap_or(0),
+    );
+    let l = look(g, r + 1, lo, hi);
+    if l.data == 0 && l.labels >= 4 && l.labels > own.len() / 2 {
+        if let Some(k) = g.sheet.index.get(&(r + 1)) {
+            let cells = &g.sheet.rows[*k].cells;
+            has.extend(
+                cells
+                    .iter()
+                    .filter(|x| x.c > lo && x.c < hi && !x.value.is_blank())
+                    .map(|x| x.c),
+            );
+        }
+    }
     has.sort_unstable();
     has.dedup();
     let mut out: Vec<(u32, u32)> = vec![];
@@ -944,6 +961,19 @@ fn clean_label(v: &Value) -> Value {
     }
 }
 
+/// Position of the first column of a run of days, when the headings hold one.
+fn days_from(cols: &[Col]) -> Option<usize> {
+    let day = |v: &Value| match v {
+        Value::Date(_) | Value::DateTime(_) => true,
+        Value::Int(n) => (1..=31).contains(n),
+        Value::Text(t) => text::readings(t).iter().any(|w| w.d.is_some()),
+        _ => false,
+    };
+    let at: Vec<usize> = (0..cols.len())
+        .filter(|j| cols[*j].levels.iter().any(day))
+        .collect();
+    (at.len() >= 5 && at[0] > 0 && at[at.len() - 1] - at[0] < at.len() + 4).then(|| at[0])
+}
 fn clean(g: &Grid, o: &Open) -> Table {
     let mut cols = columns(g, &o.head);
     let mut t = Table {
@@ -986,6 +1016,7 @@ enum Kind {
 fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kind> {
     let w = cols.len();
     let n = rows.len();
+    let lead = days_from(cols);
     // what stands in the cells: typed by hand, by formula, or nothing
     let mut typed = vec![false; n * w];
     let mut full = vec![false; n * w];
@@ -1033,8 +1064,19 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
             Some(Kind::Other)
         } else if count == 1 && w >= 3 {
             let x = one.map(|x| x.value.clone()).unwrap_or_default();
+            let plain = |c: &Col| {
+                g.sheet.get(*r, c.c).is_some_and(|x| !x.value.is_blank())
+                    && g.area(*r, c.c).is_none()
+                    && g.sheet
+                        .get(*r, c.c)
+                        .and_then(|x| g.styles.get(x.style as usize))
+                        .is_none_or(|s| !s.bold && s.fill == 0)
+            };
             if said > 0 {
                 Some(Kind::Total)
+            } else if lead.is_some_and(|n| cols[..n].iter().any(plain)) {
+                // a worker without a figure so far
+                None
             } else if label(&x) || matches!(class(&x), Class::Date) {
                 Some(Kind::Label(clean_label(&x)))
             } else {
@@ -1157,12 +1199,15 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
             rec = filled > 0;
         }
         // a new worker or order: named, with most days still blank
+        let lead_keys = |j: &&usize| lead.is_none_or(|n| **j < n);
         let named = keys
             .iter()
+            .filter(lead_keys)
             .filter(|j| matches!(main[**j], Class::Text | Class::Date))
             .count();
         let said = keys
             .iter()
+            .filter(lead_keys)
             .filter(|j| {
                 matches!(main[**j], Class::Text | Class::Date)
                     && full[i * w + **j]
@@ -1173,9 +1218,11 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
             && !gap
             && !after_total
             && named > 0
-            && said == named
-            && filled >= 2
-            && usual > named * 3
+            && if lead.is_some() {
+                said * 2 >= named
+            } else {
+                said == named && filled >= 2 && usual > named * 3
+            }
         {
             rec = true;
         }
