@@ -2291,7 +2291,7 @@ impl<'c, 'a> Writer<'c, 'a> {
             let k = if let Window::Offset(k) = w { *k } else { 0 };
             let timed = match &date.node {
                 Node::Col { slot, col } => self.timed(fr.slots[*slot].0, *col),
-                Node::Cast(x) => x.ty == Ty::DateTime,
+                Node::Cast(x) if x.ty == Ty::DateTime => true,
                 _ => date.ty == Ty::DateTime,
             };
             let day = if timed { d.day(&x) } else { x.clone() };
