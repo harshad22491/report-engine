@@ -1,0 +1,823 @@
+//! Rules worked out over many rows at once: a frame of rows with the lookups made from them, and the
+//! value of any expression for each. Same meaning as the `eval` crate, column by column for speed.
+use crate::base::*;
+use crate::cell::*;
+use crate::links::{Link, Src};
+use chrono::{Datelike, Duration, NaiveDate};
+use model::*;
+use std::cmp::Ordering;
+
+#[derive(Clone)]
+pub struct Node {
+    pub alias: String,
+    pub table: usize,
+    pub parent: usize,
+    pub join: Option<Join>,
+    pub cost: f32,
+    pub depth: usize,
+    /// Source columns the link used, so that a chain does not go back where it came from.
+    pub link: Option<Link>,
+}
+#[derive(Clone, Default)]
+pub struct Frame {
+    pub n: usize,
+    pub nodes: Vec<Node>,
+    /// Per node, the row each line of the frame stands on.
+    pub rows: Vec<Vec<u32>>,
+    pub day: Vec<Option<NaiveDate>>,
+}
+/// Rows that belong to each line of a frame.
+#[derive(Clone, Default)]
+pub struct Kids {
+    pub start: Vec<u32>,
+    pub frame: Frame,
+}
+impl Kids {
+    pub fn of(&self, i: usize) -> std::ops::Range<usize> {
+        self.start[i] as usize..self.start[i + 1] as usize
+    }
+}
+#[derive(Clone, Default)]
+pub struct Scope {
+    pub frame: Frame,
+    /// For a grouped report: the rows behind each line. The frame then stands on the first of them.
+    pub group: Option<Kids>,
+}
+
+pub fn col(alias: &str, column: &str) -> Expr {
+    Expr::Col {
+        alias: alias.into(),
+        column: column.into(),
+    }
+}
+pub fn call(f: Func, args: Vec<Expr>) -> Expr {
+    Expr::Call { f, args }
+}
+pub fn cmp_pred(l: Expr, op: Op, r: Expr) -> Pred {
+    Pred::Cmp {
+        left: Box::new(l),
+        op,
+        right: Box::new(r),
+    }
+}
+pub fn and(mut v: Vec<Pred>) -> Pred {
+    v.retain(|p| *p != Pred::True);
+    match v.len() {
+        0 => Pred::True,
+        1 => v.pop().unwrap(),
+        _ => Pred::All(v),
+    }
+}
+
+impl Frame {
+    pub fn new(root: &str, table: usize, rows: Vec<u32>, day: Vec<Option<NaiveDate>>) -> Frame {
+        Frame {
+            n: rows.len(),
+            nodes: vec![Node {
+                alias: root.into(),
+                table,
+                parent: 0,
+                join: None,
+                cost: 0.0,
+                depth: 0,
+                link: None,
+            }],
+            rows: vec![rows],
+            day,
+        }
+    }
+    pub fn alias(&self, a: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.alias == a)
+    }
+    fn fresh(&self, db: &Db, table: usize) -> String {
+        let name = &db.raw.tables[table].name;
+        let base: String = name
+            .rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_lowercase();
+        let base = if base.is_empty() || base == "row" || base == "child" {
+            format!("t_{base}")
+        } else {
+            base
+        };
+        let mut a = base.clone();
+        let mut i = 2;
+        while self.alias(&a).is_some() {
+            a = format!("{base}{i}");
+            i += 1;
+        }
+        a
+    }
+    /// Follow a link from `parent`. Returns the new node, or the same one made before.
+    pub fn follow(&mut self, db: &Db, parent: usize, l: &Link) -> usize {
+        let from = self.nodes[parent].alias.clone();
+        let mut on = vec![];
+        let mut filter = vec![];
+        let alias = self.fresh(db, l.to);
+        for (c, s) in &l.on {
+            match s {
+                Src::Col(a) => on.push((
+                    db.name(l.to, *c).to_string(),
+                    col(&from, db.name(l.from, *a)),
+                )),
+                Src::Const(v) => filter.push(cmp_pred(
+                    col(&alias, db.name(l.to, *c)),
+                    Op::Eq,
+                    Expr::Const(v.clone()),
+                )),
+            }
+        }
+        if let Some(i) = self.nodes.iter().position(|n| {
+            n.parent == parent
+                && n.table == l.to
+                && n.join.as_ref().is_some_and(|j| {
+                    j.on == on
+                        && filter.len()
+                            == n.link.as_ref().map_or(0, |k| {
+                                k.on.iter().filter(|x| matches!(x.1, Src::Const(_))).count()
+                            })
+                        && filter
+                            .iter()
+                            .zip(consts(&j.filter))
+                            .all(|(a, b)| const_of(a) == const_of(b))
+                })
+        }) {
+            return i;
+        }
+        let ix = db.multi_index(l.to, &l.on.iter().map(|x| x.0).collect::<Vec<_>>());
+        let base = &self.rows[parent];
+        let parts: Vec<Result<&[Key], Key>> =
+            l.on.iter()
+                .map(|(_, s)| match s {
+                    Src::Col(a) => Ok(&db.col(l.from, *a).keys[..]),
+                    Src::Const(v) => Err(key(v)),
+                })
+                .collect();
+        let rows = base
+            .iter()
+            .map(|r| {
+                if *r == NONE {
+                    return NONE;
+                }
+                let k = joint(parts.iter().map(|p| match p {
+                    Ok(c) => c[*r as usize],
+                    Err(k) => *k,
+                }));
+                if k == BLANK {
+                    NONE
+                } else {
+                    ix.get(k).first().copied().unwrap_or(NONE)
+                }
+            })
+            .collect();
+        let join = Join {
+            alias: alias.clone(),
+            table: db.raw.tables[l.to].name.clone(),
+            on,
+            filter: and(filter),
+            pick: vec![],
+            required: false,
+        };
+        let (cost, depth) = (
+            self.nodes[parent].cost + l.cost + 1.0,
+            self.nodes[parent].depth + 1,
+        );
+        self.nodes.push(Node {
+            alias,
+            table: l.to,
+            parent,
+            join: Some(join),
+            cost,
+            depth,
+            link: Some(l.clone()),
+        });
+        self.rows.push(rows);
+        self.nodes.len() - 1
+    }
+    /// Any join of the rule language.
+    pub fn add_join(&mut self, db: &Db, j: &Join) -> Option<usize> {
+        if let Some(i) = self.nodes.iter().position(|n| n.join.as_ref() == Some(j)) {
+            return Some(i);
+        }
+        let t = db.table(&j.table)?;
+        let cs: Option<Vec<usize>> = j.on.iter().map(|o| db.find_col(t, &o.0)).collect();
+        let cs = cs?;
+        let ix = db.multi_index(t, &cs);
+        let keys: Vec<Vec<Key>> = j.on.iter().map(|o| self.keys(db, &o.1)).collect();
+        let ok = if j.filter == Pred::True {
+            None
+        } else {
+            let all = Scope {
+                frame: Frame::new(
+                    &j.alias,
+                    t,
+                    (0..db.rows(t) as u32).collect(),
+                    vec![None; db.rows(t)],
+                ),
+                group: None,
+            };
+            Some(all.test(db, &j.filter))
+        };
+        let rank: Vec<(usize, bool)> = j
+            .pick
+            .iter()
+            .filter_map(|(c, d)| Some((db.find_col(t, c)?, *d)))
+            .collect();
+        let rows = (0..self.n)
+            .map(|i| {
+                let k = joint(keys.iter().map(|k| k[i]));
+                if k == BLANK && !cs.is_empty() {
+                    return NONE;
+                }
+                let it = ix
+                    .get(k)
+                    .iter()
+                    .copied()
+                    .filter(|r| ok.as_ref().is_none_or(|o| o[*r as usize]));
+                it.reduce(|a, b| {
+                    for (c, desc) in &rank {
+                        let o = cmp(&db.cells(t, *c)[a as usize], &db.cells(t, *c)[b as usize]);
+                        let o = if *desc { o.reverse() } else { o };
+                        if o != Ordering::Equal {
+                            return if o == Ordering::Less { a } else { b };
+                        }
+                    }
+                    a
+                })
+                .unwrap_or(NONE)
+            })
+            .collect();
+        let parent =
+            j.on.iter()
+                .find_map(|o| {
+                    if let Expr::Col { alias, .. } = &o.1 {
+                        self.alias(alias)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+        let depth = self.nodes[parent].depth + 1;
+        self.nodes.push(Node {
+            alias: j.alias.clone(),
+            table: t,
+            parent,
+            join: Some(j.clone()),
+            cost: 0.0,
+            depth,
+            link: None,
+        });
+        self.rows.push(rows);
+        Some(self.nodes.len() - 1)
+    }
+    pub fn value<'d>(&self, db: &Db<'d>, node: usize, c: usize, i: usize) -> &'d Value {
+        const N: &Value = &Value::Null;
+        match self.rows[node][i] {
+            NONE => N,
+            r => &db.cells(self.nodes[node].table, c)[r as usize],
+        }
+    }
+    pub fn keys(&self, db: &Db, e: &Expr) -> Vec<Key> {
+        if let Expr::Col { alias, column } = e {
+            if let Some(n) = self.alias(alias) {
+                if let Some(c) = db.find_col(self.nodes[n].table, column) {
+                    let k = &db.col(self.nodes[n].table, c).keys;
+                    return self.rows[n]
+                        .iter()
+                        .map(|r| if *r == NONE { BLANK } else { k[*r as usize] })
+                        .collect();
+                }
+            }
+        }
+        let s = Scope {
+            frame: self.clone(),
+            group: None,
+        };
+        s.eval(db, e).iter().map(key).collect()
+    }
+    /// The joins an expression needs, in order.
+    pub fn joins_for(&self, used: &[String]) -> Vec<Join> {
+        let mut need = vec![false; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            need[i] = used.contains(&n.alias);
+        }
+        for i in (1..self.nodes.len()).rev() {
+            if need[i] {
+                let mut a = vec![];
+                if let Some(j) = &self.nodes[i].join {
+                    j.on.iter().for_each(|o| aliases(&o.1, &mut a));
+                }
+                for (k, n) in self.nodes.iter().enumerate().take(i) {
+                    need[k] |= a.contains(&n.alias);
+                }
+            }
+        }
+        self.nodes
+            .iter()
+            .zip(need)
+            .filter(|x| x.1)
+            .filter_map(|x| x.0.join.clone())
+            .collect()
+    }
+    /// Only these lines, in this order.
+    pub fn pick(&self, at: &[usize]) -> Frame {
+        Frame {
+            n: at.len(),
+            nodes: self.nodes.clone(),
+            rows: self
+                .rows
+                .iter()
+                .map(|r| at.iter().map(|i| r[*i]).collect())
+                .collect(),
+            day: at.iter().map(|i| self.day[*i]).collect(),
+        }
+    }
+}
+fn consts(p: &Pred) -> Vec<&Pred> {
+    match p {
+        Pred::All(v) => v.iter().collect(),
+        Pred::True => vec![],
+        p => vec![p],
+    }
+}
+fn const_of(p: &Pred) -> Option<(&str, &Expr)> {
+    match p {
+        Pred::Cmp { left, right, .. } => match &**left {
+            Expr::Col { column, .. } => Some((column, right)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn aliases(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Col { alias, .. } => {
+            if !out.contains(alias) {
+                out.push(alias.clone())
+            }
+        }
+        Expr::Const(_) | Expr::ReportDate => {}
+        Expr::Call { args, .. } => args.iter().for_each(|a| aliases(a, out)),
+        Expr::Agg {
+            of, filter, over, ..
+        } => {
+            aliases(of, out);
+            pred_aliases(filter, out);
+            if let Some(o) = over {
+                over_aliases(o, out);
+            }
+        }
+        Expr::Case { when, otherwise } => {
+            when.iter().for_each(|(p, e)| {
+                pred_aliases(p, out);
+                aliases(e, out)
+            });
+            aliases(otherwise, out)
+        }
+        Expr::Map { of, otherwise, .. } => {
+            aliases(of, out);
+            if let Some(o) = otherwise {
+                aliases(o, out)
+            }
+        }
+    }
+}
+fn over_aliases(o: &Over, out: &mut Vec<String>) {
+    o.on.iter().for_each(|x| aliases(&x.1, out));
+    o.joins
+        .iter()
+        .for_each(|j| j.on.iter().for_each(|x| aliases(&x.1, out)));
+}
+pub fn pred_aliases(p: &Pred, out: &mut Vec<String>) {
+    match p {
+        Pred::True => {}
+        Pred::All(v) | Pred::Any(v) => v.iter().for_each(|p| pred_aliases(p, out)),
+        Pred::Not(p) => pred_aliases(p, out),
+        Pred::Cmp { left, right, .. } => {
+            aliases(left, out);
+            aliases(right, out)
+        }
+        Pred::In { of, .. } | Pred::StartsWith { of, .. } | Pred::Contains { of, .. } => {
+            aliases(of, out)
+        }
+        Pred::Blank(e) => aliases(e, out),
+        Pred::Exists(o, p) => {
+            over_aliases(o, out);
+            pred_aliases(p, out)
+        }
+    }
+}
+
+impl Scope {
+    pub fn eval(&self, db: &Db, e: &Expr) -> Vec<Value> {
+        let n = self.frame.n;
+        match e {
+            Expr::Col { alias, column } => {
+                let Some(node) = self.frame.alias(alias) else {
+                    return vec![Value::Null; n];
+                };
+                let Some(c) = db.find_col(self.frame.nodes[node].table, column) else {
+                    return vec![Value::Null; n];
+                };
+                (0..n)
+                    .map(|i| self.frame.value(db, node, c, i).clone())
+                    .collect()
+            }
+            Expr::Const(v) => vec![v.clone(); n],
+            Expr::ReportDate => self
+                .frame
+                .day
+                .iter()
+                .map(|d| d.map_or(Value::Null, Value::Date))
+                .collect(),
+            Expr::Call { f, args } => {
+                let a: Vec<Vec<Value>> = args.iter().map(|a| self.eval(db, a)).collect();
+                let mut one: Vec<Value> = Vec::with_capacity(a.len());
+                (0..n)
+                    .map(|i| {
+                        one.clear();
+                        one.extend(a.iter().map(|c| c[i].clone()));
+                        apply(*f, &one)
+                    })
+                    .collect()
+            }
+            Expr::Agg {
+                f,
+                of,
+                filter,
+                over,
+            } => {
+                let made;
+                let kids = match over {
+                    None => match &self.group {
+                        Some(k) => k,
+                        None => return vec![Value::Null; n],
+                    },
+                    Some(o) => match self.kids(db, o) {
+                        Some(k) => {
+                            made = k;
+                            &made
+                        }
+                        None => return vec![Value::Null; n],
+                    },
+                };
+                let order = over.as_ref().map(|o| &o.order_by[..]).unwrap_or(&[]);
+                fold_kids(db, kids, *f, of, filter, order)
+            }
+            Expr::Case { when, otherwise } => {
+                let mut out = self.eval(db, otherwise);
+                for (p, e) in when.iter().rev() {
+                    let (t, v) = (self.test(db, p), self.eval(db, e));
+                    for (i, x) in v.into_iter().enumerate() {
+                        if t[i] {
+                            out[i] = x;
+                        }
+                    }
+                }
+                out
+            }
+            Expr::Map {
+                of,
+                pairs,
+                otherwise,
+            } => {
+                let m: Map<Key, &Value> = pairs.iter().rev().map(|(a, b)| (key(a), b)).collect();
+                let v = self.eval(db, of);
+                let o = otherwise.as_ref().map(|o| self.eval(db, o));
+                v.iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        m.get(&key(x))
+                            .map(|v| (*v).clone())
+                            .unwrap_or_else(|| o.as_ref().map_or(Value::Null, |o| o[i].clone()))
+                    })
+                    .collect()
+            }
+        }
+    }
+    /// The rows of another table that belong to each line.
+    pub fn kids(&self, db: &Db, o: &Over) -> Option<Kids> {
+        let t = db.table(&o.table)?;
+        let cs: Option<Vec<usize>> = o.on.iter().map(|x| db.find_col(t, &x.0)).collect();
+        let ix = db.multi_index(t, &cs?);
+        let keys: Vec<Vec<Key>> =
+            o.on.iter()
+                .map(|x| {
+                    if self.group.is_some() || !matches!(x.1, Expr::Col { .. }) {
+                        self.eval(db, &x.1).iter().map(key).collect()
+                    } else {
+                        self.frame.keys(db, &x.1)
+                    }
+                })
+                .collect();
+        let mut start = vec![0u32];
+        let (mut rows, mut day) = (vec![], vec![]);
+        for i in 0..self.frame.n {
+            let k = joint(keys.iter().map(|k| k[i]));
+            if k != BLANK {
+                rows.extend_from_slice(ix.get(k));
+            }
+            day.resize(rows.len(), self.frame.day[i]);
+            start.push(rows.len() as u32);
+        }
+        // a filter inside a fold may look back at the line it belongs to
+        let mut frame = Frame::new("child", t, rows, day);
+        let line: Vec<u32> = (0..self.frame.n)
+            .flat_map(|i| std::iter::repeat_n(i as u32, (start[i + 1] - start[i]) as usize))
+            .collect();
+        for (n, r) in self.frame.nodes.iter().zip(&self.frame.rows) {
+            frame.nodes.push(Node {
+                depth: 99,
+                ..n.clone()
+            });
+            frame
+                .rows
+                .push(line.iter().map(|l| r[*l as usize]).collect());
+        }
+        for j in &o.joins {
+            frame.add_join(db, j)?;
+        }
+        Some(Kids { start, frame })
+    }
+    pub fn test(&self, db: &Db, p: &Pred) -> Vec<bool> {
+        let n = self.frame.n;
+        match p {
+            Pred::True => vec![true; n],
+            Pred::All(v) => v.iter().fold(vec![true; n], |a, p| {
+                a.iter()
+                    .zip(self.test(db, p))
+                    .map(|(x, y)| *x && y)
+                    .collect()
+            }),
+            Pred::Any(v) => v.iter().fold(vec![false; n], |a, p| {
+                a.iter()
+                    .zip(self.test(db, p))
+                    .map(|(x, y)| *x || y)
+                    .collect()
+            }),
+            Pred::Not(p) => self.test(db, p).into_iter().map(|x| !x).collect(),
+            Pred::Cmp { left, op, right } => {
+                let (a, b) = (self.eval(db, left), self.eval(db, right));
+                a.iter().zip(&b).map(|(x, y)| holds(x, *op, y)).collect()
+            }
+            Pred::In { of, values } => {
+                let s: Set<Key> = values.iter().map(key).collect();
+                self.eval(db, of)
+                    .iter()
+                    .map(|v| !v.is_blank() && s.contains(&key(v)))
+                    .collect()
+            }
+            Pred::Blank(e) => self.eval(db, e).iter().map(|v| v.is_blank()).collect(),
+            Pred::StartsWith { of, prefix } => {
+                let p = prefix.to_uppercase();
+                self.eval(db, of)
+                    .iter()
+                    .map(|v| show(v).to_uppercase().starts_with(&p))
+                    .collect()
+            }
+            Pred::Contains { of, part } => {
+                let p = part.to_uppercase();
+                self.eval(db, of)
+                    .iter()
+                    .map(|v| show(v).to_uppercase().contains(&p))
+                    .collect()
+            }
+            Pred::Exists(o, p) => match self.kids(db, o) {
+                Some(k) => {
+                    let t = Scope {
+                        frame: k.frame.clone(),
+                        group: None,
+                    }
+                    .test(db, p);
+                    (0..n).map(|i| k.of(i).any(|j| t[j])).collect()
+                }
+                None => vec![false; n],
+            },
+        }
+    }
+}
+
+pub fn holds(a: &Value, op: Op, b: &Value) -> bool {
+    if a.is_blank() || b.is_blank() {
+        let same = a.is_blank() && b.is_blank();
+        return op == Op::Eq && same || op == Op::Ne && !same;
+    }
+    match op {
+        Op::Eq => key(a) == key(b),
+        Op::Ne => key(a) != key(b),
+        Op::Lt => cmp(a, b) == Ordering::Less,
+        Op::Le => cmp(a, b) != Ordering::Greater,
+        Op::Gt => cmp(a, b) == Ordering::Greater,
+        Op::Ge => cmp(a, b) != Ordering::Less,
+    }
+}
+
+pub fn fold_kids(
+    db: &Db,
+    kids: &Kids,
+    f: AggFunc,
+    of: &Expr,
+    filter: &Pred,
+    order: &[(Expr, bool)],
+) -> Vec<Value> {
+    let inner = Scope {
+        frame: kids.frame.clone(),
+        group: None,
+    };
+    let v = inner.eval(db, of);
+    let ok = if *filter == Pred::True {
+        None
+    } else {
+        Some(inner.test(db, filter))
+    };
+    let ord: Vec<(Vec<Value>, bool)> = order.iter().map(|(e, d)| (inner.eval(db, e), *d)).collect();
+    (0..kids.start.len() - 1)
+        .map(|i| {
+            let mut at: Vec<usize> = kids
+                .of(i)
+                .filter(|j| ok.as_ref().is_none_or(|o| o[*j]))
+                .collect();
+            if !ord.is_empty() {
+                at.sort_by(|a, b| {
+                    for (v, desc) in &ord {
+                        let o = cmp(&v[*a], &v[*b]);
+                        if o != Ordering::Equal {
+                            return if *desc { o.reverse() } else { o };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            fold(f, at.iter().map(|j| &v[*j]))
+        })
+        .collect()
+}
+pub fn fold<'v>(f: AggFunc, mut it: impl Iterator<Item = &'v Value>) -> Value {
+    // the first and last row count, blank or not; every other fold skips blanks
+    match f {
+        AggFunc::First => return it.next().cloned().unwrap_or_default(),
+        AggFunc::Last => return it.last().cloned().unwrap_or_default(),
+        _ => {}
+    }
+    let it = it.filter(|v| !v.is_blank());
+    match f {
+        AggFunc::Count => Value::Int(it.count() as i64),
+        AggFunc::CountDistinct => Value::Int(it.map(key).collect::<Set<Key>>().len() as i64),
+        AggFunc::Sum | AggFunc::Avg => {
+            let (mut s, mut n) = (0.0, 0);
+            for v in it {
+                if let Some(x) = number(v) {
+                    s += x;
+                    n += 1;
+                }
+            }
+            match (n, f) {
+                (0, _) => Value::Null,
+                (_, AggFunc::Avg) => Value::Num(s / n as f64),
+                _ => Value::Num(s),
+            }
+        }
+        AggFunc::Min => it.min_by(|a, b| cmp(a, b)).cloned().unwrap_or_default(),
+        AggFunc::Max => it.max_by(|a, b| cmp(a, b)).cloned().unwrap_or_default(),
+        AggFunc::First | AggFunc::Last => Value::Null,
+        AggFunc::JoinText => {
+            let mut seen: Set<Key> = Set::default();
+            let p: Vec<String> = it.filter(|v| seen.insert(key(v))).map(show).collect();
+            if p.is_empty() {
+                Value::Null
+            } else {
+                Value::text(p.join(", "))
+            }
+        }
+    }
+}
+
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+pub fn apply(f: Func, a: &[Value]) -> Value {
+    let num = |i: usize| a.get(i).and_then(number);
+    let int = |i: usize| num(i).map(|x| x.max(0.0) as usize).unwrap_or(0);
+    let txt = |i: usize| a.get(i).map(show).unwrap_or_default();
+    let text = |s: String| {
+        if s.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::text(s.trim())
+        }
+    };
+    let day = |i: usize| a.get(i).and_then(|v| v.as_date());
+    let two = |g: fn(f64, f64) -> f64| match (num(0), num(1)) {
+        (Some(x), Some(y)) => Value::Num(g(x, y)),
+        _ => Value::Null,
+    };
+    match f {
+        Func::Add => two(|x, y| x + y),
+        Func::Sub => two(|x, y| x - y),
+        Func::Mul => two(|x, y| x * y),
+        Func::Div => match (num(0), num(1)) {
+            (Some(x), Some(y)) if y != 0.0 => Value::Num(x / y),
+            _ => Value::Null,
+        },
+        Func::Neg => num(0).map_or(Value::Null, |x| Value::Num(-x)),
+        Func::Abs => num(0).map_or(Value::Null, |x| Value::Num(x.abs())),
+        Func::Round => num(0).map_or(Value::Null, |x| Value::Num(round(x, int(1) as u8))),
+        _ if a.first().is_none_or(|v| v.is_blank())
+            && !matches!(f, Func::Concat | Func::Coalesce) =>
+        {
+            Value::Null
+        }
+        Func::Trim => text(txt(0)),
+        Func::Upper => text(txt(0).to_uppercase()),
+        Func::Lower => text(txt(0).to_lowercase()),
+        Func::Concat => {
+            let s: String = a
+                .iter()
+                .map(|v| match v {
+                    Value::Text(t) => t.to_string(),
+                    v => show(v),
+                })
+                .collect();
+            if s.is_empty() {
+                Value::Null
+            } else {
+                Value::text(s)
+            }
+        }
+        Func::Left => text(txt(0).chars().take(int(1)).collect()),
+        Func::Right => {
+            let s: Vec<char> = txt(0).chars().collect();
+            text(s[s.len().saturating_sub(int(1))..].iter().collect())
+        }
+        Func::Mid => text(
+            txt(0)
+                .chars()
+                .skip(int(1).max(1) - 1)
+                .take(int(2))
+                .collect(),
+        ),
+        Func::Before => {
+            match raw(a, 1).and_then(|s| txt(0).split_once(&*s).map(|x| x.0.to_string())) {
+                Some(s) => text(s),
+                None => text(txt(0)),
+            }
+        }
+        Func::After => {
+            match raw(a, 1).and_then(|s| txt(0).split_once(&*s).map(|x| x.1.to_string())) {
+                Some(s) => text(s),
+                None => Value::Null,
+            }
+        }
+        Func::PadLeft => {
+            let (s, w, p) = (
+                txt(0),
+                int(1),
+                raw(a, 2).and_then(|p| p.chars().next()).unwrap_or(' '),
+            );
+            let n = s.chars().count();
+            Value::text(format!("{}{s}", p.to_string().repeat(w.saturating_sub(n))))
+        }
+        Func::Len => Value::Int(txt(0).chars().count() as i64),
+        Func::ToText => Value::text(txt(0)),
+        Func::ToNumber => num(0).map_or(Value::Null, Value::Num),
+        Func::DateOnly => day(0).map_or(Value::Null, Value::Date),
+        Func::AddDays => match (day(0), num(1)) {
+            (Some(d), Some(n)) => d
+                .checked_add_signed(Duration::days(n as i64))
+                .map_or(Value::Null, Value::Date),
+            _ => Value::Null,
+        },
+        Func::DaysBetween => match (day(0), day(1)) {
+            (Some(x), Some(y)) => Value::Int((x - y).num_days()),
+            _ => Value::Null,
+        },
+        Func::Year => day(0).map_or(Value::Null, |d| Value::Int(d.year() as i64)),
+        Func::Month => day(0).map_or(Value::Null, |d| Value::Int(d.month() as i64)),
+        Func::Day => day(0).map_or(Value::Null, |d| Value::Int(d.day() as i64)),
+        Func::MonthName => day(0).map_or(Value::Null, |d| Value::text(MONTHS[d.month0() as usize])),
+        Func::Coalesce => a
+            .iter()
+            .find(|v| !v.is_blank())
+            .cloned()
+            .unwrap_or_default(),
+        Func::NullIf => {
+            if a.len() > 1 && (key(&a[0]) == key(&a[1])) {
+                Value::Null
+            } else {
+                a[0].clone()
+            }
+        }
+    }
+}
+fn raw(a: &[Value], i: usize) -> Option<String> {
+    match a.get(i)? {
+        Value::Text(t) => Some(t.to_string()),
+        v => Some(show(v)),
+    }
+}

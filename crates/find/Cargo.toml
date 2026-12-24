@@ -1,0 +1,11 @@
+[package]
+name = "find"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+[features]
+default = ["threads"]
+threads = []
+[dependencies]
+model.workspace = true
+chrono.workspace = true

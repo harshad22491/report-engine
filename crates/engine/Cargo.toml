@@ -1,0 +1,18 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+[features]
+default = ["servers"]
+# SQL Server, PostgreSQL and MySQL; SQLite and folders always work
+servers = ["source/default"]
+[dependencies]
+model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+book = { path = "../book" }
+eval = { path = "../eval" }
+find = { path = "../find" }
+source = { path = "../source", default-features = false }
