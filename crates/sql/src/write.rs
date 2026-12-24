@@ -54,6 +54,8 @@ struct Facts {
     empties: bool,
     clean: bool,
     forms: [bool; 3],
+    /// Texts: some of them are more than a day in one of the forms.
+    loose: bool,
 }
 enum Slot {
     /// A table in the FROM: alias, and whether it may be missing.
@@ -158,6 +160,7 @@ impl<'c, 'a> Writer<'c, 'a> {
             empties: true,
             clean: false,
             forms: [true; 3],
+            loose: true,
         };
         if self.complete(t) {
             f = Facts {
@@ -165,12 +168,14 @@ impl<'c, 'a> Writer<'c, 'a> {
                 empties: false,
                 clean: true,
                 forms: [false; 3],
+                loose: false,
             };
             for v in &col.cells {
                 match v {
                     Value::Text(s) => {
                         f.tail |= s.ends_with(' ');
                         f.empties |= blank(v);
+                        f.loose |= !blank(v) && parse_date(s).is_none() || s.starts_with(' ');
                         if parse_date(s).is_some() {
                             let s = s.trim_matches(' ').as_bytes();
                             let k = if s.len() == 8 {
@@ -304,6 +309,24 @@ impl<'c, 'a> Writer<'c, 'a> {
             Slot::Inline { alias, tail } => S::atom(format!("(SELECT {alias}.{c}{tail})")),
         }
     }
+    /// A column of days that may hold more than the day: SQLite keeps `2026-06-01`,
+    /// `2026-06-01 00:00:00` and `2026-06-01T10:30` as they came, whatever the column is declared.
+    fn timed(&self, t: usize, c: usize) -> bool {
+        let col = &self.ctx.db.tables[t].columns[c];
+        match col.kind {
+            Kind::DateTime => true,
+            Kind::Date => self.d == Sqlite || !col.declared.eq_ignore_ascii_case("date"),
+            _ => false,
+        }
+    }
+    /// The moment to take the day of: a column as it is stored, which an index can serve.
+    fn moment(&self, e: &TExpr, fr: &Fr) -> Res<S> {
+        match &e.node {
+            Node::Col { slot, col } if e.ty.is_date() => Ok(self.raw(*slot, *col, fr)),
+            Node::Cast(x) if e.ty == Ty::Date && x.ty == Ty::DateTime => self.moment(x, fr),
+            _ => self.val(e, fr),
+        }
+    }
     /// The value as people should see it; texts may still end with spaces only when `tail` says so.
     fn val(&self, e: &TExpr, fr: &Fr) -> Res<S> {
         if e.ty == Ty::Bool {
@@ -327,8 +350,11 @@ impl<'c, 'a> Writer<'c, 'a> {
         Ok(match &e.node {
             Node::Col { slot, col } => {
                 let raw = self.raw(*slot, *col, fr);
-                if e.ty != Ty::Text {
-                    return Ok(raw);
+                match e.ty {
+                    Ty::Date if self.timed(fr.slots[*slot].0, *col) => return Ok(self.d.day(&raw)),
+                    Ty::DateTime if self.d == Sqlite => return Ok(self.d.midnight(&raw)),
+                    Ty::Text => {}
+                    _ => return Ok(raw),
                 }
                 let f = self.facts(fr.slots[*slot].0, *col);
                 let t = if f.tail {
@@ -443,9 +469,9 @@ impl<'c, 'a> Writer<'c, 'a> {
                     d.midnight(&day)
                 }
             }
-            (Ty::DateTime, Ty::Date) => d.day(&self.val(x, fr)?),
+            (Ty::DateTime, Ty::Date) => d.day(&self.moment(x, fr)?),
             (Ty::Date, Ty::DateTime) => d.midnight(&self.val(x, fr)?),
-            (Ty::Date | Ty::DateTime, _) => d.day_text(&self.val(x, fr)?),
+            (Ty::Date | Ty::DateTime, _) => d.day_text(&self.moment(x, fr)?),
             (a, Ty::Text) if a.is_number() => {
                 let (n, k) = self.num(x, fr)?;
                 d.number_text(&n, k)
@@ -832,6 +858,22 @@ impl<'c, 'a> Writer<'c, 'a> {
     fn call(&self, f: Func, args: &[TExpr], ty: Ty, fr: &Fr) -> Res<S> {
         let d = self.d;
         let x = |i: usize| self.val(&args[i], fr);
+        // SQL Server works constants out beforehand, and stops at LEFT of nothing.
+        let strict = matches!(
+            f,
+            Func::Trim
+                | Func::Upper
+                | Func::Lower
+                | Func::Left
+                | Func::Right
+                | Func::Mid
+                | Func::Before
+                | Func::After
+                | Func::PadLeft
+        );
+        if strict && nothing(&x(0)?) {
+            return Ok(S::atom(d.null(Ty::Text)));
+        }
         let count = |i: usize| -> Res<(S, Option<i64>)> {
             if let Some(Value::Int(n)) = args[i].constant() {
                 return Ok((S::atom(n.max(&0).to_string()), Some(*n)));
@@ -1062,10 +1104,7 @@ impl<'c, 'a> Writer<'c, 'a> {
                 };
                 Ok(self.lower(s))
             }
-            Ty::DateTime if self.d == Sqlite => {
-                Ok(S::atom(format!("datetime({})", self.val(e, fr)?.s)))
-            }
-            Ty::Date if self.d == Sqlite && matches!(e.node, Node::Col { .. }) => self.val(e, fr),
+            Ty::DateTime if self.d == Sqlite => Ok(self.distinct_key(self.val(e, fr)?, e.ty)),
             Ty::Date | Ty::DateTime => self.val(e, fr),
             _ => Ok(self.num_key(self.num(e, fr)?)),
         }
@@ -1095,6 +1134,8 @@ impl<'c, 'a> Writer<'c, 'a> {
     fn is_null(&self, e: &TExpr, fr: &Fr) -> Res<S> {
         Ok(match (&e.node, e.ty) {
             (Node::Outer(x), _) => self.is_null(x, fr.parent.expect("a frame around"))?,
+            // An empty text is no date.
+            (Node::Col { .. }, Ty::Date | Ty::DateTime) if self.d == Sqlite => self.val(e, fr)?,
             (Node::Col { slot, col }, _) => self.raw(*slot, *col, fr),
             (_, Ty::Text) => self.val(e, fr)?,
             _ => self.val(e, fr)?,
@@ -1344,22 +1385,17 @@ impl<'c, 'a> Writer<'c, 'a> {
     }
     /// `CAST(x AS date) >= day` as `x >= day`, and `<= day` as `< day + 1`.
     fn day_range(&self, a: &TExpr, sign: &str, b: &TExpr, fr: &Fr) -> Res<Option<String>> {
-        fn bare(e: &TExpr) -> Option<&TExpr> {
-            match &e.node {
-                Node::Cast(x)
-                    if e.ty == Ty::Date
-                        && x.ty == Ty::DateTime
-                        && matches!(x.node, Node::Col { .. }) =>
-                {
-                    Some(x)
-                }
-                _ => None,
+        let bare = |e: &TExpr| match &e.node {
+            Node::Cast(x) => {
+                e.ty == Ty::Date && x.ty == Ty::DateTime && matches!(x.node, Node::Col { .. })
             }
-        }
-        let (Some(x), None) = (bare(a), bare(b)) else {
-            return Ok(None);
+            Node::Col { slot, col } => e.ty == Ty::Date && self.timed(fr.slots[*slot].0, *col),
+            _ => false,
         };
-        let x = self.val(x, fr)?;
+        if !bare(a) || bare(b) || b.ty != Ty::Date {
+            return Ok(None);
+        }
+        let x = self.moment(a, fr)?;
         let day = self.val(b, fr)?;
         let next = || self.d.add_days(&day, &S::atom("1"), false).wrap(6);
         Ok(Some(match sign {
@@ -1391,7 +1427,11 @@ impl<'c, 'a> Writer<'c, 'a> {
                     ty: kind,
                     node: Node::Col { slot: 0, col: *c },
                 };
-                if e.constant().is_some_and(blank) {
+                // MySQL cuts 6.05 down to 6 where it looks a whole number up by its key.
+                let part = |v: &Value| matches!(v, Value::Num(x) if x.fract() != 0.0);
+                if e.constant()
+                    .is_some_and(|v| blank(v) || kind == Ty::Int && part(v))
+                {
                     return Ok(truth(false).s);
                 }
                 let read = if kind == *mode || kind.is_number() && mode.is_number() {
@@ -1404,7 +1444,7 @@ impl<'c, 'a> Writer<'c, 'a> {
                     right = S::atom(format!("NULLIF({}, '')", right.s));
                 }
                 // A day against a column with a time.
-                if let (Ty::Date, Ty::DateTime) = (mode, kind) {
+                if *mode == Ty::Date && kind.is_date() && self.timed(table, *c) {
                     let x = self.raw_of(alias, table, *c);
                     let next = self.d.add_days(&right, &S::atom("1"), false);
                     return Ok(format!(
@@ -1696,6 +1736,9 @@ impl<'c, 'a> Writer<'c, 'a> {
                             "MySQL 5.7 cannot join texts that are not of the folded table".into(),
                         );
                     }
+                    if value.s.contains("(SELECT ") && value.s.contains("`input`.") {
+                        return Err("MySQL 5.7 cannot fold a value that is looked up".into());
+                    }
                     if ordered {
                         return Err("MySQL 5.7 cannot join texts in an order of their own".into());
                     }
@@ -1800,6 +1843,7 @@ impl<'c, 'a> Writer<'c, 'a> {
         match (ty, self.d) {
             (Ty::Text, Sqlite) => S::atom(format!("LOWER({})", s.s)),
             (Ty::Text, _) => self.lower(s),
+            (Ty::DateTime, Sqlite) if s.s.starts_with("datetime(") => s,
             (Ty::DateTime, Sqlite) => S::atom(format!("datetime({})", s.s)),
             _ => s,
         }
@@ -2175,6 +2219,44 @@ impl<'c, 'a> Writer<'c, 'a> {
             notes: self.notes.borrow().iter().cloned().collect(),
         })
     }
+    /// The column a day is worked out of, and how a day looks in it: `20260601` as a number, or a text
+    /// when all texts read are days of one form.
+    #[allow(clippy::type_complexity)]
+    fn stored_day(&self, date: &TExpr, fr: &Fr) -> Res<Option<(S, fn(Dialect, &S) -> S)>> {
+        let mut e = date;
+        while let Node::Cast(x) = &e.node {
+            e = x;
+        }
+        let Node::Col { slot, col } = &e.node else {
+            return Ok(None);
+        };
+        let table = fr.slots[*slot].0;
+        let write: fn(Dialect, &S) -> S = match e.ty {
+            Ty::Int | Ty::Num => Dialect::day_number,
+            Ty::Text => {
+                let f = self.facts(table, *col);
+                let write: fn(Dialect, &S) -> S = match f.forms {
+                    [true, false, false] => Dialect::day_text,
+                    [false, true, false] => Dialect::day_digits,
+                    _ => return Ok(None),
+                };
+                if f.loose {
+                    return Ok(None);
+                }
+                let t = &self.ctx.db.tables[table];
+                self.note(format!(
+                    "Relies on `{}` of `{}` being written like {} (true for all {} rows read).",
+                    t.columns[*col].name,
+                    t.name,
+                    if f.forms[0] { "2026-06-01" } else { "20260601" },
+                    t.rows
+                ));
+                write
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((self.raw(*slot, *col, fr), write)))
+    }
     /// Which rows belong to which report date. Sets the frame's date; returns a join and conditions.
     fn window(
         &self,
@@ -2184,31 +2266,39 @@ impl<'c, 'a> Writer<'c, 'a> {
         ctes: &mut Vec<String>,
     ) -> Res<(String, Vec<String>)> {
         let d = self.d;
-        let x = self.val(date, fr)?;
+        let x = self.moment(date, fr)?;
+        if nothing(&x) {
+            return Err("no date was read in the column the report date comes from".into());
+        }
         let (from, to) = (self.from_param(), self.to_param());
         let plus =
             |s: &S, k: i32| d.add_days(s, &S::new(if k < 0 { 7 } else { 9 }, k.to_string()), false);
-        // For a day without a time `<= last` says more than `< last + 1`.
-        let until = |s: &S| {
-            if date.ty == Ty::Date {
-                format!("{} <= {}", x.wrap(6), s.wrap(6))
-            } else {
-                format!("{} < {}", x.wrap(6), plus(s, 1).wrap(6))
-            }
-        };
+        // Always up to the start of the day after: a day may be stored with a time.
+        let until = |s: &S| format!("{} < {}", x.wrap(6), plus(s, 1).wrap(6));
         let since = |s: &S| format!("{} >= {}", x.wrap(6), s.wrap(6));
-        // SQLite's own dates may carry a time in the text; compare from the day on.
+        // Where the day is worked out of the column, the column itself is held to the period too,
+        // so that an index on it is of use.
+        let stored = self.stored_day(date, fr)?;
+        let near = |sign: &str, s: &S| {
+            stored
+                .iter()
+                .map(|(col, write)| format!("{} {sign} {}", col.s, write(d, s).s))
+                .collect::<Vec<_>>()
+        };
+        let all_since = |s: &S| [near(">=", s), vec![since(s)]].concat();
+        let all_until = |s: &S| [near("<", &plus(s, 1)), vec![until(s)]].concat();
         if let Window::Same | Window::Offset(_) = w {
             let k = if let Window::Offset(k) = w { *k } else { 0 };
-            let day = if date.ty == Ty::Date {
-                x.clone()
-            } else {
-                d.day(&x)
+            let timed = match &date.node {
+                Node::Col { slot, col } => self.timed(fr.slots[*slot].0, *col),
+                Node::Cast(x) => x.ty == Ty::DateTime,
+                _ => date.ty == Ty::DateTime,
             };
+            let day = if timed { d.day(&x) } else { x.clone() };
             fr.date = Some(plus(&day, -k));
             return Ok((
                 String::new(),
-                vec![since(&plus(&from, k)), until(&plus(&to, k))],
+                [all_since(&plus(&from, k)), all_until(&plus(&to, k))].concat(),
             ));
         }
         let (table, day) = if d.mysql() {
@@ -2227,24 +2317,25 @@ impl<'c, 'a> Writer<'c, 'a> {
         if d.mysql() {
             on.push("`nums`.n <= DATEDIFF(`input`.to_date, `input`.from_date)".into());
         }
-        let mut wheres = vec![];
+        let mut wheres: Vec<String> = vec![];
         let month_end = |s: &S| format!("{} < {}", x.wrap(6), d.next_month_start(s).wrap(6));
         match w {
             Window::SameMonth => {
                 on.push(since(&d.month_start(&day)));
                 on.push(month_end(&day));
-                wheres.push(since(&d.month_start(&from)));
+                wheres.extend(all_since(&d.month_start(&from)));
+                wheres.extend(near("<", &d.next_month_start(&to)));
                 wheres.push(month_end(&to));
             }
             Window::MonthToDate => {
                 on.push(since(&d.month_start(&day)));
                 on.push(until(&day));
-                wheres.push(since(&d.month_start(&from)));
-                wheres.push(until(&to));
+                wheres.extend(all_since(&d.month_start(&from)));
+                wheres.extend(all_until(&to));
             }
             Window::UpTo => {
                 on.push(until(&day));
-                wheres.push(until(&to));
+                wheres.extend(all_until(&to));
             }
             Window::PreviousWorkingDays => {
                 let (works, first) = self.working(&day)?;
@@ -2252,8 +2343,8 @@ impl<'c, 'a> Writer<'c, 'a> {
                 on.push(since(&first));
                 on.push(until(&plus(&day, -1)));
                 let back = 7 * (self.opts.holidays.len() as i32 + 1);
-                wheres.push(since(&plus(&from, -back)));
-                wheres.push(until(&plus(&to, -1)));
+                wheres.extend(all_since(&plus(&from, -back)));
+                wheres.extend(all_until(&plus(&to, -1)));
             }
             _ => unreachable!("handled above"),
         }

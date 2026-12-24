@@ -184,11 +184,27 @@ pub fn random_db(r: &mut Rng, keys: bool) -> Database {
                     primary_key: false,
                     cells: vec![],
                 };
+                // Days kept with a time, and texts that are all days of one form.
+                if c.kind == Kind::Date && r.one_in(2) {
+                    c.declared = "datetime".into();
+                }
+                let form = match c.name.as_str() {
+                    "text" | "se\"lect" if r.one_in(3) => 1 + r.below(3),
+                    _ => 0,
+                };
                 let full = r.one_in(3);
                 let tidy = r.one_in(3);
                 c.cells = (0..rows)
                     .map(|_| {
-                        let v = random_value(r, &c);
+                        let v = match form {
+                            0 => random_value(r, &c),
+                            1 => Value::text(random_day(r).to_string()),
+                            2 => Value::text(random_day(r).format("%Y%m%d").to_string()),
+                            _ => {
+                                let end = ["", " 00:00:00", "T10:30:00", " 23:59:59"];
+                                Value::text(format!("{}{}", random_day(r), r.pick(&end)))
+                            }
+                        };
                         match &v {
                             _ if !full && r.one_in(6) => Value::Null,
                             Value::Text(t) if tidy => {
@@ -810,6 +826,9 @@ fn show(v: &Value, ty: Ty) -> String {
                 .map(Value::DateTime)
                 .unwrap_or_else(|_| cast(v, ty))
         }
+        // A day shown with its time is wrong.
+        (Ty::Date, Value::Text(t)) if t.trim_end_matches(" 00:00:00").len() != 10 => v.clone(),
+        (Ty::Date, Value::DateTime(t)) if t.time() != chrono::NaiveTime::MIN => v.clone(),
         (Ty::Int | Ty::Num | Ty::Bool, Value::Text(t)) => match &t[..] {
             "t" => Value::Int(1),
             "f" => Value::Int(0),
@@ -947,7 +966,24 @@ pub fn script(db: &Database, d: Dialect) -> Vec<String> {
                     Value::Int(i) => i.to_string(),
                     Value::Num(x) => x.to_string(),
                     Value::Text(s) => d.text(s),
+                    // Read as a day, stored with a time: SQLite takes any text, in any column.
+                    Value::Date(x) if d == Dialect::Sqlite || c.declared == "datetime" => {
+                        let ends = ["", " 00:00:00", "T10:30:00", " 23:59:59.500"];
+                        let end = match (i + t.columns.len()) % 4 {
+                            k if d == Dialect::Sqlite => ends[k],
+                            k => ["", " 00:00:00", " 10:30:00", " 23:59:59"][k],
+                        };
+                        format!("'{}{end}'", x.format(day))
+                    }
                     Value::Date(x) => format!("'{}'", x.format(day)),
+                    Value::DateTime(x) if d == Dialect::Sqlite => {
+                        let midnight = x.time() == chrono::NaiveTime::MIN;
+                        match i % 3 {
+                            0 if midnight => format!("'{}'", x.format(day)),
+                            1 => format!("'{}'", x.format("%Y-%m-%dT%H:%M:%S")),
+                            _ => format!("'{}'", x.format(time)),
+                        }
+                    }
                     Value::DateTime(x) => format!("'{}'", x.format(time)),
                 })
                 .collect();

@@ -237,8 +237,10 @@ impl Dialect {
     pub fn once(self, x: &S, long: bool, make: impl Fn(&S) -> S) -> S {
         if long && self != MySql57 {
             let inner = make(&S::atom("v.t"));
+            // Without OFFSET 0 PostgreSQL puts `x` back in every place, and in the places within those.
+            let fence = if self == Postgres { " OFFSET 0" } else { "" };
             S::atom(format!(
-                "(SELECT {} FROM (SELECT {} AS t) AS v)",
+                "(SELECT {} FROM (SELECT {} AS t{fence}) AS v)",
                 inner.s, x.s
             ))
         } else {
@@ -313,6 +315,24 @@ impl Dialect {
             Postgres => format!("TO_CHAR({}, 'YYYY-MM-DD')", x.s),
             MySql8 | MySql57 => format!("DATE_FORMAT({}, '%Y-%m-%d')", x.s),
             Sqlite => format!("date({})", x.s),
+        })
+    }
+    /// A day as the text 20260601.
+    pub fn day_digits(self, x: &S) -> S {
+        S::atom(match self {
+            SqlServer => format!("CONVERT(varchar(8), {}, 112)", x.s),
+            Postgres => format!("TO_CHAR({}, 'YYYYMMDD')", x.s),
+            MySql8 | MySql57 => format!("DATE_FORMAT({}, '%Y%m%d')", x.s),
+            Sqlite => format!("strftime('%Y%m%d', {})", x.s),
+        })
+    }
+    /// A day as the number 20260601.
+    pub fn day_number(self, x: &S) -> S {
+        let t = self.day_digits(x).s;
+        S::atom(match self {
+            MySql8 | MySql57 => format!("CAST({t} AS SIGNED)"),
+            Sqlite => format!("CAST({t} AS INTEGER)"),
+            _ => format!("CAST({t} AS int)"),
         })
     }
     /// Text to a day. `forms`: which of ISO, eight digits, day first may occur.

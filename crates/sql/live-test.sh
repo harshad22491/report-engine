@@ -79,7 +79,8 @@ postgres)
     [ "$(id -u)" = 0 ] && chown postgres "$work" "$work/data" "$work/sock"
     # No password: only a socket in a folder nobody else can open.
     (cd / && as_postgres "$pg/initdb" -D "$work/data" -U postgres -A trust -E UTF8 --locale=C.UTF-8 >/dev/null)
-    (cd / && as_postgres "$pg/pg_ctl" -D "$work/data" -w -l "$work/data/log" \
+    # A statement that needs more memory than this fails, instead of the whole machine.
+    (cd / && ulimit -v 3000000 && as_postgres "$pg/pg_ctl" -D "$work/data" -w -l "$work/data/log" \
       -o "-c listen_addresses='' -k $work/sock -c fsync=off" start >/dev/null)
     (cd / && as_postgres "$pg/createdb" -h "$work/sock" -U postgres re_sql)
   fi

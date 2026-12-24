@@ -177,6 +177,57 @@ fn the_period_reads_the_date_column_as_it_is() {
     )));
 }
 #[test]
+fn the_last_day_is_whole_however_days_are_stored() {
+    let write = |kind: Kind, declared: &str, cell: fn(usize) -> Value, d: Dialect| {
+        let mut db = database();
+        let c = &mut db.tables[0].columns[1];
+        (c.kind, c.declared) = (kind, declared.into());
+        c.cells = (0..200).map(cell).collect();
+        let f = [("NO".to_string(), col("row", "DispatchNo"))];
+        select(&db, &rule(), &f, d, &Opts::default()).unwrap().sql
+    };
+    let a_day = |i: usize| match day(i) {
+        Value::DateTime(t) => Value::Date(t.date()),
+        v => v,
+    };
+    // A DATE column of SQLite may hold `2026-06-01 00:00:00`.
+    let sql = write(Kind::Date, "date", a_day, Dialect::Sqlite);
+    let c = "\"Dispatch\".\"SentOn\"";
+    assert!(
+        sql.contains(&format!("{c} >= ?1\n  AND {c} < date(?2, '+1 days')")),
+        "{sql}"
+    );
+    assert!(
+        sql.contains(&format!("date({c}) AS \"report date\"")),
+        "{sql}"
+    );
+    // Days as text or as a number: the column itself is held to the period too.
+    let text = |i: usize| match day(i) {
+        Value::DateTime(t) => Value::text(t.date().to_string()),
+        v => v,
+    };
+    let c = "[Dispatch].[SentOn]";
+    let sql = write(Kind::Text, "varchar(20)", text, Dialect::SqlServer);
+    assert!(
+        sql.contains(&format!("{c} >= CONVERT(varchar(10), @P1, 23)")),
+        "{sql}"
+    );
+    assert!(sql.contains(&format!(
+        "{c} < CONVERT(varchar(10), DATEADD(day, 1, @P2), 23)"
+    )));
+    let number = |i: usize| match day(i) {
+        Value::DateTime(t) => Value::Int(t.format("%Y%m%d").to_string().parse().unwrap()),
+        v => v,
+    };
+    let sql = write(Kind::Int, "int", number, Dialect::SqlServer);
+    assert!(
+        sql.contains(&format!(
+            "{c} >= CAST(CONVERT(varchar(8), @P1, 112) AS int)"
+        )),
+        "{sql}"
+    );
+}
+#[test]
 fn a_name_or_a_text_cannot_leave_its_quotes() {
     let db = database();
     let mut r = rule();

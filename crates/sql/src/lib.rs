@@ -38,6 +38,10 @@ impl Default for Opts {
 ///
 /// MySQL refuses to compare texts of two collations: run `SET collation_connection =
 /// @@collation_database` first. It also takes accents away (`e` is `é`), which `eval` does not.
+/// MySQL 5.7 has no way to say a few folds of looked-up values; `select` answers those with an error.
+///
+/// SQLite keeps dates as text: with or without a time, a space or a `T` between, all count as the day
+/// they start with. Times there are compared to the second.
 #[derive(Clone, Debug)]
 pub struct Query {
     pub sql: String,
