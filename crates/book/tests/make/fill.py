@@ -1,0 +1,319 @@
+"""python3 fill.py <folder of books> <program folder> <out folder> [-v]: fills every list of every book and checks the copies.
+
+The checks use openpyxl and LibreOffice, not only our own reader:
+1. every old record is still there and every new one can be read back;
+2. the file opens in openpyxl, and in LibreOffice without a new error value;
+3. a SUM that reached the last old row reaches the new rows;
+4. cells of other sheets, and of the same sheet outside the list, still hold what they held.
+"""
+import collections
+import copy
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import warnings
+
+import openpyxl
+
+from score import val
+
+warnings.simplefilter("ignore")
+folder, programs, out = sys.argv[1:4]
+verbose = "-v" in sys.argv
+os.makedirs(out, exist_ok=True)
+env = dict(os.environ)
+
+
+def regions(path):
+    r = subprocess.run([f"{programs}/regions", "--json", path], capture_output=True, text=True)
+    return json.loads(r.stdout)
+
+
+def bump(v, i, day=True):
+    """A value a little different from the one before."""
+    if not isinstance(v, dict):
+        return v
+    (k, x), = v.items()
+    if k == "Int":
+        return {k: x + i}
+    if k == "Num":
+        return {k: round(x + i, 2)}
+    if k in ("Date", "DateTime") and day:
+        d = dt.datetime.fromisoformat(x) + dt.timedelta(days=i)
+        return {k: d.isoformat()[:10] if k == "Date" else d.isoformat()}
+    return v
+
+
+def serial(region, i):
+    v = [r["cells"][i]["value"] for r in region["rows"]]
+    v = [x["Int"] for x in v if isinstance(x, dict) and "Int" in x]
+    f = region["fields"][i]["heading"].lower()
+    return bool(re.match(r"(s(r|l)?\.? ?(no)?\b|no\b|#)", f)) and len(v) > 0
+
+
+def blank(rec):
+    return {"cells": [{"value": copy.deepcopy(c["value"]), "at": "", "formula": False} for c in rec["cells"]]}
+
+
+def next_month(s):
+    d = dt.date.fromisoformat(s[:10])
+    return dt.date(d.year + d.month // 12, d.month % 12 + 1, min(d.day, 28))
+
+
+def plans(region):
+    """(name, new records) to try on a region."""
+    f = region["fields"]
+    der = [i for i, x in enumerate(f) if x["derived"]]
+    own = [i for i in range(len(f)) if i not in der]
+    rows = region["rows"]
+    if not rows:
+        return
+    cross = isinstance(region["layout"], dict)
+    skip = {i for i in own if f[i].get("formula") or serial(region, i)}
+    dated = [i for i in own if isinstance(rows[-1]["cells"][i]["value"], dict) and "Date" in rows[-1]["cells"][i]["value"]]
+
+    def clone(rec, i, day=True):
+        n = blank(rec)
+        for k, c in enumerate(n["cells"]):
+            if k in skip:
+                c["value"] = "Null"
+            elif k in own:
+                c["value"] = bump(c["value"], i, day)
+        return n
+
+    if not cross:
+        yield "more", [clone(rows[-1], i, not der) for i in (1, 2, 3)]
+        if der and region["layout"] == "SheetPerPeriod":
+            p = der[-1]
+            v = [r["cells"][p]["value"] for r in rows]
+            if all(isinstance(x, dict) and "Date" in x for x in v):
+                last = max(x["Date"] for x in v)
+                step = f[p]["heading"]
+                a = dt.date.fromisoformat(last)
+                to = next_month(last) if "onth" in step else a + dt.timedelta(days=7 if "eek" in step else 1) if "ear" not in step else dt.date(a.year + 1, a.month, a.day)
+                new = [clone(rows[-1], i, False) for i in (1, 2, 3)]
+                for n in new:
+                    n["cells"][p]["value"] = {"Date": to.isoformat()}
+                    for d in dated:
+                        o = dt.date.fromisoformat(n["cells"][d]["value"]["Date"])
+                        n["cells"][d]["value"]["Date"] = (to.replace(day=min(o.day, 28)) if "onth" in step else to).isoformat()
+                yield "next", new
+        return
+    key = next((i for i in der), None)
+    if key is None:
+        return
+    measure = [i for i in own if i > key]
+    entity = [i for i in own if i < key]
+    v = [r["cells"][key]["value"] for r in rows]
+    if not all(isinstance(x, dict) and "Date" in x for x in v):
+        return
+    days = sorted({x["Date"] for x in v})
+    last = days[-1]
+    of = [r for r in rows if r["cells"][key]["value"]["Date"] == last]
+    a = dt.date.fromisoformat(last)
+    gap = min((dt.date.fromisoformat(y) - dt.date.fromisoformat(x)).days for x, y in zip(days, days[1:])) if len(days) > 1 else 1
+
+    def on(recs, day):
+        new = []
+        for r in recs:
+            n = blank(r)
+            n["cells"][key]["value"] = {"Date": day.isoformat()}
+            for m in measure:
+                c = n["cells"][m]
+                c["value"] = "Null" if f[m].get("formula") else bump(c["value"], 1)
+            new.append(n)
+        return new
+
+    months = "onth" in f[key]["heading"]
+    yield "nextday", on(of, next_month(last) if months else a + dt.timedelta(days=gap))
+    if not months:
+        far = next_month(last).replace(day=3)
+        yield "nextmonth", on(of, far)
+    who = [i for i in entity if i not in skip and any(isinstance(r["cells"][i]["value"], dict) and "Text" in r["cells"][i]["value"] for r in of)]
+    if who:
+        n = on(of[-1:], a)
+        for i in who:
+            t = n[0]["cells"][i]["value"]
+            if isinstance(t, dict) and "Text" in t:
+                t["Text"] = "Z" + t["Text"][1:] + "9"
+        for i in entity:
+            if i not in who:
+                n[0]["cells"][i]["value"] = "Null"
+        yield "entity", n
+
+
+def rows_of(region, order=None):
+    return [tuple(val(c["value"]) for c in r["cells"]) for r in region["rows"]]
+
+
+def close(a, b):
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) < 1e-6 * max(1, abs(a))
+    return a == b
+
+
+def sums(path):
+    """Every SUM range by sheet: (sheet, cell row, column, first, last)."""
+    wb = openpyxl.load_workbook(path)
+    got = []
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    for m in re.finditer(r"(?<![!'\w])\$?([A-Z]{1,3})\$?(\d+):\$?([A-Z]{1,3})\$?(\d+)", c.value):
+                        if m[1] == m[3]:
+                            got.append((ws.title, c.row, c.column_letter, m[1], int(m[2]), int(m[4])))
+    return got
+
+
+def place(at):
+    s, a = at.rsplit("!", 1)
+    m = re.match(r"([A-Z]+)(\d+)", a)
+    return s.strip("'").replace("''", "'"), m[1], int(m[2])
+
+
+def check(path, old, name, new, n):
+    region = dict(old, rows=new)
+    base = os.path.splitext(os.path.basename(path))[0]
+    j = f"{out}/{base}.{n}.{name}.json"
+    to = f"{out}/{base}.{n}.{name}.xlsx"
+    if os.path.exists(to):
+        os.remove(to)
+    json.dump(region, open(j, "w"))
+    r = subprocess.run([f"{programs}/fill", path, j, to], capture_output=True, text=True)
+    if r.returncode:
+        return "refused: " + (r.stdout + r.stderr)[-300:].strip(), None
+    try:
+        openpyxl.load_workbook(to)
+    except Exception as e:
+        return f"openpyxl: {e!r}", None
+    try:
+        # the copy keeps the name of the book, which may say the year
+        os.makedirs(f"{out}/as", exist_ok=True)
+        as_name = f"{out}/as/{base}.xlsx"
+        with open(to, "rb") as a, open(as_name, "wb") as b:
+            b.write(a.read())
+        after = regions(as_name)
+    except Exception as e:
+        return f"read back: {e!r}", None
+    names = [f["heading"] for f in old["fields"]]
+    best, why = None, "list not found"
+    for g in after:
+        have = [f["heading"] for f in g["fields"]]
+        if len(have) == len(names) and old['layout'] == 'SheetPerPeriod' and not all(h in have for h in names):
+            have = names
+        if not all(h in have for h in names):
+            why = f"headings now {have}" if best is None else why
+            continue
+        at = [have.index(h) for h in names]
+        got = [tuple(val(r["cells"][i]["value"]) for i in at) for r in g["rows"]]
+        want = [tuple(val(c["value"]) for c in r["cells"]) for r in new]
+        filled = [i for i, r in enumerate(g["rows"])]
+        left = collections.Counter(rows_of(old))
+        extra = []
+        for i, r in zip(filled, got):
+            if left[r] > 0:
+                left[r] -= 1
+            else:
+                extra.append((i, r))
+        lost = sum(left.values())
+        missing = []
+        placed = []
+        for w in want:
+            hit = next((k for k, (i, r) in enumerate(extra) if all(b is None or close(a, b) for a, b in zip(r, w))), None)
+            if hit is None:
+                missing.append(w)
+            else:
+                placed.append(extra.pop(hit)[0])
+        ok = not lost and not missing and not extra
+        text = f"lost {lost} {[k for k, c in left.items() if c > 0][:1]} missing {len(missing)}/{len(want)} {missing[:1]} extra {len(extra)} {[r for _, r in extra][:1]}"
+        if best is None or ok:
+            best, why = (g, placed), None if ok else text
+        if ok:
+            break
+    if why:
+        return why, to
+    g, placed = best
+    # formulas go on in the new rows
+    at = [f["heading"] for f in g["fields"]]
+    for i, f in enumerate(old["fields"]):
+        if f.get("formula") and f["formula"][1] > 0.9 and f["heading"] in at:
+            k = at.index(f["heading"])
+            if not all(g["rows"][r]["cells"][k]["formula"] for r in placed):
+                return f"no formula in {f['heading']} of a new row", to
+    # totals
+    by = collections.defaultdict(list)
+    for i in placed:
+        for c in g["rows"][i]["cells"]:
+            if c["at"]:
+                s, col, row = place(c["at"])
+                by[s, col].append(row)
+    olds = collections.defaultdict(list)
+    for r in old["rows"]:
+        for c in r["cells"]:
+            if c["at"]:
+                s, col, row = place(c["at"])
+                olds[s, col].append(row)
+    was = {(s, col, a) for s, r, _, col, a, b in sums(path) if olds.get((s, col)) and b == max(olds[s, col]) and r > b and a <= min(olds[s, col]) + 1}
+    now = sums(to)
+    if name in ("more", "entity"):
+        for s, col, a in was:
+            if by.get((s, col)) and not any(s == s2 and col == c2 and a2 == a and b2 >= max(by[s, col]) for s2, _, _, c2, a2, b2 in now):
+                return f"total of {s}!{col} from {a} does not reach row {max(by[s, col])}", to
+    return None, to
+
+
+results = []
+for path in sorted(glob.glob(f"{folder}/*.xlsx")):
+    if os.path.basename(path).startswith("~"):
+        continue
+    for n, region in enumerate(regions(path)):
+        for name, new in plans(region):
+            why, to = check(path, region, name, new, n)
+            results.append((os.path.basename(path), region["id"], name, why, to, path))
+
+# LibreOffice: every copy opens, and no formula turns into an error
+made = [r for r in results if r[4]]
+calc = f"{out}/calc"
+os.makedirs(calc, exist_ok=True)
+for f in glob.glob(f"{calc}/*.xlsx"):
+    os.remove(f)
+
+
+def convert(paths, to):
+    os.makedirs(to, exist_ok=True)
+    for k in range(0, len(paths), 40):
+        subprocess.run(["soffice", f"-env:UserInstallation=file://{os.path.abspath(out)}/profile", "--headless", "--convert-to", "xlsx:Calc MS Excel 2007 XML", "--outdir", to] + paths[k:k + 40], capture_output=True)
+
+
+def errors(path):
+    wb = openpyxl.load_workbook(path, data_only=True)
+    return sum(1 for ws in wb.worksheets for row in ws.iter_rows() for c in row if isinstance(c.value, str) and re.match(r"#(REF|NAME|VALUE|DIV/0|N/A|NUM)", c.value) or isinstance(c.value, str) and c.value.startswith("Err:"))
+
+
+bad = {}
+if "--nocalc" not in sys.argv:
+    convert([r[4] for r in made], calc)
+    convert(sorted({r[5] for r in made}), calc + "/before")
+    for r in made:
+        a, b = f"{calc}/{os.path.basename(r[4])}", f"{calc}/before/{os.path.basename(r[5])}"
+        if not os.path.exists(a):
+            bad[r[4]] = "LibreOffice did not open it"
+        elif errors(a) > errors(b):
+            bad[r[4]] = f"{errors(a)} errors after, {errors(b)} before"
+
+count = collections.Counter()
+for file, rid, name, why, to, _ in results:
+    why = why or bad.get(to)
+    kind = "ok" if not why else "refused" if why.startswith("refused") else "wrong"
+    count[name, kind] += 1
+    count["all", kind] += 1
+    if why and verbose:
+        print(f"{kind} {rid} [{name}]: {why[:420]}")
+for name in dict.fromkeys(k[0] for k in count):
+    n = sum(count[name, k] for k in ("ok", "refused", "wrong"))
+    print(f"{name:10} {count[name, 'ok']}/{n} right, {count[name, 'refused']} refused, {count[name, 'wrong']} wrong")

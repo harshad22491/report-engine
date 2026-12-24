@@ -3,14 +3,18 @@
 mod cross;
 mod detect;
 mod formula;
+mod grid;
 mod join;
 mod legacy;
+mod pack;
 mod text;
+mod write;
 mod xlsx;
 mod xml;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use model::{Region, Value};
 use std::collections::HashMap;
+pub use write::{write, Options};
 
 /// A workbook as read. `problem` says in plain words why nothing (or not everything) could be read.
 #[derive(Clone, Debug, Default)]

@@ -63,16 +63,11 @@ pub(crate) struct Rel {
 }
 /// The relations of a part, targets as full names.
 pub(crate) fn rels(z: &mut Zip, of: &str) -> Vec<Rel> {
-    let (dir, file) = of.rsplit_once('/').unwrap_or(("", of));
-    let name = if dir.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{dir}/_rels/{file}.rels")
-    };
-    let Some(x) = part(z, &name) else {
-        return vec![];
-    };
-    Scan::new(&x)
+    part(z, &crate::pack::rels_name(of)).map_or(vec![], |x| read_rels(&x, of))
+}
+pub(crate) fn read_rels(x: &str, of: &str) -> Vec<Rel> {
+    let dir = of.rsplit_once('/').map_or("", |d| d.0);
+    Scan::new(x)
         .filter(|t| t.name == "Relationship" && t.kind != Kind::Close)
         .filter_map(|t| {
             let outside = t.attr("TargetMode").as_deref() == Some("External");

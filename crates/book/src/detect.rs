@@ -843,7 +843,11 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
         let o = &done[i].head;
         let most = out.iter().map(|t| t.body.len()).max().unwrap_or(0);
         // two notes under each other beside a real list
-        if out[i].body.len() == 1 && most >= 5 && look(g, o.top, o.c1, o.c2).styled == 0 && o.c2 - o.c1 < 3 {
+        if out[i].body.len() == 1
+            && most >= 5
+            && look(g, o.top, o.c1, o.c2).styled == 0
+            && o.c2 - o.c1 < 3
+        {
             return true;
         }
         out[i].body.is_empty()
@@ -1151,6 +1155,29 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
         let mut rec = hit * 2 >= usual && wrong * 2 <= hit.max(1) && hit > 0;
         if keys.is_empty() {
             rec = filled > 0;
+        }
+        // a new worker or order: named, with most days still blank
+        let named = keys
+            .iter()
+            .filter(|j| matches!(main[**j], Class::Text | Class::Date))
+            .count();
+        let said = keys
+            .iter()
+            .filter(|j| {
+                matches!(main[**j], Class::Text | Class::Date)
+                    && full[i * w + **j]
+                    && g.class_at(r, cols[**j].c) == main[**j]
+            })
+            .count();
+        if !rec
+            && !gap
+            && !after_total
+            && named > 0
+            && said == named
+            && filled >= 2
+            && usual > named * 3
+        {
+            rec = true;
         }
         if (after_total && gap || far) && fit * 10 < usual * 8 {
             rec = false;

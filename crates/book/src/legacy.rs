@@ -95,7 +95,7 @@ pub(crate) fn read(_name: &str, bytes: &[u8]) -> Result<Book, String> {
             ..Default::default()
         };
         if let calamine::Sheets::Xls(x) = &mut wb {
-            if let Some(m) = x.worksheet_merge_cells(&name) {
+            if let Ok(m) = x.merge_cells_by_sheet_name(&name) {
                 sh.merges = m
                     .iter()
                     .map(|d| [d.start.0, d.start.1, d.end.0, d.end.1])
