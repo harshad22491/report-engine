@@ -59,6 +59,17 @@ impl Job {
         }
     }
 }
+/// "MySQL 8.0.36 ...": from 8.0.14 the newer way of writing works. MariaDB and older ones get the older way.
+fn new_mysql(about: &str) -> bool {
+    let Some(v) = about.split("MySQL ").nth(1) else {
+        return false;
+    };
+    let mut n = v
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|x| x.parse::<u32>().unwrap_or(0));
+    let mut next = || n.next().unwrap_or(0);
+    (next(), next(), next()) >= (8, 0, 14)
+}
 /// Where the data is. The password is not here.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,9 +107,14 @@ pub struct DataSide {
     open: Option<Box<dyn source::Source>>,
     copy: Option<(Arc<Database>, Instant)>,
     regions: Option<BTreeMap<String, Arc<Region>>>,
+    queries: BTreeMap<String, String>,
 }
 impl DataSide {
-    fn connect(&self, doc: &SourceDoc, password: Option<String>) -> Result<Box<dyn source::Source>, String> {
+    fn connect(
+        &self,
+        doc: &SourceDoc,
+        password: Option<String>,
+    ) -> Result<Box<dyn source::Source>, String> {
         let net = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
         if !net {
             if doc.place.trim().is_empty() {
@@ -122,7 +138,10 @@ impl DataSide {
         };
         let port = match doc.port.trim() {
             "" => None,
-            p => Some(p.parse().map_err(|_| "The port is a number such as 1433.")?),
+            p => Some(
+                p.parse()
+                    .map_err(|_| "The port is a number such as 1433.")?,
+            ),
         };
         let mut options = BTreeMap::new();
         if doc.trust {
@@ -158,13 +177,104 @@ impl DataSide {
             return Ok(db.clone());
         }
         let s = self.source()?;
-        let db = Arc::new(s.load_all(&source::Limits::default()).map_err(|e| sentence(&e.to_string()))?);
+        let db = Arc::new(
+            s.load_all(&source::Limits::default())
+                .map_err(|e| sentence(&e.to_string()))?,
+        );
         self.copy = Some((db.clone(), Instant::now()));
         Ok(db)
     }
+    /// The SELECT for this rule: written once, when the tables are at hand, then kept in the company's folder.
+    fn query(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<String, String> {
+        let path = self.data.join("queries.json");
+        if self.queries.is_empty() {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            self.queries = serde_json::from_str(&text).unwrap_or_default();
+        }
+        let off: Vec<String> = when.days_off.iter().map(ToString::to_string).collect();
+        let dialect = self.source()?.dialect();
+        let about = json!([format!("{dialect:?}"), rule, exprs, off]).to_string();
+        let key = auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(about.as_bytes()));
+        if let Some(q) = self.queries.get(&key) {
+            return Ok(q.clone());
+        }
+        let db = self.database()?;
+        let fields: Vec<(String, Expr)> = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (format!("c{i}"), e.clone()))
+            .collect();
+        let opts = sql::Opts {
+            weekly_off: when.days_off.clone(),
+            holidays: vec![],
+            report_date: true,
+            // The data may change tomorrow: rely only on what the rule itself says.
+            trust_data: false,
+            case_sensitive: false,
+        };
+        let dialect = match dialect {
+            source::Dialect::Sqlite => sql::Dialect::Sqlite,
+            source::Dialect::SqlServer => sql::Dialect::SqlServer,
+            source::Dialect::Postgres => sql::Dialect::Postgres,
+            source::Dialect::MySql if new_mysql(&self.source()?.describe()) => sql::Dialect::MySql8,
+            source::Dialect::MySql => sql::Dialect::MySql57,
+        };
+        let q = sql::select(&db, rule, &fields, dialect, &opts)?;
+        // The remarks on top are for people; the guard lets nothing through but the SELECT.
+        let q: String = q
+            .sql
+            .lines()
+            .skip_while(|l| l.starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.queries.insert(key, q.clone());
+        let _ = std::fs::write(&path, json!(self.queries).to_string());
+        Ok(q)
+    }
+    fn select(
+        &mut self,
+        rule: &RowRule,
+        exprs: &[Expr],
+        day: NaiveDate,
+        when: &When,
+    ) -> Result<Vec<Made>, String> {
+        let query = self.query(rule, exprs, when)?;
+        let mut got = self.source()?.select(&query, day, day);
+        if matches!(
+            got,
+            Err(source::Error::Database(_) | source::Error::Open(_))
+        ) {
+            // A connection left open overnight may be gone: try once with a new one.
+            self.open = None;
+            got = self.source()?.select(&query, day, day);
+        }
+        let got = got.map_err(|e| sentence(&e.to_string()))?;
+        if let Some(cap) = got.cut {
+            return Err(format!("The database gave too much for one date ({cap}). Nothing is shown rather than a part."));
+        }
+        let t = got.table;
+        if t.columns.len() != exprs.len() + 1 {
+            return Err("The database answered with other columns than asked.".into());
+        }
+        let mut columns: Vec<_> = t.columns.into_iter().map(|c| c.cells.into_iter()).collect();
+        Ok((0..t.rows)
+            .map(|_| {
+                let mut cells = columns.iter_mut().map(|c| c.next().unwrap_or_default());
+                cells.next();
+                Made {
+                    day: Some(day),
+                    cells: cells.collect(),
+                }
+            })
+            .collect())
+    }
     /// The copy in memory goes after a while without use.
     pub fn rest(&mut self) {
-        if self.copy.as_ref().is_some_and(|c| c.1.elapsed().as_secs() > 900) {
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|c| c.1.elapsed().as_secs() > 900)
+        {
             self.copy = None;
         }
     }
@@ -206,17 +316,26 @@ fn book_names(dir: &Path) -> Vec<String> {
 }
 fn is_book(n: &str) -> bool {
     let n = n.to_lowercase();
-    [".xlsx", ".xlsm", ".xls", ".xlsb"].iter().any(|e| n.ends_with(e))
+    [".xlsx", ".xlsm", ".xls", ".xlsb"]
+        .iter()
+        .any(|e| n.ends_with(e))
 }
 /// `could not open: x` -> `Could not open: x.`
 fn sentence(s: &str) -> String {
     let mut c = s.trim().trim_end_matches('.').chars();
-    let first = c.next().map(|x| x.to_uppercase().to_string()).unwrap_or_default();
+    let first = c
+        .next()
+        .map(|x| x.to_uppercase().to_string())
+        .unwrap_or_default();
     format!("{first}{}.", c.as_str())
 }
 
 impl Engine for DataSide {
     fn rows(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<Vec<Made>, String> {
+        // Daily work: one date, one SELECT. Trying a rule on the old file: the copy in memory.
+        if let [day] = when.dates[..] {
+            return self.select(rule, exprs, day, when);
+        }
         let db = self.database()?;
         crate::desk::local::rows_in_memory(&db, rule, exprs, when)
     }
@@ -229,8 +348,13 @@ impl Engine for DataSide {
     fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String> {
         let region = self.region(id)?;
         let path = self.books_dir().join(&region.workbook);
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("The workbook {} cannot be read: {}", region.workbook, e.kind()))?;
+        let bytes = std::fs::read(path).map_err(|e| {
+            format!(
+                "The workbook {} cannot be read: {}",
+                region.workbook,
+                e.kind()
+            )
+        })?;
         fill_book(&region, &bytes, days)
     }
 }
@@ -253,9 +377,17 @@ impl Office {
         }
         let lock = std::fs::File::create(data.join("in-use")).map_err(say)?;
         if lock.try_lock().is_err() {
-            return Err(format!("The app is already running for {}.", data.display()));
+            return Err(format!(
+                "The app is already running for {}.",
+                data.display()
+            ));
         }
-        let words = |e| Refusal::from(e).json()["error"].as_str().unwrap_or("").to_string();
+        let words = |e| {
+            Refusal::from(e).json()["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
         let store = Sqlite::open(&data.join("company.db")).map_err(words)?;
         let id = match store.meta("id").map_err(words)? {
             Some(id) => id,
@@ -321,12 +453,17 @@ impl Office {
         let mut s = side
             .connect(&doc, password.clone())
             .map_err(Refusal::wrong)?;
-        let cat = s.catalog().map_err(|e| Refusal::wrong(sentence(&e.to_string())))?;
+        let cat = s
+            .catalog()
+            .map_err(|e| Refusal::wrong(sentence(&e.to_string())))?;
         let tables = cat.tables.iter().filter(|t| !t.view).count();
         if tables == 0 {
             return Err(Refusal::wrong("Connected, but this login sees no tables."));
         }
-        doc.about = Some(format!("Connected to {}. {tables} tables can be read.", s.describe()));
+        doc.about = Some(format!(
+            "Connected to {}. {tables} tables can be read.",
+            s.describe()
+        ));
         doc.warning = matches!(s.access(), Ok(source::Access::CanWrite)).then(|| {
             "This login could also change data. The app only reads, but a login that can only read is safer. Ask whoever looks after the database for one.".into()
         });
@@ -336,7 +473,9 @@ impl Office {
             None => true,
         };
         match password {
-            Some(p) if !p.is_empty() => secret::put(&self.id, &self.data, &p).map_err(Refusal::Broken)?,
+            Some(p) if !p.is_empty() => {
+                secret::put(&self.id, &self.data, &p).map_err(Refusal::Broken)?
+            }
             Some(_) => secret::drop(&self.id, &self.data).map_err(Refusal::Broken)?,
             None => {}
         }
@@ -355,7 +494,11 @@ impl Office {
         self.idle()?;
         let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
         let odd = |c: char| c.is_control() || "<>:\"|?*".contains(c);
-        if !is_book(name) || name.starts_with('.') || name.contains(odd) || name.chars().count() > 150 {
+        if !is_book(name)
+            || name.starts_with('.')
+            || name.contains(odd)
+            || name.chars().count() > 150
+        {
             return Err(Refusal::wrong("This is not the name of an Excel file."));
         }
         if bytes.len() > BIGGEST_BOOK {
@@ -396,7 +539,9 @@ impl Office {
     }
     fn idle(&self) -> Answer<()> {
         if held(&self.job).running {
-            return Err(Refusal::Conflict("The search is still running. Wait until it is done.".into()));
+            return Err(Refusal::Conflict(
+                "The search is still running. Wait until it is done.".into(),
+            ));
         }
         Ok(())
     }
@@ -432,7 +577,10 @@ impl Office {
             let t = Instant::now();
             let work = std::panic::AssertUnwindSafe(|| office.search(&who));
             let r = std::panic::catch_unwind(work).unwrap_or_else(|_| {
-                Err("The search broke off because of a fault in the engine. Nothing was changed.".into())
+                Err(
+                    "The search broke off because of a fault in the engine. Nothing was changed."
+                        .into(),
+                )
             });
             let mut j = held(&office.job);
             j.running = false;
@@ -478,17 +626,26 @@ impl Office {
         }
         let lines: usize = regions.iter().map(|r| r.rows.len()).sum();
         held(&self.job).next(Some(
-            format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" ")).trim().to_string(),
+            format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" "))
+                .trim()
+                .to_string(),
         ));
-        let findings = search_rules(&db, &regions, |s| held(&self.job).say(s));
+        let findings = find::find(&db, &regions, &find::Opts::default(), &|what, part| {
+            held(&self.job).say(format!("{}% {what}", (part * 100.0) as u32));
+        });
         held(&self.job).next(Some(format!("{} reports", findings.len())));
         let mut tool = DataSide {
             data: self.data.clone(),
             id: self.id.clone(),
             source: doc,
             copy: Some((db.clone(), Instant::now())),
-            regions: Some(regions.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect()),
-            open: None,
+            regions: Some(
+                regions
+                    .into_iter()
+                    .map(|r| (r.id.clone(), Arc::new(r)))
+                    .collect(),
+            ),
+            ..DataSide::default()
         };
         // Worked out aside, then kept in one go.
         let mut desk = held(&self.desk);
@@ -521,7 +678,10 @@ impl Office {
             if !again {
                 return Ok(());
             }
-            path = dir.join(format!("company-{day}-{}.db", Clock::now().format("%H%M%S")));
+            path = dir.join(format!(
+                "company-{day}-{}.db",
+                Clock::now().format("%H%M%S")
+            ));
         }
         held(&self.desk).store.copy_to(&path)?;
         tidy(&dir, ".db", BACKUPS);
@@ -549,7 +709,4 @@ impl Office {
 /// A fault in one request must not lock everybody else out.
 pub fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-fn search_rules(_db: &Database, _regions: &[Region], _say: impl FnMut(String)) -> Vec<Finding> {
-    vec![]
 }

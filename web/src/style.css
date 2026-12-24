@@ -100,6 +100,10 @@ label, .field label { font-weight: 550; font-size: .92rem; }
 fieldset { border: 0; padding: 0; margin: 0; }
 legend { padding: 0 0 .25rem; font-weight: 550; font-size: .92rem; }
 .tick { display: inline-flex; align-items: center; gap: .35rem; font-weight: 400; }
+.fields .tick { display: flex; align-items: flex-start; gap: .6rem; }
+.fields .tick input { flex: none; margin-top: .25em; }
+.fields .tick .faint { display: block; }
+.fields [hidden] { display: none; }
 .hint { font-size: .86rem; color: var(--faint); }
 .picker { display: grid; gap: .2rem; }
 .picker label { font-size: .82rem; color: var(--faint); }

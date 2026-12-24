@@ -53,10 +53,10 @@ export interface DayRow {
   key: string; by_hand: boolean; gone: boolean; left_out: { by: string; at: string } | null; cells: DayCell[];
 }
 export interface Day {
-  report: string; title: string; day: string; door: 'open' | 'late' | 'closed' | 'future'; until: string;
+  report: string; title: string; day: string; door: 'open' | 'late' | 'closed' | 'book' | 'future'; until: string;
   may_type: boolean; may_correct: boolean; needs_reason: boolean; columns: DayColumn[]; rows: DayRow[];
   missing: number; rows_from_db: boolean; generated: { by: string; at: string; times: number } | null;
-  in_old_file: boolean; saved?: number;
+  workbook: string; saved?: number;
 }
 export interface HistoryEvent {
   id: number; at: string; by: string; kind: string; report?: string; day?: string; detail: Record<string, any>;

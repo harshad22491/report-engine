@@ -120,7 +120,7 @@ function dropZone(id: string, accept: string, take: (f: Iterable<File>) => void)
 }
 
 // ------------------------------------------------------------ the local app
-interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; about: string | null; warning: string | null; ready: boolean }
+interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; ready: boolean }
 interface SetupInfo { source: Source; books: BookFile[] }
 const kinds: [string, string][] = [['mssql', 'SQL Server'], ['mysql', 'MySQL or MariaDB'], ['postgres', 'PostgreSQL'], ['sqlite', 'SQLite file'], ['folder', 'Folder of CSV or Excel exports']];
 async function appStart(root: HTMLElement, http: Http) {
@@ -138,15 +138,26 @@ async function appStart(root: HTMLElement, http: Http) {
   const user = input('user', 'User name', s.user);
   const password = input('password', 'Password', '', { type: 'password', autocomplete: 'new-password', placeholder: s.has_password ? 'saved; type only to change' : '' });
   const place = input('place', 'File or folder on this computer', s.place, { placeholder: 'C:\\Data\\shop.sqlite' });
-  const net = h('div', { class: 'fields' }, server.field, port.field, database.field, user.field, password.field);
+  const tick = (id: string, label: string, hint: string, on: boolean) => {
+    const box = h('input', { id: 'db-' + id, type: 'checkbox', checked: on, onchange: () => sync() });
+    return { box, field: h('label', { class: 'tick', for: 'db-' + id }, box, h('span', null, label, h('span', { class: 'faint small' }, hint))) };
+  };
+  const windows = tick('windows', 'Sign in as the Windows user', 'No name or password here: the database knows the person who runs this app.', s.windows);
+  const trust = tick('trust', 'Accept the server’s own certificate', 'Tick only when connecting fails because of the certificate, and the server is in your own network.', s.trust);
+  const net = h('div', { class: 'fields' }, server.field, port.field, database.field, windows.field, user.field, password.field, trust.field);
   const isNet = () => ['mssql', 'mysql', 'postgres'].includes(kind.value);
-  const sync = () => { net.hidden = !isNet(); place.field.hidden = isNet(); };
+  const sync = () => {
+    net.hidden = !isNet();
+    place.field.hidden = isNet();
+    windows.field.hidden = kind.value !== 'mssql';
+    user.field.hidden = password.field.hidden = kind.value === 'mssql' && windows.box.checked;
+  };
   sync();
   const said = h('div', { 'aria-live': 'polite' }, s.about ? connected(s) : null);
   const connect = button('Connect', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
     fill(said, h('p', { class: 'faint' }, 'Trying…'));
     try {
-      const n = await http.post<Source>('setup/database', { kind: kind.value, server: server.box.value, port: port.box.value, database: database.box.value, user: user.box.value, password: password.box.value, place: place.box.value });
+      const n = await http.post<Source>('setup/database', { kind: kind.value, server: server.box.value, port: port.box.value, database: database.box.value, user: user.box.value, password: password.box.value, trust: trust.box.checked, windows: kind.value === 'mssql' && windows.box.checked, place: place.box.value });
       password.box.value = '';
       info.source = n;
       fill(said, connected(n));

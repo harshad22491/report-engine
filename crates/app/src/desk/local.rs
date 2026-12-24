@@ -58,6 +58,29 @@ impl Engine for Local {
         fill_book(&region, book, days)
     }
 }
-pub fn fill_book(_region: &Region, _book: &[u8], _days: &[FillDay]) -> Result<Filled, String> {
-    Err("Filling the workbook is not built yet.".into())
+/// The company's own workbook with the new rows in place. What was in it stays.
+pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled, String> {
+    let new: Vec<Record> = days
+        .iter()
+        .flat_map(|d| &d.rows)
+        .map(|r| Record {
+            cells: r
+                .iter()
+                .map(|v| Cell {
+                    value: v.clone().unwrap_or_default(),
+                    ..Cell::default()
+                })
+                .collect(),
+        })
+        .collect();
+    let bytes = book::write(old, region, &new, &book::Options::default())?;
+    let name = std::path::Path::new(&region.workbook);
+    let part =
+        |x: Option<&std::ffi::OsStr>| x.map_or(String::new(), |x| x.to_string_lossy().into_owned());
+    let day = days.last().map_or(String::new(), |d| format!(" {}", d.day));
+    Ok(Filled {
+        name: format!("{}{day}.{}", part(name.file_stem()), part(name.extension())),
+        bytes,
+        notes: vec![],
+    })
 }

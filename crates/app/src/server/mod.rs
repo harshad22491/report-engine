@@ -25,9 +25,9 @@ pub fn serve(o: Options, ready: impl FnOnce(&str)) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
         let at = std::net::SocketAddr::from(([127, 0, 0, 1], o.port));
-        let door = tokio::net::TcpListener::bind(at).await.map_err(|e| {
-            format!("Port {} on this computer cannot be used: {e}", o.port)
-        })?;
+        let door = tokio::net::TcpListener::bind(at)
+            .await
+            .map_err(|e| format!("Port {} on this computer cannot be used: {e}", o.port))?;
         let port = door.local_addr().map_err(|e| e.to_string())?.port();
         let keeper = office.clone();
         tokio::spawn(async move {
@@ -49,10 +49,19 @@ pub fn serve(o: Options, ready: impl FnOnce(&str)) -> Result<(), String> {
 /// One copy per day: at start-up when today has none, else in the first minutes after midnight.
 fn nightly(o: &Office) {
     let day = now().today;
-    if !o.data.join("backups").join(format!("company-{day}.db")).exists() {
+    if !o
+        .data
+        .join("backups")
+        .join(format!("company-{day}.db"))
+        .exists()
+    {
         let t = std::time::Instant::now();
         let ok = o.backup(day, false).is_ok();
-        o.log.line("backup", if ok { 200 } else { 500 }, t.elapsed().as_millis());
+        o.log.line(
+            "backup",
+            if ok { 200 } else { 500 },
+            t.elapsed().as_millis(),
+        );
     }
     held(&o.side).rest();
 }

@@ -31,6 +31,8 @@ pub enum Door {
     /// The same, after the date itself.
     Late,
     Closed,
+    /// Its entries stand in the old workbook already; they stay as the staff wrote them.
+    Book,
     /// The date has not come yet.
     Future,
 }
@@ -271,6 +273,9 @@ impl<S: Store> Desk<S> {
             frozen,
         };
         (sheet.door, sheet.until) = door(day, now.today, self.company()?.late_days);
+        if sheet.report.old_days.contains(&day) {
+            sheet.door = Door::Book;
+        }
         fixed_columns(&mut sheet, day);
         Ok((day, sheet))
     }
@@ -291,7 +296,7 @@ impl<S: Store> Desk<S> {
         let may_type = match s.door {
             Door::Open | Door::Late => true,
             Door::Closed => who.admin,
-            Door::Future => false,
+            Door::Future | Door::Book => false,
         };
         let columns: Vec<_> = r
             .fields
@@ -333,12 +338,12 @@ impl<S: Store> Desk<S> {
             .collect();
         json!({
             "report": r.id, "title": r.title, "day": day, "door": s.door, "until": s.until,
-            "may_type": may_type, "may_correct": who.admin && s.door != Door::Future,
+            "may_type": may_type, "may_correct": who.admin && !matches!(s.door, Door::Future | Door::Book),
             "needs_reason": s.door == Door::Closed,
             "columns": columns, "rows": rows, "missing": s.missing(),
             "rows_from_db": s.use_.rows_from_db(),
             "generated": s.frozen.as_ref().map(|f| json!({"by": f.by, "at": f.at, "times": f.times})),
-            "in_old_file": r.to.is_some_and(|t| day <= t) && r.from.is_some_and(|f| day >= f),
+            "workbook": r.workbook,
         })
     }
 
@@ -355,6 +360,7 @@ impl<S: Store> Desk<S> {
         let reason = q.reason.trim();
         match s.door {
             Door::Future => return Err(Refusal::Conflict("This date has not come yet.".into())),
+            Door::Book => return Err(in_book()),
             Door::Closed if !who.admin => {
                 return Err(Refusal::Conflict(format!(
                 "This date closed after {}. An administrator can still add a value, with a reason.",
@@ -505,6 +511,7 @@ impl<S: Store> Desk<S> {
     fn may_change_rows(&self, who: &Actor, s: &Sheet, reason: &str) -> Answer<()> {
         match s.door {
             Door::Future => Err(Refusal::Conflict("This date has not come yet.".into())),
+            Door::Book => Err(in_book()),
             Door::Closed if !who.admin => Err(Refusal::Conflict(
                 "This date is closed. Ask an administrator.".into(),
             )),
@@ -666,6 +673,9 @@ impl<S: Store> Desk<S> {
         if s.door == Door::Future {
             return Err(Refusal::Conflict("This date has not come yet.".into()));
         }
+        if s.door == Door::Book {
+            return Err(in_book());
+        }
         if !s.rows.iter().any(Line::counts) {
             return Err(Refusal::Conflict("There are no rows on this date.".into()));
         }
@@ -683,12 +693,15 @@ impl<S: Store> Desk<S> {
         let mut days = vec![];
         for name in self.store.docs(&frozen_name(&q.report, None))? {
             let d: Option<NaiveDate> = name.rsplit('/').next().and_then(|d| d.parse().ok());
-            if let Some(d) = d.filter(|d| *d < day) {
+            if let Some(d) = d.filter(|d| *d < day && !s.report.old_days.contains(d)) {
                 let (_, other) = self.sheet(engine, now, &q.report, Some(d))?;
                 days.push(fill_day(&other, d));
             }
         }
         days.push(fill_day(&s, day));
+        days.sort_by_key(|d| d.day);
+        let region = engine.region(&q.report).map_err(Refusal::Broken)?;
+        number_on(&s.report, &s.use_, &region, &mut days);
         let mut out = engine.fill(&q.report, &days).map_err(Refusal::Broken)?;
         let kept = Frozen {
             times: s.frozen.as_ref().map_or(0, |f| f.times) + 1,
@@ -722,36 +735,81 @@ impl<S: Store> Desk<S> {
     }
 }
 
+fn in_book() -> Refusal {
+    Refusal::Conflict(
+        "This date already stands in the old workbook. Its entries stay as they are.".into(),
+    )
+}
 fn frozen_name(report: &str, day: impl Into<Option<NaiveDate>>) -> String {
     match day.into() {
         Some(d) => format!("frozen/{report}/{d}"),
         None => format!("frozen/{report}/"),
     }
 }
-/// Dates, fixed words and running numbers.
+/// The part of a list within which a running number counts on.
+/// `None`: the number goes on through the whole list, so it is known only when the workbook is filled.
+fn number_group(
+    r: &Report,
+    restart: &Option<String>,
+    day: NaiveDate,
+    at: impl Fn(usize) -> Value,
+) -> String {
+    match restart {
+        None => String::new(),
+        Some(h) => match r.fields.iter().position(|x| &x.heading == h) {
+            Some(f) if Some(f) == r.day_field => day.to_string(),
+            Some(f) => text::value(&at(f)),
+            None => day.format("%Y-%m").to_string(),
+        },
+    }
+}
+/// Dates, fixed words and the numbers that start again every day.
 fn fixed_columns(s: &mut Sheet, day: NaiveDate) {
-    let mut counters: HashMap<usize, (String, i64)> = HashMap::new();
+    let mut k = 0;
     for i in 0..s.rows.len() {
+        k += s.rows[i].counts() as i64;
         for f in 0..s.report.fields.len() {
             if s.report.day_field == Some(f) && s.rows[i].base[f].is_blank() {
                 s.rows[i].base[f] = Value::Date(day);
             }
+            let daily = |h: &String| {
+                let at = s.report.fields.iter().position(|x| &x.heading == h);
+                at.is_some() && at == s.report.day_field
+            };
             match &s.use_.columns[f] {
                 Use::Constant(v) => s.rows[i].base[f] = v.clone(),
-                Use::Running(restart) if s.rows[i].counts() => {
-                    let group = restart
-                        .as_ref()
-                        .and_then(|h| s.report.fields.iter().position(|x| &x.heading == h))
-                        .map(|g| text::value(&s.value(&s.rows[i], g)))
-                        .unwrap_or_default();
-                    let c = counters.entry(f).or_insert_with(|| (group.clone(), 0));
-                    if c.0 != group {
-                        *c = (group, 0);
-                    }
-                    c.1 += 1;
-                    s.rows[i].base[f] = Value::Int(c.1);
+                Use::Running(Some(h)) if s.rows[i].counts() && daily(h) => {
+                    s.rows[i].base[f] = Value::Int(k)
                 }
                 _ => {}
+            }
+        }
+    }
+}
+/// Numbers the new rows on from the last row of the workbook.
+fn number_on(r: &Report, use_: &Effective, region: &Region, days: &mut [FillDay]) {
+    for f in 0..r.fields.len() {
+        let Use::Running(restart) = &use_.columns[f] else {
+            continue;
+        };
+        let last = region.rows.iter().rev().find_map(|x| {
+            let n = x.cells.get(f)?.value.as_f64()?;
+            let day = r.day_field.and_then(|d| x.cells.get(d)?.value.as_date());
+            let group = number_group(r, restart, day.or(r.to).unwrap_or_default(), |i| {
+                x.cells[i].value.clone()
+            });
+            Some((group, n as i64))
+        });
+        let mut at = last.unwrap_or_default();
+        for d in days.iter_mut() {
+            for row in &mut d.rows {
+                let group = number_group(r, restart, d.day, |i| row[i].clone().unwrap_or_default());
+                at = if group == at.0 {
+                    (group, at.1 + 1)
+                } else {
+                    (group, 1)
+                };
+                row[f] = Some(Value::Int(at.1));
             }
         }
     }

@@ -6,7 +6,8 @@ use std::path::Path;
 mod place {
     use super::Path;
     fn entry(company: &str, _data: &Path) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(&format!("ReportEngine:{company}"), "database").map_err(|e| e.to_string())
+        keyring::Entry::new(&format!("ReportEngine:{company}"), "database")
+            .map_err(|e| e.to_string())
     }
     pub fn put(company: &str, data: &Path, secret: &str) -> Result<(), String> {
         entry(company, data)?

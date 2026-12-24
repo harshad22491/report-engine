@@ -1,0 +1,139 @@
+// Walks through all four screens as a person would, at phone and laptop width, and keeps a picture of each step.
+//   node tests/walk.mjs app <report-engine-app> <practice company folder> [yyyy-mm-dd]
+//   node tests/walk.mjs try <index.html> [company number]
+// Pictures and the workbook that Generate made go to tests/shots/ (never into git). Without the files it is skipped.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const [mode, target, third, fourth] = process.argv.slice(2);
+if (!target || !existsSync(target) || (mode === 'app' && !existsSync(third ?? ''))) { console.log('skipped: nothing to run'); process.exit(0); }
+const shots = join(dirname(fileURLToPath(import.meta.url)), 'shots');
+mkdirSync(shots, { recursive: true });
+const check = (ok, what) => { if (!ok) throw new Error('failed: ' + what); console.log('ok', what); };
+
+let server, folder, address;
+if (mode === 'app') {
+  folder = mkdtempSync(join(tmpdir(), 'report-engine-walk-'));
+  const port = 4900 + (process.pid % 90);
+  server = spawn(target, ['--data', join(folder, 'company'), '--port', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  address = `http://127.0.0.1:${port}/`;
+  for (let i = 0; i < 100; i++) {
+    if (await fetch(address + 'api/health').then((r) => r.ok, () => false)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+} else address = pathToFileURL(resolve(target)).href;
+
+const browser = await chromium.launch();
+const wrong = [];
+try {
+  const page = await (await browser.newContext({ viewport: { width: 1366, height: 860 }, acceptDownloads: true })).newPage();
+  page.on('console', (m) => { if (m.type() === 'error') wrong.push(m.text()); });
+  page.on('pageerror', (e) => wrong.push(String(e)));
+  page.on('request', (r) => { if (!r.url().startsWith(address.split('/').slice(0, 3).join('/')) && !/^(blob|data):/.test(r.url())) wrong.push('asked for ' + r.url()); });
+  const look = async (name, dark = false) => {
+    for (const [w, h] of [[1366, 860], [390, 844]]) {
+      await page.setViewportSize({ width: w, height: h });
+      const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      if (wide > 0) wrong.push(`${name} at ${w}: ${wide} px too wide`);
+      await page.screenshot({ path: join(shots, `${mode}-${name}-${w}.png`) });
+      if (dark) {
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await page.screenshot({ path: join(shots, `${mode}-${name}-${w}-dark.png`) });
+        await page.emulateMedia({ colorScheme: 'light' });
+      }
+    }
+    await page.setViewportSize({ width: 1366, height: 860 });
+  };
+  await page.goto(address);
+  if (mode === 'app') {
+    await page.getByLabel('Company').fill('Practice Company');
+    await page.getByLabel('Your name').fill('Asha');
+    await page.locator('input[type=password]').first().fill('correct horse');
+    const again = page.locator('input[type=password]').nth(1);
+    if (await again.count()) await again.fill('correct horse');
+    await look('0-first');
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading', { name: 'Set up' }).waitFor();
+    await look('1-setup-empty');
+    await page.getByLabel('Kind').selectOption('sqlite');
+    await page.getByLabel('File or folder').fill(resolve(third, 'db.sqlite'));
+    await page.getByRole('button', { name: 'Connect' }).click();
+    await page.locator('.good-box').waitFor({ timeout: 60000 });
+    const books = join(third, 'books');
+    await page.locator('#file-books').setInputFiles(readdirSync(books).filter((n) => /\.xls[xm]?$/.test(n)).map((n) => join(books, n)));
+    await page.locator('.files li').first().waitFor();
+    await look('1-setup', true);
+    await page.getByRole('button', { name: 'Find the rules' }).click();
+  } else {
+    await page.locator('.company').first().waitFor({ timeout: 60000 });
+    await look('1-setup', true);
+    await page.locator('.company button').nth(Number(third ?? 0)).click();
+  }
+  await page.locator('.steps').waitFor();
+  await look('2-working');
+  const from = Date.now();
+  await page.waitForFunction(() => location.hash.startsWith('#/proof') || document.querySelector('.problem'), null, { timeout: 900000 });
+  check(!(await page.locator('.problem').count()), `the search ends well, after ${Math.round((Date.now() - from) / 1000)} s`);
+  await page.locator('main h1').waitFor();
+  await look('3-proof', true);
+  const columns = page.locator('main [data-column], main .columns button, main table button');
+  check((await columns.count()) > 0, 'the proof lists columns');
+  await columns.first().click();
+  await page.waitForTimeout(400);
+  await look('4-column', true);
+  await page.keyboard.press('Escape');
+  await page.locator('nav a', { hasText: 'Mistakes' }).first().click();
+  await page.waitForTimeout(600);
+  await look('5-mistakes', true);
+  await page.locator('nav a', { hasText: 'Daily' }).first().click();
+  await page.locator('#date').waitFor();
+  if (fourth) {
+    const [y, m, d] = fourth.split('-');
+    await page.locator('#date').fill(`${d}/${m}/${y}`);
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(1500);
+  }
+  await look('6-daily', true);
+  const boxes = page.locator('input.cell');
+  const n = await boxes.count();
+  console.log(`${await page.locator('table.grid tbody tr').count()} rows, ${n} cells to type`);
+  if (n) {
+    const kind = await boxes.first().getAttribute('inputmode');
+    await boxes.first().fill(kind === 'decimal' || kind === 'numeric' ? '7' : 'Checked by hand');
+    await look('7-typing');
+    await page.keyboard.press('Control+s');
+    await page.locator('button.saved').first().waitFor();
+    check(true, 'a typed value is saved and locked');
+    await look('8-saved');
+  }
+  const wait = page.waitForEvent('download', { timeout: 60000 }).then((d) => d, () => null);
+  await page.getByRole('button', { name: 'Generate' }).first().click();
+  await page.waitForTimeout(500);
+  const sure = page.locator('dialog button.main');
+  if (await sure.count()) { await look('9-ask'); await sure.first().click(); }
+  const got = await wait;
+  if (got) {
+    const to = join(shots, `${mode}-made-${got.suggestedFilename()}`);
+    await got.saveAs(to);
+    writeFileSync(join(shots, `${mode}-made.txt`), to);
+    check(true, 'Generate gives back ' + got.suggestedFilename());
+  } else wrong.push('Generate gave no file: ' + (await page.locator('.note, [role=alert]').allTextContents()).join(' | '));
+  await look('10-generated');
+  await page.locator('nav a', { hasText: 'History' }).first().click();
+  await page.waitForTimeout(600);
+  await look('11-history', true);
+} catch (e) {
+  wrong.push(String(e));
+} finally {
+  await browser.close();
+  server?.kill();
+  if (folder) rmSync(folder, { recursive: true, force: true });
+}
+for (const w of wrong) console.log('WRONG', w);
+process.exit(wrong.length ? 1 : 0);

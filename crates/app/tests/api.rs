@@ -1,0 +1,431 @@
+//! The local app from outside: who may ask, sign-in, roles, one company per folder, set up to daily work.
+//! Everything it needs is made while it runs, in a temporary folder.
+#![cfg(feature = "server")]
+mod common;
+use app::server::{http, office::Office};
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use serde_json::{json, Value as Json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const PORT: u16 = 4870;
+struct Folder(PathBuf);
+impl Folder {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("report-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Folder(p)
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+struct Client {
+    app: axum::Router,
+    office: Arc<Office>,
+    cookie: String,
+}
+impl Client {
+    fn new(dir: &Folder) -> Self {
+        let office = Arc::new(Office::open(&dir.0.join("company")).unwrap());
+        let app = http::router(http::App {
+            office: office.clone(),
+            port: PORT,
+        });
+        Client {
+            app,
+            office,
+            cookie: String::new(),
+        }
+    }
+    fn request(&self, path: &str, body: impl Into<Body>) -> Request<Body> {
+        Request::post(path)
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+            .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+            .header("x-requested-by", "report-engine")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, &self.cookie)
+            .body(body.into())
+            .unwrap()
+    }
+    async fn send(&mut self, r: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let a = self.app.clone().oneshot(r).await.unwrap();
+        if let Some(c) = a.headers().get(header::SET_COOKIE) {
+            let c = c.to_str().unwrap();
+            assert!(
+                c.contains("HttpOnly") && c.contains("SameSite=Strict"),
+                "{c}"
+            );
+            self.cookie = c.split(';').next().unwrap().into();
+        }
+        let s = a.status();
+        (s, to_bytes(a.into_body(), 1 << 26).await.unwrap().to_vec())
+    }
+    async fn ask(&mut self, path: &str, a: Json) -> (u16, Json) {
+        let r = self.request(path, a.to_string());
+        let (s, b) = self.send(r).await;
+        (s.as_u16(), serde_json::from_slice(&b).unwrap_or(Json::Null))
+    }
+    async fn ok(&mut self, path: &str, a: Json) -> Json {
+        let (s, j) = self.ask(path, a).await;
+        assert_eq!(s, 200, "{path}: {j}");
+        j
+    }
+    async fn start(dir: &Folder) -> Self {
+        let mut c = Client::new(dir);
+        c.ok(
+            "/api/first",
+            json!({"company": "Test & Sons", "name": "Boss", "password": "correct horse"}),
+        )
+        .await;
+        c
+    }
+}
+
+#[tokio::test]
+async fn only_the_apps_own_page_may_ask() {
+    let dir = Folder::new("gate");
+    let mut c = Client::start(&dir).await;
+    let cases: [(&str, &str, bool); 5] = [
+        ("host", "evil.example:4870", false),
+        ("host", "127.0.0.1:9999", false),
+        ("origin", "http://evil.example", false),
+        ("origin", "null", false),
+        ("sec-fetch-site", "cross-site", false),
+    ];
+    for (k, v, _) in cases {
+        let mut r = c.request("/api/desk/status", "{}");
+        r.headers_mut().insert(k, v.parse().unwrap());
+        assert_eq!(c.send(r).await.0, StatusCode::FORBIDDEN, "{k}: {v}");
+    }
+    let mut r = c.request("/api/desk/status", "{}");
+    r.headers_mut().remove("x-requested-by");
+    assert_eq!(c.send(r).await.0, StatusCode::FORBIDDEN);
+    let mut r = c.request("/api/desk/status", "{}");
+    r.headers_mut().remove("host");
+    assert_eq!(c.send(r).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(c.ask("/api/desk/status", json!({})).await.0, 200);
+    let page = Request::get("/")
+        .header("host", format!("localhost:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    let a = c.app.clone().oneshot(page).await.unwrap();
+    assert_eq!(a.status(), 200);
+    assert_eq!(a.headers()["x-frame-options"], "DENY");
+    let csp = a.headers()["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains("connect-src 'self'") && !csp.contains("script-src 'unsafe"),
+        "{csp}"
+    );
+}
+
+#[tokio::test]
+async fn signing_in_and_roles() {
+    let dir = Folder::new("roles");
+    let mut boss = Client::start(&dir).await;
+    let again = json!({"company": "X", "name": "Thief", "password": "correct horse"});
+    assert_eq!(
+        boss.ask("/api/first", again).await.0,
+        409,
+        "only the first one becomes administrator"
+    );
+    boss.ok(
+        "/api/people/add",
+        json!({"name": "Clerk", "password": "blue bicycle"}),
+    )
+    .await;
+    assert_eq!(
+        boss.ask(
+            "/api/people/add",
+            json!({"name": "clerk", "password": "blue bicycle"})
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        boss.ask(
+            "/api/people/add",
+            json!({"name": "Shorty", "password": "short"})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        boss.ask(
+            "/api/people/change",
+            json!({"name": "Boss", "admin": false})
+        )
+        .await
+        .0,
+        409,
+        "one administrator stays"
+    );
+
+    let mut clerk = Client {
+        app: boss.app.clone(),
+        office: boss.office.clone(),
+        cookie: String::new(),
+    };
+    assert_eq!(clerk.ask("/api/desk/status", json!({})).await.0, 401);
+    assert_eq!(
+        clerk
+            .ask(
+                "/api/login",
+                json!({"name": "Clerk", "password": "wrong password"})
+            )
+            .await
+            .0,
+        400
+    );
+    clerk
+        .ok(
+            "/api/login",
+            json!({"name": "CLERK", "password": "blue bicycle"}),
+        )
+        .await;
+    assert_eq!(
+        clerk.ok("/api/desk/status", json!({})).await["user"],
+        json!({"name": "Clerk", "admin": false})
+    );
+    for (path, a) in [
+        ("/api/people", json!({})),
+        (
+            "/api/people/add",
+            json!({"name": "Friend", "password": "blue bicycle"}),
+        ),
+        (
+            "/api/people/change",
+            json!({"name": "Clerk", "admin": true}),
+        ),
+        ("/api/setup/info", json!({})),
+        ("/api/setup/start", json!({})),
+        ("/api/setup/remove", json!({"name": "a.xlsx"})),
+        (
+            "/api/setup/database",
+            json!({"kind": "sqlite", "place": "/etc"}),
+        ),
+        ("/api/desk/settings", json!({"late_days": 300})),
+        ("/api/backup", json!({})),
+    ] {
+        assert_eq!(clerk.ask(path, a).await.0, 403, "{path}");
+    }
+    // Switched off: the open session ends at once.
+    boss.ok(
+        "/api/people/change",
+        json!({"name": "Clerk", "active": false}),
+    )
+    .await;
+    assert_eq!(clerk.ask("/api/desk/status", json!({})).await.0, 401);
+    // Signed out: the old cookie is worth nothing.
+    let old = boss.cookie.clone();
+    boss.ok("/api/logout", json!({})).await;
+    boss.cookie = old;
+    assert_eq!(boss.ask("/api/desk/status", json!({})).await.0, 401);
+}
+
+#[tokio::test]
+async fn guessing_passwords_is_slowed_down() {
+    let dir = Folder::new("guess");
+    let mut c = Client::start(&dir).await;
+    for _ in 0..5 {
+        assert_eq!(
+            c.ask(
+                "/api/login",
+                json!({"name": "Boss", "password": "guess guess"})
+            )
+            .await
+            .0,
+            400
+        );
+    }
+    assert_eq!(
+        c.ask(
+            "/api/login",
+            json!({"name": "Boss", "password": "correct horse"})
+        )
+        .await
+        .0,
+        409
+    );
+}
+
+#[tokio::test]
+async fn one_company_never_sees_another() {
+    let (a, b) = (Folder::new("one"), Folder::new("two"));
+    let one = Client::start(&a).await;
+    let mut two = Client::start(&b).await;
+    assert_ne!(one.office.id, two.office.id);
+    two.cookie = one.cookie.clone();
+    assert_eq!(two.ask("/api/desk/status", json!({})).await.0, 401);
+    // Even with the name of the cookie changed to the other company's.
+    two.cookie = two.cookie.replace(&one.office.id, &two.office.id);
+    assert_eq!(two.ask("/api/desk/status", json!({})).await.0, 401);
+    assert!(
+        Office::open(&a.0.join("company")).is_err(),
+        "one app per folder"
+    );
+}
+
+fn make_database(path: &std::path::Path) {
+    let db = common::database();
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch("CREATE TABLE bills(id INTEGER PRIMARY KEY, bill_no TEXT, made_on DATE, party INTEGER, amount REAL, status TEXT);
+        CREATE TABLE parties(code INTEGER PRIMARY KEY, title TEXT);").unwrap();
+    for t in &db.tables {
+        for i in 0..t.rows {
+            let v: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| match &c.cells[i] {
+                    model::Value::Text(s) => s.to_string(),
+                    model::Value::Date(d) => d.to_string(),
+                    v => v.as_f64().unwrap().to_string(),
+                })
+                .collect();
+            let marks = vec!["?"; v.len()].join(",");
+            c.execute(
+                &format!("INSERT INTO {} VALUES({marks})", t.name),
+                rusqlite::params_from_iter(v),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn daily_rows_come_from_one_select_and_nothing_private_is_logged() {
+    let dir = Folder::new("daily");
+    let mut c = Client::start(&dir).await;
+    let place = dir.0.join("shop.sqlite");
+    make_database(&place);
+    let d = c
+        .ok(
+            "/api/setup/database",
+            json!({"kind": "sqlite", "place": place, "password": "hunter2hunter2"}),
+        )
+        .await;
+    assert_eq!(d["ready"], true);
+    assert!(!d.to_string().contains("hunter2"));
+    for bad in ["mssql://sa:pw@host/db", "odbc:Driver=x", "/no/such/file"] {
+        let (s, j) = c
+            .ask(
+                "/api/setup/database",
+                json!({"kind": "sqlite", "place": bad}),
+            )
+            .await;
+        assert_eq!(s, 400, "{j}");
+    }
+    // The finding is installed by hand here; the search itself has its own tests.
+    let today = chrono::Local::now().date_naive();
+    {
+        let db = common::database();
+        let region = common::region(&db);
+        let mut tool = app::desk::local::Local {
+            db: Arc::new(db),
+            ..Default::default()
+        };
+        tool.regions.insert(common::REPORT.into(), Arc::new(region));
+        let db = tool.db.clone();
+        let mut desk = c.office.desk.lock().unwrap();
+        desk.install(
+            &mut tool,
+            &common::boss(),
+            common::at("2026-08-10"),
+            &db,
+            vec![common::finding()],
+            |_| {},
+        )
+        .unwrap();
+    }
+    let day = c
+        .ok(
+            "/api/desk/day",
+            json!({"report": common::REPORT, "day": "2026-08-10"}),
+        )
+        .await;
+    assert_eq!(day["rows"].as_array().unwrap().len(), 2, "{day}");
+    assert_eq!(day["rows"][0]["cells"][1]["v"], "B-0121");
+    assert_eq!(day["rows"][0]["cells"][2]["v"], "Bharat");
+    let sql = std::fs::read_to_string(dir.0.join("company/queries.json")).unwrap();
+    assert!(sql.contains("SELECT"));
+
+    // The secret: not in the store, not in a backup, readable by this user only.
+    c.ok("/api/backup", json!({})).await;
+    let mut files = vec![];
+    for sub in ["company", "company/backups", "company/logs"] {
+        files.extend(
+            std::fs::read_dir(dir.0.join(sub))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file()),
+        );
+    }
+    assert!(
+        files
+            .iter()
+            .any(|p| p.to_string_lossy().contains(&format!("company-{today}"))),
+        "{files:?}"
+    );
+    for f in files {
+        let bytes = std::fs::read(&f).unwrap();
+        let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        let secret = f.extension().is_some_and(|e| e == "secret");
+        assert_eq!(has("hunter2"), secret, "{}", f.display());
+        assert!(!has("correct horse"), "{}", f.display());
+        if f.extension().is_some_and(|e| e == "log") {
+            assert!(!has("Bharat") && !has("Boss") && !has("shop.sqlite") && has("/api/desk/day"));
+        }
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn files_that_are_not_workbooks_are_refused() {
+    let dir = Folder::new("upload");
+    let mut c = Client::start(&dir).await;
+    for (name, body) in [
+        ("..%2F..%2Fx.db", "x"),
+        (".xlsx", "x"),
+        ("a.exe", "MZ"),
+        ("a.xlsx", "not a zip"),
+    ] {
+        let r = c.request(&format!("/api/setup/upload?name={name}"), body);
+        let (s, b) = c.send(r).await;
+        assert_eq!(s, 400, "{name}: {}", String::from_utf8_lossy(&b));
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.0.join("company/books"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn history_cannot_be_changed_even_in_the_file() {
+    let dir = Folder::new("history");
+    let o = Office::open(&dir.0.join("company")).unwrap();
+    let desk = o.desk.lock().unwrap();
+    desk.store.db.execute("INSERT INTO events(at, by, kind, detail) VALUES('2026-01-01T00:00:00Z', 'a', 'save', '{}')", []).unwrap();
+    assert!(desk
+        .store
+        .db
+        .execute("UPDATE events SET by = 'b'", [])
+        .is_err());
+    assert!(desk.store.db.execute("DELETE FROM events", []).is_err());
+}

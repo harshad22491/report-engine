@@ -60,7 +60,8 @@ impl Sqlite {
         Ok(self.db.query_row(q, [name], |r| r.get(0)).optional()?)
     }
     pub fn set_meta(&self, name: &str, value: &str) -> Result<(), StoreError> {
-        let q = "INSERT INTO meta VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value";
+        let q =
+            "INSERT INTO meta VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value";
         self.db.execute(q, [name, value])?;
         Ok(())
     }
@@ -71,12 +72,13 @@ impl Sqlite {
         if half.exists() {
             std::fs::remove_file(&half).map_err(io)?;
         }
-        self.db
-            .execute("VACUUM INTO ?", [half.to_string_lossy()])?;
-        let ok: String = Connection::open(&half)?
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        self.db.execute("VACUUM INTO ?", [half.to_string_lossy()])?;
+        let ok: String =
+            Connection::open(&half)?.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if ok != "ok" {
-            return Err(StoreError::Broken("The copy did not pass its check.".into()));
+            return Err(StoreError::Broken(
+                "The copy did not pass its check.".into(),
+            ));
         }
         std::fs::rename(&half, path).map_err(io)
     }
@@ -85,7 +87,8 @@ fn one(tx: &Transaction, op: Op) -> Result<(), StoreError> {
     match op {
         Op::Doc(name, j) => {
             let q = "INSERT INTO docs VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET json = excluded.json";
-            tx.prepare_cached(q)?.execute(params![name, j.to_string()])?;
+            tx.prepare_cached(q)?
+                .execute(params![name, j.to_string()])?;
         }
         Op::DropDoc(name) => {
             tx.execute("DELETE FROM docs WHERE name = ?", [name])?;
@@ -128,7 +131,8 @@ fn one(tx: &Transaction, op: Op) -> Result<(), StoreError> {
             tx.execute(q, params![report, day.to_string(), row])?;
         }
         Op::Log(e) => {
-            let q = "INSERT INTO events(at, by, kind, report, day, detail) VALUES(?, ?, ?, ?, ?, ?)";
+            let q =
+                "INSERT INTO events(at, by, kind, report, day, detail) VALUES(?, ?, ?, ?, ?, ?)";
             let day = e.day.map(|d| d.to_string());
             tx.prepare_cached(q)?.execute(params![
                 stamp(e.at),
@@ -144,7 +148,11 @@ fn one(tx: &Transaction, op: Op) -> Result<(), StoreError> {
 }
 fn bad<T, E: std::fmt::Display>(r: Result<T, E>) -> rusqlite::Result<T> {
     r.map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.to_string().into())
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            e.to_string().into(),
+        )
     })
 }
 fn time(s: String) -> rusqlite::Result<DateTime<Utc>> {

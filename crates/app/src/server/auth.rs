@@ -51,7 +51,8 @@ fn sql(e: rusqlite::Error) -> Refusal {
 }
 pub fn random<const N: usize>() -> Res<[u8; N]> {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).map_err(|_| Refusal::Broken("This computer gives no random numbers.".into()))?;
+    getrandom::fill(&mut b)
+        .map_err(|_| Refusal::Broken("This computer gives no random numbers.".into()))?;
     Ok(b)
 }
 pub fn hex(b: &[u8]) -> String {
@@ -64,8 +65,11 @@ fn hash(password: &str) -> Res<String> {
         .map_err(|_| Refusal::Broken("The password could not be kept.".into()))
 }
 fn right(password: &str, hash: &str) -> bool {
-    PasswordHash::new(hash)
-        .is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+    PasswordHash::new(hash).is_ok_and(|h| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &h)
+            .is_ok()
+    })
 }
 fn good_password(p: &str, name: &str) -> Res<()> {
     if p.chars().count() < 10 {
@@ -122,7 +126,9 @@ impl Sqlite {
             .execute(q, params![name, hash(password)?, admin])
             .map_err(sql)?;
         if n == 0 {
-            return Err(Refusal::Conflict(format!("There is already somebody called {name}.")));
+            return Err(Refusal::Conflict(format!(
+                "There is already somebody called {name}."
+            )));
         }
         Ok(name)
     }
@@ -150,10 +156,16 @@ impl Sqlite {
             return Err(Refusal::NotFound(format!("There is nobody called {name}.")));
         }
         let left: i64 = tx
-            .query_row("SELECT count(*) FROM people WHERE admin AND active", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM people WHERE admin AND active",
+                [],
+                |r| r.get(0),
+            )
             .map_err(sql)?;
         if left == 0 {
-            return Err(Refusal::Conflict("At least one administrator must stay.".into()));
+            return Err(Refusal::Conflict(
+                "At least one administrator must stay.".into(),
+            ));
         }
         // Whatever changed, the old sessions of this person end.
         tx.execute("DELETE FROM sessions WHERE name = ?", [name])
@@ -214,7 +226,10 @@ impl Sqlite {
         let idle = stamp(now - Duration::hours(IDLE));
         let oldest = stamp(now - Duration::hours(LONGEST));
         self.db
-            .execute("DELETE FROM sessions WHERE used < ? OR made < ?", [idle, oldest])
+            .execute(
+                "DELETE FROM sessions WHERE used < ? OR made < ?",
+                [idle, oldest],
+            )
             .map_err(sql)?;
         let q = "SELECT p.name, p.admin FROM sessions s JOIN people p ON p.name = s.name AND p.active WHERE s.token = ?";
         let who = self
@@ -229,14 +244,20 @@ impl Sqlite {
             .map_err(sql)?;
         if who.is_some() {
             self.db
-                .execute("UPDATE sessions SET used = ? WHERE token = ?", params![stamp(now), digest(token)])
+                .execute(
+                    "UPDATE sessions SET used = ? WHERE token = ?",
+                    params![stamp(now), digest(token)],
+                )
                 .map_err(sql)?;
         }
         Ok(who)
     }
     pub fn sign_out(&self, token: &str) -> Res<()> {
         self.db
-            .execute("DELETE FROM sessions WHERE token = ?", params![digest(token)])
+            .execute(
+                "DELETE FROM sessions WHERE token = ?",
+                params![digest(token)],
+            )
             .map_err(sql)?;
         Ok(())
     }

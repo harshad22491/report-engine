@@ -50,7 +50,10 @@ pub fn router(app: App) -> Router {
 async fn gate(State(app): State<App>, r: Request, next: Next) -> Response {
     let t = Instant::now();
     let h = r.headers();
-    let ours = [format!("127.0.0.1:{}", app.port), format!("localhost:{}", app.port)];
+    let ours = [
+        format!("127.0.0.1:{}", app.port),
+        format!("localhost:{}", app.port),
+    ];
     let text = |n: header::HeaderName| h.get(n).and_then(|v| v.to_str().ok());
     let host = text(header::HOST).is_some_and(|x| ours.iter().any(|o| o == x));
     let origin = match h.get(header::ORIGIN) {
@@ -82,7 +85,11 @@ async fn gate(State(app): State<App>, r: Request, next: Next) -> Response {
         h.insert(k, HeaderValue::from_static(v));
     }
     if path.starts_with("/api/") && path != "/api/setup/progress" && path != "/api/health" {
-        let known = if out.status() == StatusCode::NOT_FOUND { "/api/?" } else { &path };
+        let known = if out.status() == StatusCode::NOT_FOUND {
+            "/api/?"
+        } else {
+            &path
+        };
         app.office
             .log
             .line(known, out.status().as_u16(), t.elapsed().as_millis());
@@ -214,7 +221,9 @@ async fn first(State(app): State<App>, Body2(a): Body2<SignIn>) -> Response {
         {
             let mut desk = held(&o.desk);
             if !desk.store.nobody_yet()? {
-                return Err(Refusal::Conflict("Somebody is already the administrator here. Sign in.".into()));
+                return Err(Refusal::Conflict(
+                    "Somebody is already the administrator here. Sign in.".into(),
+                ));
             }
             let company = a.company.trim();
             if company.is_empty() || company.chars().count() > 80 {
@@ -226,7 +235,14 @@ async fn first(State(app): State<App>, Body2(a): Body2<SignIn>) -> Response {
             c.name = company.into();
             desk.store.write(vec![
                 Op::Doc("company".into(), json!(c)),
-                log(&who, now(), "person", None, None, json!({"who": who.name, "did": "became the first administrator"})),
+                log(
+                    &who,
+                    now(),
+                    "person",
+                    None,
+                    None,
+                    json!({"who": who.name, "did": "became the first administrator"}),
+                ),
             ])?;
         }
         enter(&o, &a.name, &a.password)
@@ -259,7 +275,8 @@ async fn password(State(app): State<App>, h: HeaderMap, Body2(a): Body2<NewPassw
             if desk.store.check_password(&who.name, &a.old)?.is_none() {
                 return Err(Refusal::wrong("The password now is not right."));
             }
-            desk.store.change_person(&who.name, None, None, Some(&a.password))?;
+            desk.store
+                .change_person(&who.name, None, None, Some(&a.password))?;
             note(&mut desk.store, who, &who.name, "changed the password")?;
         }
         enter(o, &who.name, &a.password)
@@ -267,7 +284,14 @@ async fn password(State(app): State<App>, h: HeaderMap, Body2(a): Body2<NewPassw
     signed(app, h, f, |c| with_cookie(Ok(c))).await
 }
 fn note(s: &mut impl Store, by: &Actor, who: &str, did: &str) -> Answer<()> {
-    let op = log(by, now(), "person", None, None, json!({"who": who, "did": did}));
+    let op = log(
+        by,
+        now(),
+        "person",
+        None,
+        None,
+        json!({"who": who, "did": did}),
+    );
     Ok(s.write(vec![op])?)
 }
 async fn people(State(app): State<App>, h: HeaderMap) -> Response {
@@ -285,19 +309,29 @@ struct PersonChange {
     active: Option<bool>,
     password: Option<String>,
 }
-async fn add_person(State(app): State<App>, h: HeaderMap, Body2(a): Body2<PersonChange>) -> Response {
+async fn add_person(
+    State(app): State<App>,
+    h: HeaderMap,
+    Body2(a): Body2<PersonChange>,
+) -> Response {
     let f = move |o: &Arc<Office>, who: &Actor| {
         admin(who)?;
         let mut desk = held(&o.desk);
-        let name = desk
-            .store
-            .add_person(&a.name, a.password.as_deref().unwrap_or(""), a.admin.unwrap_or(false))?;
+        let name = desk.store.add_person(
+            &a.name,
+            a.password.as_deref().unwrap_or(""),
+            a.admin.unwrap_or(false),
+        )?;
         note(&mut desk.store, who, &name, "added")?;
         Ok(json!({"ok": true}))
     };
     signed(app, h, f, shown).await
 }
-async fn change_person(State(app): State<App>, h: HeaderMap, Body2(a): Body2<PersonChange>) -> Response {
+async fn change_person(
+    State(app): State<App>,
+    h: HeaderMap,
+    Body2(a): Body2<PersonChange>,
+) -> Response {
     let f = move |o: &Arc<Office>, who: &Actor| {
         admin(who)?;
         let mut desk = held(&o.desk);
@@ -325,7 +359,12 @@ async fn backup(State(app): State<App>, h: HeaderMap) -> Response {
 }
 
 // ------------------------------------------------------------ set up and daily work
-async fn setup(State(app): State<App>, Path(what): Path<String>, h: HeaderMap, Body2(a): Body2<Json>) -> Response {
+async fn setup(
+    State(app): State<App>,
+    Path(what): Path<String>,
+    h: HeaderMap,
+    Body2(a): Body2<Json>,
+) -> Response {
     let f = move |o: &Arc<Office>, who: &Actor| match what.as_str() {
         "progress" => Ok(o.progress()),
         "info" => admin(who).and_then(|_| o.info()),
@@ -337,13 +376,23 @@ async fn setup(State(app): State<App>, Path(what): Path<String>, h: HeaderMap, B
     };
     signed(app, h, f, shown).await
 }
-async fn upload(State(app): State<App>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, bytes: Bytes) -> Response {
+async fn upload(
+    State(app): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+    bytes: Bytes,
+) -> Response {
     let f = move |o: &Arc<Office>, who: &Actor| {
         o.upload(who, q.get("name").map_or("", String::as_str), &bytes)
     };
     signed(app, h, f, shown).await
 }
-async fn desk(State(app): State<App>, Path(method): Path<String>, h: HeaderMap, Body2(a): Body2<Json>) -> Response {
+async fn desk(
+    State(app): State<App>,
+    Path(method): Path<String>,
+    h: HeaderMap,
+    Body2(a): Body2<Json>,
+) -> Response {
     let f = move |o: &Arc<Office>, who: &Actor| {
         // Always the desk before the data, so two requests never wait for each other.
         let mut desk = held(&o.desk);

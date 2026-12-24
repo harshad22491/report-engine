@@ -42,7 +42,7 @@ fn proof_shows_examples_exceptions_and_never_calls_a_weak_rule_proved() {
     assert_eq!(p["rowset"]["used"], true);
     let said = p["rowset"]["explain"].as_str().unwrap();
     assert!(
-        said.contains("“made_on” is the report date") && said.contains("“status” is not X"),
+        said.contains("made_on") && said.contains("status"),
         "{said}"
     );
 
@@ -57,7 +57,7 @@ fn proof_shows_examples_exceptions_and_never_calls_a_weak_rule_proved() {
     assert_eq!(a["rule"], "row.amount");
     assert_eq!(a["checked"]["matched"], 107);
     assert_eq!(a["checked"]["cells"], 108);
-    assert_eq!(a["checked"]["exceptions"][0]["at"], "Jul!D22");
+    assert_eq!(a["checked"]["exceptions"][0]["at"], "Bills!D22");
     assert_eq!(a["checked"]["exceptions"][0]["book"], 999.0);
     assert_eq!(a["checked"]["examples"].as_array().unwrap().len(), 6);
 }
@@ -330,7 +330,7 @@ fn the_list_of_mistakes_is_safe_to_open_in_excel() {
         .unwrap();
     let text = f["text"].as_str().unwrap();
     assert!(
-        text.contains("\"Jul!D22\",\"AMOUNT\",\"999\",\"914.25\""),
+        text.contains("\"Bills!D22\",\"AMOUNT\",\"999\",\"914.25\""),
         "{text}"
     );
     assert!(text.contains("\"'=The bill says"), "{text}");
@@ -372,4 +372,107 @@ fn a_new_search_keeps_what_people_decided() {
     };
     assert_eq!(used("AMOUNT"), "db");
     assert_eq!(used("PARTY"), "typed");
+}
+
+fn old_workbook(region: &model::Region) -> Vec<u8> {
+    let mut w = rust_xlsxwriter::Workbook::new();
+    let days = rust_xlsxwriter::Format::new().set_num_format("dd/mm/yyyy");
+    let s = w.add_worksheet();
+    s.set_name("Bills").unwrap();
+    for (c, f) in region.fields.iter().enumerate() {
+        s.write(0, c as u16, &f.heading).unwrap();
+    }
+    for (r, x) in region.rows.iter().enumerate() {
+        for (c, x) in x.cells.iter().enumerate() {
+            let (r, c) = (r as u32 + 1, c as u16);
+            match &x.value {
+                model::Value::Null => {}
+                model::Value::Date(d) => {
+                    let n = (*d - day("1899-12-30")).num_days() as f64;
+                    s.write_with_format(r, c, n, &days).unwrap();
+                }
+                model::Value::Text(t) => {
+                    s.write(r, c, t.to_string()).unwrap();
+                }
+                v => {
+                    s.write(r, c, v.as_f64().unwrap()).unwrap();
+                }
+            }
+        }
+    }
+    w.save_to_buffer().unwrap()
+}
+/// The rows of a workbook as the reader sees them.
+fn reopened(bytes: &[u8]) -> Vec<Vec<model::Value>> {
+    let b = book::read("Bills.xlsx", bytes);
+    assert_eq!(b.problem, None);
+    let r = book::regions(&[b]).remove(0);
+    let cells = |r: model::Record| r.cells.into_iter().map(|c| c.value).collect();
+    r.rows.into_iter().map(cells).collect()
+}
+
+#[test]
+fn generate_adds_the_new_days_below_the_old_rows_and_keeps_those() {
+    let mut o = Office::new();
+    let region = o.engine.regions[REPORT].clone();
+    let old = old_workbook(&region);
+    o.engine
+        .books
+        .insert("Bills.xlsx".into(), std::sync::Arc::new(old.clone()));
+    let before = reopened(&old);
+    assert_eq!(before.len(), region.rows.len());
+
+    // The old file's own dates stay as they are.
+    let d = o
+        .ask(&boss(), "2026-08-10", "day", json!({"day": "2026-08-09"}))
+        .unwrap();
+    assert_eq!(
+        (&d["door"], &d["may_type"]),
+        (&json!("book"), &json!(false))
+    );
+    let mut a = put(&d, 0, "REMARK", "x");
+    a["day"] = json!("2026-08-09");
+    assert!(matches!(
+        o.ask(&boss(), "2026-08-10", "save", a),
+        Err(Refusal::Conflict(_))
+    ));
+    let twice = json!({"day": "2026-08-09", "anyway": true});
+    assert!(matches!(
+        o.ask(&boss(), "2026-08-10", "generate", twice),
+        Err(Refusal::Conflict(_))
+    ));
+
+    let mut made = vec![];
+    for on in ["2026-08-10", "2026-08-11"] {
+        let d = o.ask(&clerk(), on, "day", json!({"day": on})).unwrap();
+        o.ask(&clerk(), on, "save", put(&d, 0, "CARTONS", "12"))
+            .unwrap();
+        let q = json!({"report": REPORT, "day": on, "anyway": true});
+        let f = match o.desk.call(&mut o.engine, &clerk(), at(on), "generate", &q) {
+            Ok(app::desk::Reply::File(f)) => f,
+            Ok(_) => panic!("no file"),
+            Err(e) => panic!("{}", e.json()),
+        };
+        assert_eq!(f.name, format!("Bills {on}.xlsx"));
+        made = f.bytes;
+    }
+    let after = reopened(&made);
+    assert_eq!(after[..before.len()], before[..]);
+    let new = &after[before.len()..];
+    let days: Vec<_> = new
+        .iter()
+        .map(|r| r[0].as_date().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        days,
+        [
+            "2026-08-10",
+            "2026-08-10",
+            "2026-08-11",
+            "2026-08-11",
+            "2026-08-11"
+        ]
+    );
+    assert_eq!(new[0][1], model::Value::text("B-0121"));
+    assert_eq!(new[0][5].as_f64(), Some(12.0));
 }

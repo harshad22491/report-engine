@@ -38,7 +38,7 @@ class DayView {
       onchange: () => { const iso = dateFrom(box.value, style()); if (iso) location.hash = to(iso); else { note(`“${box.value}” is not a date. Write it like ${dateText('2026-07-31', style())}.`, 'bad'); box.value = day(d.day); } },
       onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter') box.blur(); } });
     const native = h('input', { type: 'date', class: 'ghost', tabindex: '-1', 'aria-hidden': 'true', value: d.day, max: today, onchange: () => { if (native.value) location.hash = to(native.value); } });
-    const counting = d.rows.filter((r) => !r.left_out && !r.gone).length;
+    const counting = d.door === 'book' ? 0 : d.rows.filter((r) => !r.left_out && !r.gone).length;
     fill(this.root,
       h('header', { class: 'page-head' }, h('h1', null, 'Daily work')),
       h('div', { class: 'row bar' }, picker(d.report, (id) => link('daily', id, d.day)) ?? h('b', { class: 'only' }, d.title),
@@ -49,7 +49,7 @@ class DayView {
         d.day !== today ? h('a', { class: 'btn', href: to(today) }, 'Today') : null,
         h('span', { class: 'grow' }),
         counting ? button([icon('file', 16), 'Generate workbook'], (e) => this.generate(e.currentTarget as HTMLButtonElement), { class: 'main' }) : null),
-      this.state(counting),
+      this.state(d.rows.filter((r) => !r.left_out && !r.gone).length),
       d.rows.length ? this.table() : this.none(),
       this.bar,
       h('div', { class: 'row' }, d.may_type ? button([icon('plus', 16), 'Add a row by hand'], (e) => this.addRow(e.currentTarget as HTMLButtonElement)) : null,
@@ -64,17 +64,17 @@ class DayView {
       open: ['good', `Open. Blanks can be filled until ${day(d.until)}.`],
       late: ['warn', `Late entry. Blanks can be filled until ${day(d.until)}.`],
       closed: ['plain', `Closed since ${day(addDays(d.until, 1))}.` + (d.may_type ? ' You can still add or correct a value, with a reason.' : ' An administrator can still correct it.')],
+      book: ['plain', `Already in the old workbook, ${d.workbook}. Its entries stay as they are; new work starts after them.`],
       future: ['plain', 'This date has not come yet.'],
     }[d.door] as [string, string];
     parts.push(h('span', { class: `dot ${door[0]}` }), h('b', null, `${weekday(d.day)} ${day(d.day)}`), ' ', door[1]);
     const more = [
       rows ? plural(rows, 'row') : '',
-      d.missing ? `${plural(d.missing, 'value')} still to type` : rows ? 'nothing left to type' : '',
+      d.door === 'book' ? 'from the database, to compare' : d.missing ? `${plural(d.missing, 'value')} still to type` : rows ? 'nothing left to type' : '',
       d.generated ? `workbook made ${moment(d.generated.at)} by ${d.generated.by}` : '',
     ].filter(Boolean).join(' · ');
     return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null,
-      !d.rows_from_db ? h('p', { class: 'warn-box' }, 'The rule for the rows of this report is not in use, so nothing comes from the database. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null,
-      d.in_old_file && d.rows.length ? h('p', { class: 'faint small' }, 'This date is already in the old workbook. Generate replaces nothing there without showing it in the history.') : null);
+      !d.rows_from_db ? h('p', { class: 'warn-box' }, 'The rule for the rows of this report is not in use, so nothing comes from the database. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
   }
   none() {
     const { d } = this;
@@ -128,6 +128,7 @@ class DayView {
       return this.d.may_correct ? button(inner, () => this.correct(r, c, v, name), { class: 'saved', title: about + '. Click to correct.', 'aria-label': `${text || 'blank'}. ${about}. Correct it` }) : h('span', { class: 'saved', title: about }, inner);
     }
     if (c.use === 'formula') return h('span', { class: 'faint', title: 'The workbook works this out' }, '=');
+    if (c.use === 'running' && !text) return h('span', { class: 'faint', title: 'Numbered when the workbook is made' }, '#');
     return text;
   }
   /** Enter and the arrows walk down a column, as in a spreadsheet. */

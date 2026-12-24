@@ -456,7 +456,7 @@ impl<S: Store> Desk<S> {
                         )));
                     }
                 }
-                let said = say::Speaker { rule: &rule, dates }.column(&e);
+                let said = sql::explain(&rule, &e);
                 let region = engine.region(&r.id).map_err(Refusal::Broken)?;
                 // The other columns help to find which row is which; the new rule is the last one.
                 let mut exprs: Vec<_> = ruled_fields(&r.fields, &r.finding)

@@ -4,7 +4,6 @@ pub mod day;
 pub mod decide;
 pub mod local;
 pub mod proof;
-pub mod say;
 pub mod store;
 pub mod text;
 pub mod wire;
@@ -14,7 +13,7 @@ use model::*;
 use proof::{Checked, Habit, Shown, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use store::{Event, Op, Search, Store, StoreError};
 use wire::DateStyle;
@@ -179,6 +178,9 @@ pub struct Report {
     pub key: Vec<Expr>,
     /// The column that holds the report date.
     pub day_field: Option<usize>,
+    /// The dates that already have entries in the old workbook.
+    #[serde(default)]
+    pub old_days: BTreeSet<NaiveDate>,
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
     pub rows: usize,
@@ -371,15 +373,11 @@ impl<S: Store> Desk<S> {
         let r = self.report(id)?;
         let e = self.effective(&r)?;
         let decisions = self.decisions(id)?;
-        let c = self.company()?;
-        let rows_said = r.finding.rowset.as_ref().map(|rule| {
-            let shown = e.rule.as_ref().unwrap_or(rule);
-            say::Speaker {
-                rule: shown,
-                dates: c.dates,
-            }
-            .rows()
-        });
+        let rows_said = r
+            .finding
+            .rowset
+            .as_ref()
+            .map(|rule| sql::explain_rows(e.rule.as_ref().unwrap_or(rule)));
         let columns: Vec<_> = (0..r.fields.len())
             .map(|i| self.column_json(&r, &e, &decisions, i, false))
             .collect();
@@ -656,6 +654,7 @@ fn build(
         trouble: None,
         key: vec![],
         day_field: proof::day_column(region, Some(&finding)),
+        old_days: proof::filled_days(region, &days),
         from: known.iter().min().copied(),
         to: known.iter().max().copied(),
         rows: region.rows.len(),

@@ -14,7 +14,8 @@ fn main() {
     let Some(data) = data else {
         stop("Use: report-engine-app --data <folder of the company> [--port 4870]")
     };
-    let ready = |url: &str| println!("The app is running. Open {url} in the browser on this computer.");
+    let ready =
+        |url: &str| println!("The app is running. Open {url} in the browser on this computer.");
     if let Err(e) = app::server::serve(app::server::Options { data, port }, ready) {
         stop(&e);
     }

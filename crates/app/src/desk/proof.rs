@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// A column needs at least this many cells on dates the finder kept aside to be called proved.
 pub const ENOUGH_CELLS: usize = 20;
@@ -164,6 +164,30 @@ pub fn habits(region: &Region) -> Vec<Habit> {
                 samples,
             }
         })
+        .collect()
+}
+/// The dates people have already filled in. In a sheet with a column per day an empty column does not count.
+pub fn filled_days(region: &Region, days: &[Option<NaiveDate>]) -> BTreeSet<NaiveDate> {
+    let measure = |h: &String| match &region.layout {
+        model::Layout::Cross { measures } => measures.contains(h),
+        _ => true,
+    };
+    let looked: Vec<usize> = (0..region.fields.len())
+        .filter(|i| !region.fields[*i].derived && measure(&region.fields[*i].heading))
+        .collect();
+    region
+        .rows
+        .iter()
+        .zip(days)
+        .filter(|(r, _)| {
+            let wrote = |i: &usize| {
+                r.cells
+                    .get(*i)
+                    .is_some_and(|c| !c.formula && !c.value.is_blank())
+            };
+            looked.iter().any(wrote)
+        })
+        .filter_map(|(_, d)| *d)
         .collect()
 }
 

@@ -123,7 +123,7 @@ pub fn rule() -> RowRule {
         order_by: vec![(col("row", "id"), false)],
     }
 }
-pub const REPORT: &str = "Bills.xlsx / Jul / 1";
+pub const REPORT: &str = "Bills.xlsx / Bills / 1";
 pub fn region(db: &Database) -> Region {
     let headings = [
         "DATE", "BILL NO", "PARTY", "AMOUNT", "REMARK", "CARTONS", "ODD",
@@ -166,7 +166,7 @@ pub fn region(db: &Database) -> Region {
                     .enumerate()
                     .map(|(c, value)| Cell {
                         value,
-                        at: format!("Jul!{}{}", (b'A' + c as u8) as char, i + 2),
+                        at: format!("Bills!{}{}", (b'A' + c as u8) as char, i + 2),
                         formula: false,
                     })
                     .collect(),
@@ -251,7 +251,7 @@ pub fn finding() -> Finding {
             ),
         ],
         mistakes: vec![Mistake {
-            at: "Jul!D22".into(),
+            at: "Bills!D22".into(),
             heading: "AMOUNT".into(),
             in_book: Value::Num(999.0),
             expected: Value::Num(914.25),
