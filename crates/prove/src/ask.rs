@@ -130,6 +130,9 @@ pub fn ask(a: &[String]) -> Res<()> {
         None => format!("{} rows", r.table.rows),
     };
     println!("({cut}, {:.1} s)", r.seconds);
+    if r.table.rows == 0 && sql.contains('\'') {
+        println!("Nothing found. Texts can be padded with spaces (compare trim(x)), and dates can have a time in them.");
+    }
     save_mask(&w, &mut m)
 }
 

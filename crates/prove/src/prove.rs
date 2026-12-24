@@ -218,6 +218,7 @@ fn run(
 ) -> Result<Made, source::Error> {
     *s.limits() = source::Limits {
         rows: 1_000_000,
+        seconds: 60,
         ..source::Limits::default()
     };
     let r = match s.select(sql, from, to) {
@@ -608,13 +609,21 @@ pub fn check(
                         one(m.value(&made.rows[*q][x], am))
                     );
                 }
-                if (v == &Verdict::First || c.say == Say::NotSure)
-                    && examples > 0
-                    && !bad.is_empty()
-                {
-                    notes.push(differences(
-                        &reg, i, &pairs, &bad, &made, x, &kept, &keys, m, examples,
-                    ));
+                let settled = v == &Verdict::Sql && c.say == Say::Accepted;
+                if examples > 0 && !bad.is_empty() && (!settled || bad.len() >= 8) {
+                    let t = differences(&reg, i, &pairs, &bad, &made, x, &kept, &keys, m, examples);
+                    // mistakes of people differ from each other: a pattern means a wrong rule nearby
+                    let slipped = |l: &str| {
+                        ["x 10", "x 100", "x 0.1", "x 0.01"]
+                            .iter()
+                            .any(|p| l.ends_with(p))
+                    };
+                    if !settled {
+                        notes.push(t);
+                    } else if t.lines().any(|l| l.starts_with("  ->") && !slipped(l)) {
+                        c.why = "but its differences have something in common, see below: is another rule nearer?".into();
+                        notes.push(t);
+                    }
                 }
             }
             Verdict::Formula => {
@@ -676,6 +685,9 @@ pub fn check(
             made.rows.len(),
             made.seconds
         );
+        if made.seconds > 5.0 {
+            out += "slow: group the child tables first (WITH ... GROUP BY) and then join, instead of a SELECT per line\n";
+        }
         out +=
             &format!(
             "rows  open: {} of {} lines found, {} extra | kept aside: {} found, {} extra | {}{}\n",
@@ -870,11 +882,10 @@ fn judge(c: &mut ColumnResult, first: bool, single: bool) {
         .into()
     } else if !k.holds(0.95) {
         if o.holds(0.95) {
-            "fits the open dates, fails on the dates kept aside: a rule that changed, or a wrong one"
+            format!("fits the open dates, fails on the {} lines kept aside: a rule that changed, or a wrong one", k.all)
         } else {
-            "not right often enough"
+            "not right often enough".into()
         }
-        .into()
     } else if c.beyond < 0.8 {
         "little better than shuffled lines".into()
     } else if o.rate() < 0.85 {

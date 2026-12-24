@@ -27,7 +27,7 @@ The latest dates are kept aside: you get only a percentage for them. Use nothing
     "REMARK" = { is = "typed", note = "why, and what was tried" }
     "RATE" = "open"              # no verdict yet (how the drafts start)
 
-The SELECT: the database's own dialect, one statement, `:from` and `:to` both inclusive (what `index.md` says about dates with a time matters) and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes.
+The SELECT: the database's own dialect, one statement, `:from` and `:to` both inclusive (what `index.md` says about dates with a time matters) and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes. There may be no indexes: group child tables first and join them then. A rule that changed is one `CASE` on the report date, with the first day of the new rule; look at the lines around it to find that day.
 
 ## Method, report by report
 1. Read `reports/NAME.md`, some 20 lines of the CSV from different months, and run `engine prove NAME` on the draft.
@@ -36,7 +36,7 @@ The SELECT: the database's own dialect, one statement, `:from` and `:to` both in
 4. Prove after every change. One change at a time once you are above 90%.
 
 ## Never
-- Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no dates of single days, no list of customers, items or people taken from the lines (`prove` refuses it): find what they have in common in the database, or ask. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
+- Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no single days picked out, no list of customers, items or people taken from the lines (`prove` refuses it): find what they have in common in the database, or ask. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
 - Never choose between two rules by the kept percentage. Choose by what makes sense and by the open lines.
 - Never call a column "sql" because it is close. If it is right on 60% or an unknown share, find what the others have in common, or stop.
 

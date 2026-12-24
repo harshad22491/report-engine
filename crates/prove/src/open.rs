@@ -500,6 +500,9 @@ fn key_of(reg: &Reg, f: Option<&Finding>) -> Vec<usize> {
             .len()
     };
     let mut k: Vec<usize> = vec![];
+    if let Some(d) = reg.day.filter(|d| apart(&[*d]) * 100 >= n * 98) {
+        return vec![d];
+    }
     // a document number alone, else grow from the report date
     let one = good
         .iter()
@@ -666,11 +669,13 @@ impl Pages<'_> {
         }
         out
     }
-    fn index(&self, searching: bool) -> String {
+    fn index(&self, searching: bool, searched: bool) -> String {
         let p = &self.w.p;
         let mut out = format!("# {} reports to set up\n{}\n", p.reports.len(), self.list());
         if searching {
             out += "The automatic finder is still at work: its words and draft SELECTs are added to reports/ when it is done (then this line is gone). Files you have changed stay as they are. Start with the rows of the easiest report meanwhile.\n\n";
+        } else if !searched {
+            out += "The automatic finder was not used: the drafts are empty.\n\n";
         }
         out += &format!(
             "Database: {}. Tables: schema.md (`grep '^## ' schema.md` lists them).\n",
@@ -734,7 +739,8 @@ impl Pages<'_> {
                 drafts[i] = t;
             }
         }
-        self.w.write("index.md", &self.index(searching))?;
+        self.w
+            .write("index.md", &self.index(searching, found.is_some()))?;
         Ok(drafts)
     }
 }
