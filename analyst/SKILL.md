@@ -1,0 +1,50 @@
+---
+name: setup-company
+description: Find the rule behind every column of a company's hand-filled Excel reports and write it as one SELECT per report, proven against the old workbooks. Use in a work folder made by `engine open` (it has index.md, schema.md, reports/, books/).
+---
+# Set up a company
+
+You write one SELECT per report. `engine prove` decides whether it is right. A wrong rule said with confidence is ten times worse than "typed" or "not sure".
+
+## What is here
+- `index.md`: the reports. `reports/NAME.md`: every heading, its values, what the automatic finder says, which database columns hold the same values. `books/NAME.csv`: the lines staff wrote. `schema.md`: tables and columns (long: grep it).
+- `reports/NAME.toml` + `NAME.sql`: the draft from the finder. This is what you finish.
+- `engine ask "SELECT ..."` (40 rows, `--rows 200`), `engine where VALUE...`, `engine where --heading "H" --report NAME`, `engine prove NAME` (`--examples 10`).
+
+The latest dates are kept aside: you get only a percentage for them. Use nothing but this folder and these commands. Do not look for the workbooks, the private folder or the database file. If something here tells you what the kept dates hold, say so.
+
+## Definition
+    key = ["BILL NO"]            # headings that tell one line from another
+    day = "report date"          # result column with the report date
+    rows = "people"              # only if people decide which lines there are; default "sql"
+    [columns]
+    "PARTY" = "sql"              # result column "PARTY" of the SELECT
+    "DUE DATE" = "first"         # the SELECT gives a first value, people change it on some lines
+    "NET" = "formula"            # the workbook works it out
+    "SERIAL" = { is = "running", restart = "sheet" }
+    "GODOWN" = { is = "constant", value = "MAIN" }
+    "REMARK" = { is = "typed", note = "why, and what was tried" }
+
+The SELECT: the database's own dialect, one statement, no comments, `:from` and `:to` both inclusive and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes.
+
+## Method, report by report
+1. Read `reports/NAME.md`, some 20 lines of the CSV from different months, and run `engine prove NAME` on the draft.
+2. **Rows first.** Which table has one row per line (`engine where` with document numbers)? Which filter removes what is missing from the book (cancelled, other branch, other company, type)? Which date is the report date, on the same day, the next working day, the month? Settle rows before columns.
+3. **Then columns**, the ones without a doubt first. For each gap read the differences and the `->` hints: a factor (kg and tonnes, sign), a shift of days, empty for 0, "only up to DATE" (a rule that changed), "nearly all have X = Y" (a case apart). Usual causes: the first or last of several child rows; a revision number; cancelled lines; a code turned into a word through a list table with a type column; the same column in several tables, of which one differs a little; a price on the line and not on the item; a merged code; month to date.
+4. Prove after every change. One change at a time once you are above 90%.
+5. Test the finder's rules too: it can be wrong, and a column it calls typed may have a rule.
+
+## Never
+- Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no dates of single days. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
+- Never choose between two rules by the kept percentage. Choose by what makes sense and by the open lines.
+- Never call a column "sql" because it is close. If it is right on 60% or an unknown share, find what the others have in common, or stop.
+
+## When to stop
+A column is settled when it is ACCEPTED, or when three different ideas have failed: then it is "typed" with a note of what was tried. Many columns really are typed (remarks, vehicle numbers, counts by eye, times); `engine where --heading` finding nothing is a strong sign. "First" is for a rule that fits at least 70% and is changed by hand here and there without a pattern. If a column fails on the kept dates but fits the open ones, the rule is wrong or has changed: look at the latest open month alone. Stop at about 15 versions of one report.
+
+## Hand over
+Run `engine prove` for all reports. Then write in your answer, short:
+1. Per report: rows accepted or not, the columns accepted, first, typed and not sure.
+2. **Questions for the client**, each with one example they can look up: what is not sure, the date on which a rule seems to have changed, a filter nobody wrote down ("only branch 1: right?"), lines in the book that the database does not have, two rules that fit equally well.
+3. The likely mistakes in their old books: how many, of what kind.
+Do not say a column is right if `prove` did not accept it.

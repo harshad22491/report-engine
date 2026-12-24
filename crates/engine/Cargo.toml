@@ -15,4 +15,5 @@ chrono.workspace = true
 book = { path = "../book" }
 eval = { path = "../eval" }
 find = { path = "../find" }
+prove = { path = "../prove" }
 source = { path = "../source", default-features = false }

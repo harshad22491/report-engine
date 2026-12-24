@@ -1,0 +1,652 @@
+//! Makes the work folder: everything the analyst may see, as plain text, without the dates kept aside.
+use crate::ask::{mask_of, save_mask, short};
+use crate::mask::{amounts, Mask};
+use crate::values::{of_field, read, Values};
+use crate::work::{aside, random, regions, split, Private, Report, Work};
+use crate::{text, Args, Res};
+use find::cell::{cmp, decimals, key, number, show, Key, BLANK};
+use find::reg::{Is, Reg};
+use model::*;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const SKILL: &str = include_str!("../../../analyst/SKILL.md");
+
+/// `Dispatch Register 26-27.xlsx / Jul / 1` -> `dispatch-register-26-27`, with more of the name when it is taken.
+fn names(regions: &[Region]) -> Vec<String> {
+    let slug = |s: &str| {
+        let mut o = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() {
+                o.push(c.to_ascii_lowercase());
+            } else if !o.ends_with('-') && !o.is_empty() {
+                o.push('-');
+            }
+        }
+        o.trim_matches('-').chars().take(50).collect::<String>()
+    };
+    let stem = |r: &Region| {
+        let w = &r.workbook;
+        slug(w.rsplit_once('.').map_or(w.as_str(), |x| x.0))
+    };
+    let mut out: Vec<String> = vec![];
+    for r in regions {
+        let one = regions.iter().filter(|o| o.workbook == r.workbook).count() == 1;
+        let rest = r.id.strip_prefix(r.workbook.as_str()).unwrap_or(&r.id);
+        let mut n = stem(r);
+        if n.is_empty() {
+            n = "report".into();
+        }
+        if !one {
+            let more = slug(rest);
+            if !more.is_empty() {
+                n = format!("{n}-{more}");
+            }
+        }
+        let mut k = 2;
+        let base = n.clone();
+        while out.contains(&n) {
+            n = format!("{base}-{k}");
+            k += 1;
+        }
+        out.push(n);
+    }
+    out
+}
+
+pub fn open(a: &[String]) -> Res<()> {
+    let a = Args::new(a, &["mask", "scale", "no-find"])?;
+    a.only(&[
+        "db", "books", "work", "mask", "scale", "show", "hide", "no-find",
+    ])?;
+    let need = |n: &str| {
+        a.get(n)
+            .ok_or(format!("--{n} is missing; `engine setup` shows how"))
+    };
+    let mut db = need("db")?.to_string();
+    if let Some(v) = db.strip_prefix("env:") {
+        db = std::env::var(v).map_err(|_| format!("there is no environment variable {v}"))?;
+    }
+    if !db.contains("://") && !db.starts_with("odbc:") {
+        db = std::fs::canonicalize(&db)
+            .map_err(|e| format!("{db}: {e}"))?
+            .to_string_lossy()
+            .to_string();
+    }
+    let books: PathBuf =
+        std::fs::canonicalize(need("books")?).map_err(|e| format!("--books: {e}"))?;
+    let dir = PathBuf::from(need("work")?);
+    let old = Work::find(a.get("work")).ok().filter(|w| w.dir == dir);
+    if books.starts_with(std::path::absolute(&dir).map_err(text)?) {
+        return Err(
+            "the workbooks must not lie in the work folder: they hold the dates kept aside".into(),
+        );
+    }
+
+    eprintln!("Reading the workbooks");
+    let mut raws = regions(&books)?;
+    raws.retain(|r| Reg::new(r).n() > 0);
+    if raws.is_empty() {
+        return Err("no lists were found in these workbooks".into());
+    }
+    let reports: Vec<Report> = names(&raws)
+        .into_iter()
+        .zip(&raws)
+        .map(|(name, raw)| {
+            let (day, cut) = split(&Reg::new(raw));
+            Report {
+                name,
+                region: raw.id.clone(),
+                day,
+                cut,
+            }
+        })
+        .collect();
+    let p = Private {
+        db: db.clone(),
+        books: books.clone(),
+        mask: a.has("mask"),
+        scale: a.has("scale"),
+        show: a.all("show"),
+        hide: a.all("hide"),
+        // the same made-up words when a folder is opened again
+        secret: old.as_ref().map_or_else(random, |w| w.p.secret),
+        reports,
+    };
+    let w = Work::create(&dir, p)?;
+
+    // only the open dates from here on
+    let seen: Vec<Region> = raws
+        .iter()
+        .zip(&w.p.reports)
+        .map(|(raw, r)| {
+            let mut reg = Reg::new(raw);
+            let kept = aside(&mut reg, r);
+            let keep: HashSet<usize> = (0..reg.n())
+                .filter(|i| !kept[*i])
+                .map(|i| reg.rec[i])
+                .collect();
+            let mut o = raw.clone();
+            let mut i = 0;
+            o.rows.retain(|_| {
+                i += 1;
+                keep.contains(&(i - 1))
+            });
+            o
+        })
+        .collect();
+
+    eprintln!("Reading the database");
+    let (data, left) = read(&db, &seen)?;
+    let values = Values::new(&data);
+    std::fs::write(w.private.join("values.bin"), values.save()).map_err(text)?;
+    let mut m = mask_of(&w);
+    let readable = if w.p.mask {
+        m.learn(&data, &w.p.show, &w.p.hide)
+    } else {
+        vec![]
+    };
+
+    w.write("schema.md", &schema(&data, &left, &mut m))?;
+    let found = if a.has("no-find") {
+        None
+    } else {
+        let tell = |s: &str, p: f32| eprintln!("Looking for rules: {:.0}% {s}", p * 100.0);
+        Some(find::find(&data, &seen, &find::Opts::default(), &tell))
+    };
+    let dialect = source::open(&db).map_err(text)?.dialect();
+    let mut index = String::new();
+    for (i, (raw, r)) in seen.iter().zip(&w.p.reports).enumerate() {
+        let f = found.as_ref().map(|f| &f[i]);
+        let all = Reg::new(&raws[i]).n();
+        let reg = Reg::new(raw);
+        w.write(&format!("books/{}.csv", r.name), &csv(raw, &reg, &mut m))?;
+        w.write(
+            &format!("reports/{}.md", r.name),
+            &about(raw, &reg, r, f, &values, &mut m, all),
+        )?;
+        let toml = format!("reports/{}.toml", r.name);
+        // work already done is never lost
+        if !w.dir.join(&toml).exists() {
+            let (t, sql) = draft(&reg, r, f, &data, dialect);
+            w.write(&toml, &m.text_in_quotes(&t))?;
+            if let Some(q) = sql {
+                w.write(&format!("reports/{}.sql", r.name), &m.sql(&q))?;
+            }
+        }
+        index += &format!(
+            "- {}: {} lines, {} headings, {}; {} lines are kept aside{}\n",
+            r.name,
+            reg.n(),
+            reg.f.len(),
+            match raw.layout {
+                Layout::List => "one list".to_string(),
+                Layout::SheetPerPeriod => "a sheet per period".to_string(),
+                Layout::Cross { .. } =>
+                    "blocks side by side, written out as lines here".to_string(),
+            },
+            all - reg.n(),
+            r.cut.map_or(String::new(), |c| format!(" (from {c} on)"))
+        );
+    }
+    let masked = if w.p.mask {
+        "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n"
+    } else {
+        ""
+    };
+    let scaled = if w.p.scale {
+        "Columns marked * are amounts multiplied by one hidden number: sums and ratios hold, rounding does not show, and a fixed amount in a SELECT must not be copied from here.\n"
+    } else {
+        ""
+    };
+    let place = w.p.reports.len();
+    w.write(
+        "index.md",
+        &format!(
+            "# {place} reports to set up\n{index}\nDatabase: {}. Tables: schema.md (`grep '^## ' schema.md` lists them).\n{masked}{scaled}Each report: reports/NAME.md (headings, what was found), books/NAME.csv (its lines), reports/NAME.toml and .sql (yours to finish; checked by `engine prove NAME`).\n",
+            match dialect {
+                source::Dialect::Sqlite => "SQLite",
+                source::Dialect::SqlServer => "SQL Server",
+                source::Dialect::Postgres => "PostgreSQL",
+                source::Dialect::MySql => "MySQL",
+            }
+        ),
+    )?;
+    w.write(".claude/skills/setup-company/SKILL.md", SKILL)?;
+    w.write(".claude/settings.json", &settings(&w, &books, &db)?)?;
+    save_mask(&w, &mut m)?;
+    println!("Work folder: {}\n{index}", w.dir.display());
+    if w.p.mask {
+        println!("Masking is on. These text columns stay readable; look through them, and open again with --hide TABLE.COLUMN for any that names a person:\n  {}", readable.join(", "));
+    }
+    if !left.is_empty() {
+        println!(
+            "{} tables were not read whole; see the end of schema.md",
+            left.len()
+        );
+    }
+    println!(
+        "Next: cd {} && claude, then type /setup-company",
+        w.dir.display()
+    );
+    Ok(())
+}
+
+/// What Claude Code may do in the work folder without asking, and what it must not read.
+fn settings(w: &Work, books: &Path, db: &str) -> Res<String> {
+    let abs = |p: &Path| {
+        format!(
+            "Read(//{}/**)",
+            p.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        )
+    };
+    let mut deny = vec![abs(books), abs(&w.private)];
+    if !db.contains("://") && !db.starts_with("odbc:") {
+        deny.push(format!(
+            "Read(//{})",
+            db.replace('\\', "/").trim_start_matches('/')
+        ));
+    }
+    let v = serde_json::json!({"permissions": {
+        "allow": ["Bash(engine ask:*)", "Bash(engine where:*)", "Bash(engine prove:*)", "Edit(reports/**)"],
+        "deny": deny,
+    }});
+    serde_json::to_string_pretty(&v).map_err(text)
+}
+
+fn csv(raw: &Region, reg: &Reg, m: &mut Mask) -> String {
+    let cell = |s: String| {
+        if s.contains([',', '"', '\n']) {
+            format!("\"{}\"", s.replace('"', "\"\"").replace('\n', " "))
+        } else {
+            s
+        }
+    };
+    let am: Vec<bool> = reg
+        .f
+        .iter()
+        .map(|f| m.factor.is_some() && f.is == Is::Number && amounts(&f.y))
+        .collect();
+    let mut out = String::from("at");
+    for (f, a) in raw.fields.iter().zip(&am) {
+        out += ",";
+        out += &cell(format!("{}{}", f.heading, if *a { "*" } else { "" }));
+    }
+    out.push('\n');
+    for i in 0..reg.n() {
+        let row = &raw.rows[reg.rec[i]];
+        let at = row
+            .cells
+            .iter()
+            .find(|c| !c.at.is_empty())
+            .map_or("", |c| c.at.as_str());
+        out += &cell(at.to_string());
+        for (c, a) in row.cells.iter().zip(&am) {
+            out += ",";
+            out += &cell(m.value(&c.value, *a));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn samples(cells: &[&Value], most: usize, amount: bool, m: &mut Mask) -> String {
+    let mut c: HashMap<Key, (usize, &Value)> = HashMap::new();
+    cells
+        .iter()
+        .filter(|v| !v.is_blank())
+        .for_each(|v| c.entry(key(v)).or_insert((0, v)).0 += 1);
+    let mut v: Vec<(usize, &Value)> = c.into_values().collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(cmp(a.1, b.1)));
+    let all = v.len();
+    let short_list = all <= 8;
+    let mut out: Vec<String> = v
+        .iter()
+        .take(if short_list { 8 } else { most })
+        .map(|(n, one)| {
+            let s = short(&m.value(one, amount));
+            if short_list && v[0].0 > 1 {
+                format!("{s} ({n})")
+            } else {
+                s
+            }
+        })
+        .collect();
+    if !short_list {
+        out.push("...".into());
+    }
+    out.join(", ")
+}
+fn range(cells: &[&Value], amount: bool, m: &mut Mask) -> Option<String> {
+    let c = || cells.iter().copied().filter(|v| !v.is_blank());
+    let all_dates = c().all(|v| v.as_date().is_some());
+    let all_numbers = c().all(|v| !matches!(v, Value::Text(_)) && number(v).is_some());
+    if !all_dates && !all_numbers {
+        return None;
+    }
+    let (a, z) = (c().min_by(|a, b| cmp(a, b))?, c().max_by(|a, b| cmp(a, b))?);
+    Some(format!("{} to {}", m.value(a, amount), m.value(z, amount)))
+}
+
+fn schema(db: &Database, left: &[String], m: &mut Mask) -> String {
+    let mut out = String::from("One line per column: name, type, KEY, share filled, different values, then all values with their count (up to 8) or the range or examples.\n");
+    let mut empty = vec![];
+    for t in &db.tables {
+        if t.rows == 0 {
+            empty.push(t.name.as_str());
+            continue;
+        }
+        out += &format!("\n## {} ({} rows)\n", t.name, t.rows);
+        for c in &t.columns {
+            let cells: Vec<&Value> = c.cells.iter().collect();
+            let full = cells.iter().filter(|v| !v.is_blank()).count();
+            let distinct = cells
+                .iter()
+                .map(|v| key(v))
+                .filter(|k| *k != BLANK)
+                .collect::<HashSet<_>>()
+                .len();
+            let am = m.factor.is_some() && amounts(&c.cells);
+            let what = if full == 0 {
+                "always empty".into()
+            } else if distinct > 8 {
+                range(&cells, am, m).unwrap_or_else(|| samples(&cells, 4, am, m))
+            } else {
+                samples(&cells, 4, am, m)
+            };
+            out += &format!(
+                "{}{} | {}{} | {}% | {distinct} | {what}\n",
+                c.name,
+                if am { "*" } else { "" },
+                if c.declared.is_empty() {
+                    format!("{:?}", c.kind)
+                } else {
+                    c.declared.clone()
+                },
+                if c.primary_key { " KEY" } else { "" },
+                full * 100 / t.rows.max(1),
+            );
+        }
+    }
+    if !db.declared_links.is_empty() {
+        out += "\n# Links the database declares\n";
+        for l in &db.declared_links {
+            out += &format!(
+                "{}({}) -> {}({})\n",
+                l.from_table,
+                l.from_columns.join(", "),
+                l.to_table,
+                l.to_columns.join(", ")
+            );
+        }
+    }
+    if !empty.is_empty() {
+        out += &format!("\n# Empty tables\n{}\n", empty.join(", "));
+    }
+    if !left.is_empty() {
+        out += &format!("\n# Not read, or only a part; `engine where` knows only the part that was read, `engine ask` sees all\n{}\n", left.join("\n"));
+    }
+    out
+}
+
+fn verdict_of(s: &Source) -> &'static str {
+    match s {
+        Source::Rule(_) => "sql",
+        Source::RuleThenTyped(_) => "first",
+        Source::Formula(_) => "formula",
+        Source::Constant(_) => "constant",
+        Source::RunningNumber { .. } => "running",
+        Source::Blank => "blank",
+        Source::Typed { .. } | Source::Unsure { .. } => "typed",
+    }
+}
+/// The page about one report: every heading, what it holds, what the finder says, where its values occur.
+#[allow(clippy::too_many_arguments)]
+fn about(
+    raw: &Region,
+    reg: &Reg,
+    r: &Report,
+    f: Option<&Finding>,
+    v: &Values,
+    m: &mut Mask,
+    all: usize,
+) -> String {
+    let mut out = format!(
+        "# {}\n{}: {} lines to look at, {} kept aside",
+        r.name,
+        raw.id,
+        reg.n(),
+        all - reg.n()
+    );
+    if let Some(c) = r.cut {
+        out += &format!(" (from {c} on)");
+    }
+    out += &format!(
+        ". Report date: {}.\n",
+        r.day
+            .as_deref()
+            .unwrap_or("none, so every fourth line is kept aside")
+    );
+    if let Some(f) = f {
+        out += &format!(
+            "Finder: {} of {} lines found, {} extra{}\n",
+            f.score.rows_found,
+            f.score.rows,
+            f.score.rows_extra,
+            if f.rowset.is_some() {
+                "; its SELECT is the draft."
+            } else {
+                "; it does not know which lines the report has, so there is no draft SELECT."
+            }
+        );
+    }
+    for (i, h) in reg.f.iter().enumerate() {
+        let own = &raw.fields[i];
+        let cells: Vec<&Value> = h.y.iter().collect();
+        let am = m.factor.is_some() && h.is == Is::Number && amounts(&h.y);
+        out += &format!(
+            "\n## {}{}\n",
+            h.heading,
+            if own.derived {
+                "  (from the layout or the sheet name)".to_string()
+            } else {
+                format!("  (column {})", own.letter)
+            }
+        );
+        out += &format!(
+            "{:?}{}, {}% filled, {} different: {}\n",
+            h.is,
+            if h.is == Is::Number {
+                format!(" with {} decimals", h.dec)
+            } else {
+                String::new()
+            },
+            h.filled * 100 / reg.n().max(1),
+            h.distinct,
+            range(&cells, am, m)
+                .filter(|_| h.distinct > 8)
+                .unwrap_or_else(|| samples(&cells, 5, am, m))
+        );
+        if let Some((t, share)) = &own.formula {
+            out += &format!("Formula in {:.0}% of the cells: ={t}\n", share * 100.0);
+        }
+        if let Some(f) = f.map(|f| &f.fields[i]) {
+            out += &format!(
+                "Finder: {} ({:.2}). {}\n",
+                verdict_of(&f.source),
+                f.confidence,
+                m.text(&f.explain)
+            );
+        }
+        let want = of_field(reg, i, |_| true);
+        // small whole numbers are everywhere
+        let telling = h.is == Is::Text
+            || h.y
+                .iter()
+                .filter_map(number)
+                .any(|x| x.abs() >= 1000.0 || decimals(x) > 0);
+        if want.len() >= 3
+            && telling
+            && !matches!(h.known, Some(Source::Formula(_)))
+            && h.is != Is::Date
+        {
+            let hits: Vec<String> = v
+                .find(&want)
+                .into_iter()
+                .filter(|x| x.1 * 10 >= want.len() * 3)
+                .take(4)
+                .map(|(c, n, _)| format!("{}.{} {}%", c.table, c.column, n * 100 / want.len()))
+                .collect();
+            out += &format!(
+                "Values also in: {}\n",
+                if hits.is_empty() {
+                    "no column".into()
+                } else {
+                    hits.join(", ")
+                }
+            );
+        }
+    }
+    out
+}
+
+/// Few headings that tell the lines apart.
+fn key_of(reg: &Reg, f: Option<&Finding>) -> Vec<usize> {
+    let n = reg.n();
+    let good: Vec<usize> = (0..reg.f.len())
+        .filter(|i| {
+            let from_db = f.is_none_or(|f| matches!(f.fields[*i].source, Source::Rule(_)));
+            let h = &reg.f[*i];
+            h.filled * 100 >= n * 95
+                && from_db
+                && h.distinct > 1
+                && (h.is != Is::Number || h.dec == 0)
+        })
+        .collect();
+    let apart = |k: &[usize]| {
+        (0..n)
+            .map(|l| k.iter().map(|i| reg.f[*i].keys[l]).collect::<Vec<_>>())
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    let mut k: Vec<usize> = vec![];
+    // a document number alone, else grow from the report date
+    let one = good
+        .iter()
+        .filter(|i| Some(**i) != reg.day)
+        .max_by_key(|i| (apart(&[**i]), std::cmp::Reverse(**i)));
+    if let Some(i) = one.filter(|i| apart(&[**i]) * 100 >= n * 98) {
+        return vec![*i];
+    }
+    k.extend(reg.day);
+    while k.len() < 4 {
+        let now = apart(&k);
+        let best = good.iter().filter(|i| !k.contains(i)).map(|i| {
+            let mut t = k.clone();
+            t.push(*i);
+            (apart(&t), std::cmp::Reverse(*i))
+        });
+        match best.max() {
+            Some((a, i)) if a > now && now * 100 < n * 98 => k.push(i.0),
+            _ => break,
+        }
+    }
+    k
+}
+fn draft(
+    reg: &Reg,
+    r: &Report,
+    f: Option<&Finding>,
+    db: &Database,
+    dialect: source::Dialect,
+) -> (String, Option<String>) {
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let to = match dialect {
+        source::Dialect::Sqlite => sql::Dialect::Sqlite,
+        source::Dialect::SqlServer => sql::Dialect::SqlServer,
+        source::Dialect::Postgres => sql::Dialect::Postgres,
+        source::Dialect::MySql => sql::Dialect::MySql57,
+    };
+    let select = f
+        .and_then(|f| sql::select_finding(db, f, to, &sql::Opts::default()))
+        .and_then(|r| r.ok())
+        .map(|q| q.sql);
+    let key: Vec<String> = key_of(reg, f.filter(|_| select.is_some()))
+        .iter()
+        .map(|i| q(&reg.f[*i].heading))
+        .collect();
+    let mut t = format!("key = [{}]\n", key.join(", "));
+    if let Some(d) = r.day.as_ref().filter(|_| select.is_some()) {
+        t += &format!(
+            "# result column with the report date\nday = {}\n",
+            q(if select.is_some() { "report date" } else { d })
+        );
+    } else if let Some(d) = &r.day {
+        t += &format!("# result column with the report date\nday = {}\n", q(d));
+    }
+    t += "\n[columns]\n";
+    for (i, h) in reg.f.iter().enumerate() {
+        let v = f.map_or("typed", |f| verdict_of(&f.fields[i].source));
+        let sure = f.is_some_and(|f| {
+            !matches!(
+                f.fields[i].source,
+                Source::Unsure { .. } | Source::Typed { .. }
+            )
+        });
+        let v = if select.is_none() && matches!(v, "sql" | "first") {
+            "typed"
+        } else {
+            v
+        };
+        let what = match f.map(|f| &f.fields[i].source) {
+            Some(Source::Constant(c)) => format!(
+                "{{ is = \"constant\", value = {} }}",
+                match c {
+                    Value::Int(n) => n.to_string(),
+                    Value::Num(n) => n.to_string(),
+                    c => q(&show(c)),
+                }
+            ),
+            Some(Source::RunningNumber { restart: Some(r) }) => {
+                format!("{{ is = \"running\", restart = {} }}", q(r))
+            }
+            _ => q(v),
+        };
+        t += &format!(
+            "{} = {what}{}\n",
+            q(&h.heading),
+            if sure { "" } else { "  # not settled" }
+        );
+    }
+    (t, select)
+}
+
+pub fn how() -> String {
+    let me = std::env::current_exe().map_or("engine".into(), |p| p.display().to_string());
+    format!(
+        "\
+Setting up a company with an AI analyst, on this PC. The app needs no AI afterwards.
+
+1. Ask the client for: a login that can only read, the old workbooks, and a written yes if an AI may see
+   the data. Without that yes use --mask, and tell them what masking does not hide (docs/ANALYST.md).
+
+2. Make the work folder, outside the folder of the workbooks:
+     {me} open --db PLACE --books FOLDER --work WORK
+   PLACE is a file, a folder of CSV files, or mssql://user:password@server/database (postgres://, mysql://).
+   Better than a password on the command line: put the address in a variable and write --db env:NAME.
+   Add --mask for made-up names, --scale for amounts multiplied by a hidden number.
+
+3. Let the analyst work. `engine` must be on the PATH: {me}
+     cd WORK
+     claude
+     /setup-company
+
+4. Check and hand over, yourself (this prints the final state and writes the file for the app):
+     {me} prove --work WORK --out proven.json
+
+Any other tool or a person can do step 3 as well: the method is in WORK/.claude/skills/setup-company/SKILL.md.
+"
+    )
+}

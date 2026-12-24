@@ -106,6 +106,30 @@ pub struct Finding {
     pub fields: Vec<FieldFinding>,
     pub mistakes: Vec<Mistake>,
     pub score: Score,
+    /// Set when a written and proven SELECT makes the rows instead of `rowset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<WrittenSql>,
+}
+/// One SELECT somebody wrote for a report and `prove` checked against the workbooks. The two dates are
+/// `:from` and `:to` (or the dialect's own markers), run through `source::Source::select`.
+/// Fields it fills have the source `Rule` or `RuleThenTyped` with `Expr::Col { alias: ALIAS, column: heading }`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WrittenSql {
+    pub text: String,
+    /// `sqlite`, `sqlserver`, `postgres` or `mysql`.
+    pub dialect: String,
+    /// Result column with the report date of a row.
+    pub day: Option<String>,
+    /// Headings that tell the rows of one report apart.
+    pub key: Vec<String>,
+    /// Heading and the result column that fills it.
+    pub columns: Vec<(String, String)>,
+    /// People decide which rows there are; the SELECT is looked up by `key`.
+    pub rows_by_people: bool,
+}
+impl WrittenSql {
+    /// The alias that means "a result column of the written SELECT".
+    pub const ALIAS: &'static str = "sql";
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FieldFinding {

@@ -2,6 +2,7 @@
 //! engine find  --db X --books DIR --out result.json [-v]
 //! engine run   --result result.json --db X --report R --from 2026-10-01 --to 2026-10-31
 //! engine score COMPANY_DIR [-v] [--report WORDS]
+//! engine setup|open|ask|where|prove: set up with an analyst, see crates/prove
 mod run;
 mod score;
 use chrono::NaiveDate;
@@ -66,6 +67,9 @@ fn day(s: &str) -> Res<NaiveDate> {
 fn go(a: &[String]) -> Res<()> {
     let verbose = a.iter().any(|x| x == "-v");
     let quiet = |_: &str, _: f32| {};
+    if let Some(r) = prove::cli(a) {
+        return r;
+    }
     match a.first().map(|s| s.as_str()) {
         Some("inspect") => {
             for t in load_db(&need(a, "--db")?)?.tables {

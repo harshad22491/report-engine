@@ -4,15 +4,15 @@
 mod anchor;
 mod arith;
 mod base;
-mod cell;
+pub mod cell;
 mod explain;
 mod find;
 mod kids;
 mod lab;
 mod learn;
 mod links;
-mod mistakes;
-mod reg;
+pub mod mistakes;
+pub mod reg;
 mod rows;
 mod scope;
 mod solve;

@@ -1,0 +1,271 @@
+//! Questions of the analyst: one guarded SELECT, and which columns hold a value. Short answers.
+use crate::mask::{amounts, Mask};
+use crate::values::{of_field, Values};
+use crate::work::{aside, Work};
+use crate::{bare, text, Args, Res};
+use chrono::NaiveDate;
+use find::cell::{clean, key, Key, BLANK};
+use find::reg::Reg;
+use model::Value;
+use std::io::Write;
+
+/// Longest text shown in one cell of an answer.
+const WIDE: usize = 60;
+
+pub fn short(s: &str) -> String {
+    let s = s.replace(['\t', '\n', '\r'], " ");
+    match s.char_indices().nth(WIDE) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s,
+    }
+}
+/// The text of a statement goes to `queries.log` in the work folder, never what it answered.
+pub fn log(w: &Work, what: &str, sql: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(w.dir.join("queries.log"))
+    {
+        let _ = writeln!(
+            f,
+            "{what}\t{}",
+            sql.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+    }
+}
+pub fn mask_of(w: &Work) -> Mask {
+    Mask::load(&w.p, std::fs::read(w.private.join("words.json")).ok())
+}
+pub fn save_mask(w: &Work, m: &mut Mask) -> Res<()> {
+    match m.save() {
+        Some(b) => std::fs::write(w.private.join("words.json"), b).map_err(text),
+        None => Ok(()),
+    }
+}
+/// What went wrong and, where a word of help saves a round, the help.
+pub fn problem(e: &source::Error, m: &mut Mask, sql: &str) -> String {
+    let s = m.message(&e.to_string(), sql);
+    let hint = match e {
+        source::Error::Refused(w) if w.contains("comment") => " Leave comments out.",
+        source::Error::Refused(w) if w.contains("the word") => {
+            " Put names of tables and columns in quotes."
+        }
+        source::Error::Timeout(_) => " Ask for fewer days, or filter on an indexed column.",
+        _ => "",
+    };
+    format!("{s}{hint}")
+}
+fn day(a: &Args, n: &str) -> Res<Option<NaiveDate>> {
+    a.get(n)
+        .map(|d| {
+            d.parse()
+                .map_err(|_| format!("--{n}: {d} is no date like 2026-10-31"))
+        })
+        .transpose()
+}
+
+pub fn ask(a: &[String]) -> Res<()> {
+    let a = Args::new(a, &[])?;
+    a.only(&["work", "rows", "from", "to"])?;
+    let sql = a.words.join(" ");
+    if sql.trim().is_empty() {
+        return Err("which SELECT?".into());
+    }
+    let w = Work::find(a.get("work"))?;
+    let rows: usize = a
+        .get("rows")
+        .map_or(Ok(40), str::parse)
+        .map_err(|_| "--rows needs a number")?;
+    let mut m = mask_of(&w);
+    log(&w, "ask", &sql);
+    let mut s = source::open(&w.p.db).map_err(text)?;
+    *s.limits() = source::Limits {
+        rows: rows.clamp(1, 500),
+        bytes: 2 << 20,
+        seconds: 60,
+        lock_seconds: 5,
+    };
+    let from = day(&a, "from")?;
+    let to = day(&a, "to")?.or(from);
+    if from.is_none()
+        && [":from", "@from", "$1", ":to"]
+            .iter()
+            .any(|x| sql.contains(x))
+    {
+        return Err("the statement has dates in it: add --from 2026-10-01 --to 2026-10-31".into());
+    }
+    let far = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+    let from = from.unwrap_or(far);
+    let r = s
+        .select(&m.undo_sql(&sql), from, to.unwrap_or(from))
+        .map_err(|e| problem(&e, &mut m, &sql))?;
+    let scaled: Vec<bool> = r
+        .table
+        .columns
+        .iter()
+        .map(|c| m.factor.is_some() && amounts(&c.cells))
+        .collect();
+    let head: Vec<String> = r
+        .table
+        .columns
+        .iter()
+        .zip(&scaled)
+        .map(|(c, s)| format!("{}{}", c.name, if *s { "*" } else { "" }))
+        .collect();
+    println!("{}", head.join("\t"));
+    for i in 0..r.table.rows {
+        let line: Vec<String> = r
+            .table
+            .columns
+            .iter()
+            .zip(&scaled)
+            .map(|(c, s)| match &c.cells[i] {
+                Value::Null => "NULL".into(),
+                v => short(&m.value(v, *s)),
+            })
+            .collect();
+        println!("{}", line.join("\t"));
+    }
+    let cut = match r.cut {
+        Some(_) => format!("first {} rows only, there are more", r.table.rows),
+        None => format!("{} rows", r.table.rows),
+    };
+    println!("({cut}, {:.1} s)", r.seconds);
+    save_mask(&w, &mut m)
+}
+
+/// What somebody types on a command line, as the values it may mean.
+fn typed(s: &str, m: &Mask) -> Vec<Value> {
+    let real = m.undo(s);
+    let mut v = vec![clean(&Value::text(&real))];
+    if let Some(d) = find::cell::text_date(&real, false) {
+        v = vec![Value::Date(d)];
+    }
+    if let (Some(f), Some(x)) = (m.factor, find::cell::text_number(&real)) {
+        // an amount as it was shown
+        for d in [2, 3] {
+            v.push(Value::Num(find::cell::round(x / f, d)));
+        }
+    }
+    v
+}
+/// Pieces of a text, longest first: whole words left out at either end.
+fn pieces(s: &str) -> Vec<String> {
+    let cuts: Vec<(usize, char)> = s
+        .char_indices()
+        .filter(|(_, c)| !c.is_alphanumeric() && *c != '.')
+        .collect();
+    let mut starts = vec![0];
+    let mut ends = vec![s.len()];
+    for (i, c) in cuts.iter().take(12) {
+        ends.push(*i);
+        starts.push(i + c.len_utf8());
+    }
+    let mut out: Vec<String> = vec![];
+    for a in &starts {
+        for z in &ends {
+            if z > a {
+                let p = s[*a..*z].trim();
+                if p.chars().count() >= 2 && p.len() < s.trim().len() {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    out.dedup();
+    out
+}
+fn table(v: &Values, want: &[Key], of: usize, most: usize) -> Vec<String> {
+    let hits = v.find(want);
+    let best = hits.first().map_or(0, |h| h.1);
+    let near: Vec<_> = hits.iter().filter(|h| h.1 * 2 >= best).collect();
+    let mut out: Vec<String> = near
+        .iter()
+        .take(most)
+        .map(|(c, n, rows)| {
+            format!(
+                "  {}.{}  {n} of {of} values, in {rows} of {} rows ({} different there)",
+                c.table,
+                c.column,
+                c.rows,
+                c.keys.len()
+            )
+        })
+        .collect();
+    if near.len() > most {
+        out.push(format!("  and {} more columns", near.len() - most));
+    }
+    out
+}
+
+pub fn find_values(a: &[String]) -> Res<()> {
+    let a = Args::new(a, &[])?;
+    a.only(&["work", "heading", "report"])?;
+    let w = Work::find(a.get("work"))?;
+    let bytes = std::fs::read(w.private.join("values.bin"))
+        .map_err(|_| "there is no value index; run `engine open` again")?;
+    let v = Values::load(&bytes)?;
+    let mut m = mask_of(&w);
+    if let Some(h) = a.get("heading") {
+        let r = w.report(a.get("report").ok_or("--heading needs --report NAME too")?)?;
+        let regions = w.regions()?;
+        let raw = regions
+            .iter()
+            .find(|g| g.id == r.region)
+            .ok_or("the workbooks have changed; run `engine open` again")?;
+        let mut reg = Reg::new(raw);
+        let hidden = aside(&mut reg, r);
+        let f = reg
+            .f
+            .iter()
+            .position(|f| bare(&f.heading) == bare(h))
+            .ok_or(format!("{} has no heading \"{h}\"", r.name))?;
+        let want = of_field(&reg, f, |i| !hidden[i]);
+        println!("{} different values under {}", want.len(), reg.f[f].heading);
+        let t = table(&v, &want, want.len(), 15);
+        println!(
+            "{}",
+            if t.is_empty() {
+                "  no column holds any of them".into()
+            } else {
+                t.join("\n")
+            }
+        );
+        return Ok(());
+    }
+    if a.words.is_empty() {
+        return Err("which value?".into());
+    }
+    let mut want = vec![];
+    for x in &a.words {
+        let keys: Vec<Key> = typed(x, &m)
+            .iter()
+            .map(key)
+            .filter(|k| *k != BLANK)
+            .collect();
+        let hit = keys.iter().find(|k| !v.find(&[**k]).is_empty());
+        want.push(hit.or(keys.first()).copied().unwrap_or(BLANK));
+    }
+    let t = table(&v, &want, want.len(), 15);
+    if !t.is_empty() {
+        println!("{}", t.join("\n"));
+        return Ok(());
+    }
+    println!("  no column holds it");
+    for x in &a.words {
+        let mut told = 0;
+        for p in pieces(&m.undo(x)) {
+            let t = table(&v, &[key(&Value::text(&p))], 1, 4);
+            if !t.is_empty() {
+                let p = m.text(&p);
+                println!("  but the piece \"{p}\":\n{}", t.join("\n"));
+                told += 1;
+                if told == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    save_mask(&w, &mut m)
+}
