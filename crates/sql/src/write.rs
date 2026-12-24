@@ -1,5 +1,6 @@
 //! Writes the typed tree of `eval::typed` as SQL. The one aim: the same answer as `eval`.
 use crate::dialect::Dialect::{self, *};
+use crate::dialect::LONG;
 use crate::{Opts, Query};
 use chrono::{NaiveDate, Weekday};
 use eval::semantics::{blank, fold, num_key, parse_date, Ty};
@@ -782,12 +783,14 @@ impl<'c, 'a> Writer<'c, 'a> {
         let ((p1, s1), (p2, s2)) = (digits(a.1), digits(b.1));
         let floaty = matches!(a.1, Num::Float { .. }) || matches!(b.1, Num::Float { .. });
         let (mut a, mut b) = (a, b);
+        // A round decimal constant is written, and read, as a whole number.
+        let whole = |n: &(S, Num)| n.1 == Num::Int || n.0.s.parse::<i64>().is_ok();
+        if f == Func::Mul && whole(&a) && whole(&b) && matches!(self.d, SqlServer | Postgres) {
+            a.0 = S::atom(format!("CAST({} AS bigint)", a.0.s));
+        }
         let kind = if floaty {
             FLOAT
         } else if a.1 == Num::Int && b.1 == Num::Int {
-            if f == Func::Mul && matches!(self.d, SqlServer | Postgres) {
-                a.0 = S::atom(format!("CAST({} AS bigint)", a.0.s));
-            }
             Num::Int
         } else {
             let (p, s) = if f == Func::Mul {
@@ -935,35 +938,37 @@ impl<'c, 'a> Writer<'c, 'a> {
                         s.to_string()
                     }
                 };
-                let at = match d {
-                    SqlServer if self.opts.case_sensitive => {
-                        format!("CHARINDEX({}, {})", low(&lit), low(&x.s))
-                    }
-                    SqlServer => format!("CHARINDEX({lit}, {})", x.s),
-                    Postgres => format!("STRPOS({}, {})", low(&x.s), low(&lit)),
-                    Sqlite => format!("INSTR({}, {})", low(&x.s), low(&lit)),
-                    _ => format!("LOCATE({lit}, {})", x.s),
-                };
-                let n = sep.chars().count();
-                S::atom(if f == Func::Before && d == SqlServer {
-                    // No CASE: SQL Server works out LEFT(x, -1) of constants, and stops.
-                    if n == 1 {
-                        format!("LEFT({}, CHARINDEX({lit}, {} + {lit}) - 1)", x.s, x.wrap(7))
+                d.once(&x, x.s.len() > LONG, |x| {
+                    let at = match d {
+                        SqlServer if self.opts.case_sensitive => {
+                            format!("CHARINDEX({}, {})", low(&lit), low(&x.s))
+                        }
+                        SqlServer => format!("CHARINDEX({lit}, {})", x.s),
+                        Postgres => format!("STRPOS({}, {})", low(&x.s), low(&lit)),
+                        Sqlite => format!("INSTR({}, {})", low(&x.s), low(&lit)),
+                        _ => format!("LOCATE({lit}, {})", x.s),
+                    };
+                    let n = sep.chars().count();
+                    S::atom(if f == Func::Before && d == SqlServer {
+                        // No CASE: SQL Server works out LEFT(x, -1) of constants, and stops.
+                        if n == 1 && !(self.opts.case_sensitive && letters) {
+                            format!("LEFT({}, CHARINDEX({lit}, {} + {lit}) - 1)", x.s, x.wrap(7))
+                        } else {
+                            format!("LEFT({}, ISNULL(NULLIF({at}, 0) - 1, LEN({})))", x.s, x.s)
+                        }
+                    } else if f == Func::Before {
+                        let cut = match d {
+                            Sqlite => format!("SUBSTR({}, 1, {at} - 1)", x.s),
+                            _ => format!("LEFT({}, {at} - 1)", x.s),
+                        };
+                        format!("CASE WHEN {at} > 0 THEN {cut} ELSE {} END", x.s)
                     } else {
-                        format!("LEFT({}, ISNULL(NULLIF({at}, 0) - 1, LEN({})))", x.s, x.s)
-                    }
-                } else if f == Func::Before {
-                    let cut = match d {
-                        Sqlite => format!("SUBSTR({}, 1, {at} - 1)", x.s),
-                        _ => format!("LEFT({}, {at} - 1)", x.s),
-                    };
-                    format!("CASE WHEN {at} > 0 THEN {cut} ELSE {} END", x.s)
-                } else {
-                    let cut = match d {
-                        SqlServer => format!("SUBSTRING({}, {at} + {n}, 8000)", x.s),
-                        _ => format!("{sub}({}, {at} + {n})", x.s),
-                    };
-                    format!("CASE WHEN {at} > 0 THEN {cut} END")
+                        let cut = match d {
+                            SqlServer => format!("SUBSTRING({}, {at} + {n}, 8000)", x.s),
+                            _ => format!("{sub}({}, {at} + {n})", x.s),
+                        };
+                        format!("CASE WHEN {at} > 0 THEN {cut} END")
+                    })
                 })
             }
             Func::PadLeft => {
@@ -973,21 +978,23 @@ impl<'c, 'a> Writer<'c, 'a> {
                     return Err("a fixed width and character are needed".into());
                 };
                 let x = self.clean(&args[0], fr)?;
-                let len = d.len(&x);
-                let c1 = d.text(c);
-                let padded = match d {
-                    SqlServer => format!("REPLICATE({c1}, {w} - {len}) + {}", x.wrap(7)),
-                    Sqlite => format!(
-                        "SUBSTR({}, 1, {w} - {len}) || {}",
-                        d.text(&c.repeat(*w as usize)),
-                        x.wrap(7)
-                    ),
-                    _ => format!("LPAD({}, {w}, {c1})", x.s),
-                };
-                S::atom(format!(
-                    "CASE WHEN {len} < {w} THEN {padded} ELSE {} END",
-                    x.s
-                ))
+                d.once(&x, x.s.len() > LONG, |x| {
+                    let len = d.len(x);
+                    let c1 = d.text(c);
+                    let padded = match d {
+                        SqlServer => format!("REPLICATE({c1}, {w} - {len}) + {}", x.wrap(7)),
+                        Sqlite => format!(
+                            "SUBSTR({}, 1, {w} - {len}) || {}",
+                            d.text(&c.repeat(*w as usize)),
+                            x.wrap(7)
+                        ),
+                        _ => format!("LPAD({}, {w}, {c1})", x.s),
+                    };
+                    S::atom(format!(
+                        "CASE WHEN {len} < {w} THEN {padded} ELSE {} END",
+                        x.s
+                    ))
+                })
             }
             Func::AddDays => {
                 let most = eval::semantics::MOST_DAYS as i64;
@@ -1535,7 +1542,18 @@ impl<'c, 'a> Writer<'c, 'a> {
         let conds = conds.join(" AND ");
         fr.slots[last].1 = Slot::Table(alias.clone(), !j.required);
         let kind = if j.required { "JOIN" } else { "LEFT JOIN" };
-        if self.unique_match(j) {
+        // MySQL 5.7 often does not find the row around a query from an ON inside it.
+        let mut lost = false;
+        if d == MySql57 && fr.parent.is_some() {
+            let mut look = |e: &TExpr| {
+                walk(e, &mut |n| {
+                    lost |= matches!(n, Node::Outer(_) | Node::ReportDate)
+                })
+            };
+            j.on.iter().for_each(|(_, _, e)| look(e));
+            walk_pred(&j.filter, &mut look);
+        }
+        if !lost && self.unique_match(j) {
             return Ok((format!("\n{kind} {table} AS {alias} ON {conds}"), vec![]));
         }
         let order = self.order_clause(&self.pick_order(j.table, &alias, &j.pick)?);
@@ -1726,7 +1744,18 @@ impl<'c, 'a> Writer<'c, 'a> {
                 };
                 let (value, kind) = self.fold_value(f, value, kind);
                 // SQL Server takes neither a query nor columns of both rows inside an aggregate.
-                let mut mixed = self.has_query(of, &child);
+                let mut mixed = self.has_query(of, &child) || value.s.contains("(SELECT ");
+                if mixed && d == MySql57 {
+                    let mut own = false;
+                    walk(of, &mut |n| {
+                        if let Node::Col { slot, .. } = n {
+                            own |= matches!(child.slots.get(*slot), Some((_, Slot::Table(..))));
+                        }
+                    });
+                    if !own || value.s.contains("`input`.") {
+                        return Err("MySQL 5.7 cannot fold a value that is looked up".into());
+                    }
+                }
                 walk(of, &mut |n| mixed |= matches!(n, Node::Outer(_)));
                 let s = if foreign(&value.s, &child) || mixed && d == SqlServer {
                     if d == MySql57 {
@@ -1842,12 +1871,12 @@ impl<'c, 'a> Writer<'c, 'a> {
                 f.s, t.s
             ),
             SqlServer => {
-                let n = "a.n + 10 * b.n + 100 * c.n + 1000 * d.n";
+                // TOP stops counting at the last day.
                 format!(
                     "digits AS (\n    SELECT n FROM (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS v(n)\n),\n\
-                     report_days AS (\n    SELECT DATEADD(day, {n}, {0}) AS report_date\n    \
-                     FROM digits AS a CROSS JOIN digits AS b CROSS JOIN digits AS c CROSS JOIN digits AS d\n    \
-                     WHERE {n} <= DATEDIFF(day, {0}, {1})\n)",
+                     report_days AS (\n    SELECT TOP (CASE WHEN {0} <= {1} THEN DATEDIFF(day, {0}, {1}) + 1 ELSE 0 END)\n        \
+                     DATEADD(day, ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1, {0}) AS report_date\n    \
+                     FROM digits AS a CROSS JOIN digits AS b CROSS JOIN digits AS c CROSS JOIN digits AS d\n)",
                     f.s, t.s
                 )
             }
@@ -2229,7 +2258,7 @@ impl<'c, 'a> Writer<'c, 'a> {
             _ => unreachable!("handled above"),
         }
         fr.date = Some(day);
-        Ok((format!("{table} {}", on.join(" AND ")), wheres))
+        Ok((format!("{table} {}", on.join("\n  AND ")), wheres))
     }
     /// Rows first (`lines`), then one row per group (`groups`).
     #[allow(clippy::too_many_arguments)]

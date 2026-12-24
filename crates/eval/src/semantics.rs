@@ -167,13 +167,18 @@ pub fn parse_num(s: &str) -> Option<f64> {
     let x: f64 = t.parse().ok()?;
     Some(if x.abs() < 1e9 { num_key(x) / 1e6 } else { x })
 }
-/// As a person writes it: up to six decimals, no zeros at the end.
+/// As a person writes it: up to six decimals, no zeros at the end, and never more than the 15 digits
+/// a stored number is sure of.
 pub fn num_text(x: f64) -> String {
     let k = num_key(x) / 1e6;
     if k == k.trunc() && k.abs() < 1e15 {
         return format!("{}", k as i64);
     }
-    let s = format!("{k:.6}");
+    let whole = k.abs().log10().max(0.0) as usize + 1;
+    let s = format!("{k:.*}", 15usize.saturating_sub(whole).min(6));
+    if !s.contains('.') {
+        return s;
+    }
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 pub fn parse_date(s: &str) -> Option<NaiveDate> {

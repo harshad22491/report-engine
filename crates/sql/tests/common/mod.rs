@@ -966,7 +966,7 @@ pub fn ordered(db: &Database, rule: &RowRule) -> bool {
     !rule.group_by.is_empty() || db.tables[t].columns.iter().any(|c| c.primary_key)
 }
 /// What servers say about a statement beyond their limits.
-const TOO_LARGE: [&str; 1] = ["too many CTEs"];
+const TOO_LARGE: [&str; 2] = ["too many CTEs", "Packet is larger"];
 /// Runs many cases. `load` puts a database in place, `ask` runs one statement on it.
 pub fn compare<C>(
     dialect: Dialect,
@@ -983,14 +983,14 @@ pub fn compare<C>(
     let (cases, most) = (env("RE_CASES", 4000), env("RE_SHOW", 3) as usize);
     let mut seed = env("RE_SEED", 1);
     let (mut run, mut skipped, mut rows, mut full, mut large) = (0, 0, 0, 0, 0);
-    let mut wrong = vec![];
-    while run < cases && wrong.len() < most {
+    let mut wrong = 0;
+    while run < cases && wrong < most {
         seed += 1;
         let db = random_db(&mut Rng::new(seed), keys);
         let ctx = Ctx::new(&db);
         let mut con = load(&db);
         if seed % 25 == 0 {
-            println!("seed {seed}: {run} cases, {} differ", wrong.len());
+            println!("seed {seed}: {run} cases, {wrong} differ");
         }
         for k in 0..40 {
             let case_seed = seed * 1000 + k;
@@ -1011,13 +1011,13 @@ pub fn compare<C>(
                 Ok(g) => difference(&case, &g, ordered(&db, &case.rule)),
             };
             if let Some(w) = why {
-                wrong.push(describe(&case, (seed, case_seed), &w));
+                println!("{}\n", describe(&case, (seed, case_seed), &w));
+                wrong += 1;
             }
         }
     }
     println!(
-        "{dialect:?}: {run} cases ({full} with rows, {rows} rows), {} differ; {skipped} rules made no sense, {large} too large for the server",
-        wrong.len()
+        "{dialect:?}: {run} cases ({full} with rows, {rows} rows), {wrong} differ; {skipped} rules made no sense, {large} too large for the server"
     );
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n\n"));
+    assert_eq!(wrong, 0, "cases that differ");
 }

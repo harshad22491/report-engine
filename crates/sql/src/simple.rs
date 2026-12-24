@@ -243,7 +243,7 @@ impl Simple<'_, '_> {
                 }
             }
             Node::Call {
-                f: Func::Add | Func::Sub | Func::Mul | Func::Div,
+                f: Func::Add | Func::Sub | Func::Mul | Func::Div | Func::AddDays | Func::DaysBetween,
                 args,
             } if args.iter().any(is_blank) => Some(null()),
             _ => None,

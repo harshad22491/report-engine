@@ -15,6 +15,8 @@ pub enum Dialect {
     Sqlite,
 }
 use Dialect::*;
+/// An expression longer than this is not written twice.
+pub const LONG: usize = 90;
 impl Dialect {
     pub const ALL: [Dialect; 5] = [SqlServer, Postgres, MySql8, MySql57, Sqlite];
     pub fn mysql(self) -> bool {
@@ -117,6 +119,21 @@ impl Dialect {
         if fixed == Some(0) {
             return x.clone();
         }
+        // The day after the day before.
+        if let (Some(k), false) = (fixed, with_time) {
+            let inner = match self {
+                SqlServer => {
+                    x.s.strip_prefix(&format!("DATEADD(day, {}, ", -k))
+                        .and_then(|s| s.strip_suffix(')'))
+                        .filter(|s| !s.contains([' ', '(']))
+                }
+                Postgres if k > 0 => x.s.strip_suffix(&format!(" - {k}")),
+                _ => None,
+            };
+            if let Some(inner) = inner {
+                return S::new(6, inner);
+            }
+        }
         match self {
             SqlServer => S::atom(format!("DATEADD(day, {}, {})", n.s, x.s)),
             MySql8 | MySql57 => S::atom(format!("DATE_ADD({}, INTERVAL {} DAY)", x.s, n.wrap(9))),
@@ -209,6 +226,26 @@ impl Dialect {
     }
     /// Text to a number read to six decimals; blank when it is none.
     pub fn text_number(self, x: &S) -> (S, Num) {
+        let kind = match self {
+            Sqlite => Num::Float { clean: true },
+            _ => Num::Dec(28, 6),
+        };
+        let long = self != SqlServer && x.s.len() > LONG;
+        (self.once(x, long, |x| self.short_text_number(x).0), kind)
+    }
+    /// `make(x)` with a long `x` written once, because `make` repeats it. MySQL 5.7 has no way to.
+    pub fn once(self, x: &S, long: bool, make: impl Fn(&S) -> S) -> S {
+        if long && self != MySql57 {
+            let inner = make(&S::atom("v.t"));
+            S::atom(format!(
+                "(SELECT {} FROM (SELECT {} AS t) AS v)",
+                inner.s, x.s
+            ))
+        } else {
+            make(x)
+        }
+    }
+    fn short_text_number(self, x: &S) -> (S, Num) {
         match self {
             SqlServer => (
                 S::atom(format!("TRY_CONVERT(decimal(28, 6), {})", x.s)),
@@ -280,10 +317,16 @@ impl Dialect {
     }
     /// Text to a day. `forms`: which of ISO, eight digits, day first may occur.
     pub fn text_day(self, x: &S, forms: [bool; 3]) -> S {
-        let t = match self {
+        let t = S::atom(match self {
             SqlServer => format!("LTRIM({})", x.s),
             _ => format!("TRIM({})", x.s),
-        };
+        });
+        let long = x.s.len() > LONG || forms.iter().filter(|f| **f).count() > 1;
+        let iso = self.once(&t, long, |t| self.iso_text(&t.s, forms));
+        self.once(&iso, long, |iso| self.checked_day(&iso.s))
+    }
+    /// The digits of a day written in one of the forms, in the order year, month, day.
+    fn iso_text(self, t: &str, forms: [bool; 3]) -> S {
         let cut = |a: u8, n: u8| match self {
             Sqlite => format!("SUBSTR({t}, {a}, {n})"),
             _ => format!("SUBSTRING({t}, {a}, {n})"),
@@ -355,12 +398,11 @@ impl Dialect {
             .iter()
             .map(|(p, v)| format!(" WHEN {p} THEN {v}"))
             .collect();
-        let iso = if arms.is_empty() {
+        S::atom(if arms.is_empty() {
             self.null(Ty::Text)
         } else {
             format!("CASE{whens} END")
-        };
-        self.checked_day(&iso)
+        })
     }
     /// Text `yyyy-mm-dd` (`yyyymmdd` for SQL Server) to a day; blank when there is no such day.
     fn checked_day(self, iso: &str) -> S {
@@ -380,6 +422,9 @@ impl Dialect {
     }
     /// 20260731 to a day.
     pub fn number_day(self, x: &S, whole: bool) -> S {
+        self.once(x, x.s.len() > LONG, |x| self.short_number_day(x, whole))
+    }
+    fn short_number_day(self, x: &S, whole: bool) -> S {
         let whole = if whole {
             String::new()
         } else {
