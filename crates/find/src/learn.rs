@@ -285,11 +285,28 @@ impl Facts {
         }
         for (e, x, v, cost) in &self.sorted {
             let isdate = v.iter().any(|v| v.as_date().is_some());
-            if !(conj && isdate) {
+            // running numbers grow with the date: a border on them is a date in disguise
+            if !(conj && isdate) && !(conj && self.serial(x)) {
                 cut(e, x, v, *cost as f64);
             }
         }
         best
+    }
+
+    /// Hardly any value twice.
+    fn serial(&self, x: &[f64]) -> bool {
+        let k: Set<Key> = x
+            .iter()
+            .filter(|x| !x.is_nan())
+            .map(|x| num_key(*x))
+            .collect();
+        k.len() * 10 > self.n * 3
+    }
+    /// Without the facts that take a lookup.
+    pub fn near(mut self) -> Facts {
+        self.cats.retain(|c| c.cost < 2.0);
+        self.blank.retain(|c| c.2 < 2.0);
+        self
     }
 
     /// One condition whose truth is the mark, as nearly as possible.

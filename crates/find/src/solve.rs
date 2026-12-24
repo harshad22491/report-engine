@@ -8,6 +8,7 @@ use crate::learn::Facts;
 use crate::reg::*;
 use crate::scope::*;
 use crate::text::{self, Word};
+use crate::weigh;
 use model::*;
 
 pub struct Bench<'a, 'd> {
@@ -20,11 +21,37 @@ pub struct Bench<'a, 'd> {
     pub picks: Vec<Pick>,
     pub words: Vec<Word>,
     pub nums: Vec<Num>,
+    /// Share of the lines a rule must be right on to stop the search.
+    pub bar: f64,
+    /// A second look: what only the first look can find is left out.
+    pub again: bool,
+    /// Keep count of the time each stage takes.
+    pub timed: bool,
 }
 
 /// Good enough to stop looking.
 pub fn settled(c: &Cand) -> bool {
     c.fit.rate() >= 0.955 && (c.fit.held_n < 5 || c.fit.held() >= 0.93) && c.fit.distinct > 0
+}
+
+/// Where the time goes, while tuning.
+pub static SPENT: std::sync::Mutex<Vec<(&str, f64)>> = std::sync::Mutex::new(vec![]);
+pub struct Watch(Option<std::time::Instant>);
+impl Watch {
+    pub fn new(on: bool) -> Watch {
+        Watch(on.then(std::time::Instant::now))
+    }
+    pub fn lap(&mut self, name: &'static str) {
+        if let Some(t) = &mut self.0 {
+            let mut s = SPENT.lock().unwrap();
+            let x = t.elapsed().as_secs_f64();
+            match s.iter_mut().find(|s| s.0 == name) {
+                Some(s) => s.1 += x,
+                None => s.push((name, x)),
+            }
+            *t = std::time::Instant::now();
+        }
+    }
 }
 
 impl<'a, 'd> Bench<'a, 'd> {
@@ -48,6 +75,9 @@ impl<'a, 'd> Bench<'a, 'd> {
             picks: vec![],
             words: vec![],
             nums: vec![],
+            bar: 0.955,
+            timed: false,
+            again: false,
         };
         b.pools();
         b
@@ -73,7 +103,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                 }
                 let e = col(&node.alias, db.name(node.table, c));
                 let cost = node.cost + 1.0 + c as f32 * 0.02;
-                if k.date || k.numeric {
+                if k.date || k.numeric && !k.code {
                     let x: Vec<f64> = v
                         .iter()
                         .map(|v| {
@@ -161,6 +191,16 @@ impl<'a, 'd> Bench<'a, 'd> {
         .into_iter()
         .flatten()
         .collect();
+        words.extend(
+            more.iter()
+                .filter(|m| m.v.iter().all(|x| x.is_finite()))
+                .take(40)
+                .map(|m| Word {
+                    expr: m.expr.clone(),
+                    cost: m.cost,
+                    v: m.v.iter().map(|x| kids::whole(*x)).collect(),
+                }),
+        );
         nums.append(&mut more);
         self.words = words;
         self.nums = nums;
@@ -207,6 +247,59 @@ impl<'a, 'd> Bench<'a, 'd> {
         }
     }
 
+    /// Totals over the report's own table up to the report date.
+    pub fn solve_running(&self, f: usize, sets: &[KidSet]) -> Option<Cand> {
+        let g = self.full.goal_on(f, vec![true; self.full.line.len()]);
+        let s = self.small.goal_on(f, vec![true; self.at.len()]);
+        if s.probe.is_empty() || sets.is_empty() {
+            return None;
+        }
+        let train: Vec<usize> = (0..self.at.len())
+            .filter(|i| s.on[*i] && !self.small.held[*i])
+            .collect();
+        let few: Vec<usize> = train
+            .iter()
+            .copied()
+            .step_by((train.len() / 130).max(1))
+            .collect();
+        let ident: Vec<usize> = (0..self.small.line.len()).collect();
+        let mut c = kids::numbers(&self.small, sets, &ident, &[(&s, few)], false);
+        c.sort_by(|a, b| (b.3 - b.2 as f64 * 0.003).total_cmp(&(a.3 - a.2 as f64 * 0.003)));
+        let mut best = None;
+        self.judge(
+            &g,
+            c.into_iter().take(6).map(|c| (c.1, c.2)).collect(),
+            &mut best,
+        );
+        let ok = |b: &Option<Cand>| b.as_ref().is_some_and(settled);
+        if !ok(&best) {
+            let few: Vec<usize> = train
+                .iter()
+                .copied()
+                .step_by((train.len() / 160).max(1))
+                .collect();
+            for deep in [false, true] {
+                let c: Vec<weigh::Way> = par(sets.len(), |i| {
+                    weigh::weights(
+                        self.full.db,
+                        &sets[i],
+                        sets[i].some(self.full.db, deep),
+                        &s,
+                        &few,
+                    )
+                })
+                .into_iter()
+                .flatten()
+                .collect();
+                self.judge(&g, c.into_iter().map(|c| (c.0, c.1)).collect(), &mut best);
+                if ok(&best) {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// The best rule for a column on the lines of `on`.
     pub fn solve(&self, f: usize, on: Vec<bool>, depth: usize) -> Option<Cand> {
         let g = self.full.goal_on(f, on.clone());
@@ -220,8 +313,12 @@ impl<'a, 'd> Bench<'a, 'd> {
         }
         let (db, small) = (self.full.db, &self.small);
         let mut best: Option<Cand> = None;
+        let mut watch = Watch::new(self.timed);
         let mut partial: Vec<(Expr, f32)> = vec![];
-        let ok = |b: &Option<Cand>| b.as_ref().is_some_and(settled);
+        let ok = |b: &Option<Cand>| {
+            b.as_ref()
+                .is_some_and(|c| settled(c) && c.fit.all() >= self.bar)
+        };
 
         // 1. a column of the row or of a lookup
         let one = std::slice::from_ref(&s);
@@ -247,6 +344,7 @@ impl<'a, 'd> Bench<'a, 'd> {
             return best;
         }
 
+        watch.lap("column");
         // 2. one row out of many
         let mut c = vec![vec![]];
         for p in &self.picks {
@@ -265,8 +363,9 @@ impl<'a, 'd> Bench<'a, 'd> {
             return best;
         }
 
+        watch.lap("picks");
         // 3. sums and counts
-        if g.fld.is == Is::Number {
+        if g.fld.is == Is::Number && !self.again {
             let train: Vec<usize> = (0..small.line.len())
                 .filter(|i| s.on[*i] && !small.held[*i])
                 .collect();
@@ -290,6 +389,41 @@ impl<'a, 'd> Bench<'a, 'd> {
                 }
             }
         }
+        watch.lap("sums");
+        // rows that count differently: one account of many, returns taken off, grams among kilos
+        if g.fld.is == Is::Number && !self.again {
+            let train: Vec<usize> = (0..small.line.len())
+                .filter(|i| s.on[*i] && !small.held[*i])
+                .collect();
+            let few: Vec<usize> = train
+                .iter()
+                .copied()
+                .step_by((train.len() / 160).max(1))
+                .collect();
+            for deep in [false, true] {
+                let mut c: Vec<weigh::Way> = par(self.sets.len().min(24), |i| {
+                    let k = &self.sets[i];
+                    if k.cost > if deep { 12.0 } else { 20.0 } {
+                        return vec![];
+                    }
+                    weigh::weights(db, k, k.some(db, deep), &s, &few)
+                })
+                .into_iter()
+                .flatten()
+                .collect();
+                c.sort_by(|a, b| (b.2 - b.1 as f64 * 0.003).total_cmp(&(a.2 - a.1 as f64 * 0.003)));
+                partial.extend(c.iter().take(8).map(|c| (c.0.clone(), c.1)));
+                self.judge(
+                    &g,
+                    c.into_iter().take(8).map(|c| (c.0, c.1)).collect(),
+                    &mut best,
+                );
+                if ok(&best) {
+                    return best;
+                }
+            }
+        }
+        watch.lap("weights");
         // 4. arithmetic
         if g.fld.is != Is::Text {
             let c = arith::combine(small, &s, &self.nums, depth == 0);
@@ -299,6 +433,62 @@ impl<'a, 'd> Bench<'a, 'd> {
                 return best;
             }
         }
+        watch.lap("arithmetic");
+        // a rule that changed on some date leaves its two halves whole
+        if depth == 0 && g.fld.is == Is::Number && !self.again {
+            let mut day: Vec<(chrono::NaiveDate, usize)> = (0..s.y.len())
+                .filter(|i| s.on[*i] && !small.held[*i])
+                .filter_map(|i| Some((small.scope.frame.day[i]?, i)))
+                .collect();
+            day.sort();
+            let k = day.len() * 3 / 10;
+            if k >= 12 && day[0].0 != day[day.len() - 1].0 {
+                for part in [&day[..k], &day[day.len() - k..]] {
+                    let mut on = vec![false; s.y.len()];
+                    part.iter().for_each(|x| on[x.1] = true);
+                    let g = small.goal_on(f, on);
+                    let at: Vec<usize> = part.iter().map(|x| x.1).collect();
+                    let ident: Vec<usize> = (0..small.line.len()).collect();
+                    let mut c = kids::numbers(small, &self.sets, &ident, &[(&g, at)], false);
+                    c.sort_by(|a, b| {
+                        (b.3 - b.2 as f64 * 0.003).total_cmp(&(a.3 - a.2 as f64 * 0.003))
+                    });
+                    let sums = c
+                        .into_iter()
+                        .filter(|c| c.3 > 0.85)
+                        .take(3)
+                        .map(|c| (c.1, c.2));
+                    partial.extend(sums);
+                    partial.extend(
+                        arith::combine(small, &g, &self.nums, true)
+                            .into_iter()
+                            .take(3),
+                    );
+                }
+            }
+        }
+        watch.lap("halves");
+        if g.fld.is == Is::Text
+            && g.y
+                .iter()
+                .any(|v| matches!(v, Value::Text(t) if t.contains(',')))
+        {
+            let train: Vec<usize> = (0..small.line.len())
+                .filter(|i| s.on[*i] && !small.held[*i])
+                .take(260)
+                .collect();
+            let c: Vec<weigh::Way> = par(self.sets.len(), |i| {
+                weigh::joined(db, &self.sets[i], &s, &train)
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            self.judge(&g, c.into_iter().map(|c| (c.0, c.1)).collect(), &mut best);
+            if ok(&best) {
+                return best;
+            }
+        }
+        watch.lap("lists");
         // 5. pieces of text
         if g.fld.is == Is::Text || s.y.iter().any(|v| matches!(v, Value::Text(_))) {
             let c = text::part_of(&s, &self.words, 0.8);
@@ -313,6 +503,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                 }
             }
         }
+        watch.lap("text");
         // 6. a code list, or another rule for every kind of row
         if let Some(c) = self.by_kind(&g, &s, &partial) {
             better(&mut best, c);
@@ -320,25 +511,33 @@ impl<'a, 'd> Bench<'a, 'd> {
                 return best;
             }
         }
+        watch.lap("kinds");
         // 7. right on some rows: find what those have in common, then solve the others on their own
         if depth < 2 {
-            let mut tried = 0;
-            let mut seen: Set<Key> = Set::default();
             let mut start: Vec<(Expr, f32)> =
                 best.iter().map(|b| (bare(&b.expr), b.cost)).collect();
             start.extend(partial);
-            let mut looked = 0;
-            for (e, cost) in start {
-                looked += 1;
-                if tried >= 3 || looked > 60 {
+            start.truncate(90);
+            let mut seen: Set<Key> = Set::default();
+            let mut ranked: Vec<(usize, Expr, f32)> = par(start.len(), |i| {
+                let same = small.same(&s, &small.scope.eval(db, &start[i].0));
+                let mark = same.iter().fold(1, |h, b| mix(h, *b as u64));
+                let m = (0..same.len()).filter(|i| s.on[*i] && !small.held[*i] && same[*i]);
+                (m.count(), mark)
+            })
+            .into_iter()
+            .zip(start)
+            .filter(|(m, _)| seen.insert(m.1))
+            .map(|(m, e)| (m.0, e.0, e.1))
+            .collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.total_cmp(&b.2)));
+            let mut tried = 0;
+            for (_, e, cost) in ranked.into_iter().take(14) {
+                if tried >= 3 {
                     break;
                 }
                 let x = self.full.scope.eval(db, &e);
                 let same = self.full.same(&g, &x);
-                let sure: Vec<bool> = (0..same.len()).map(|i| same[i]).collect();
-                if !seen.insert(sure.iter().fold(1, |h, b| mix(h, *b as u64))) {
-                    continue;
-                }
                 let train: Vec<bool> = (0..same.len())
                     .map(|i| g.on[i] && !self.full.held[i])
                     .collect();
@@ -358,7 +557,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                         hit += same[i] as usize;
                     }
                 }
-                if hit * 100 < inside * 93 || hit * 100 < m * 60 {
+                if hit * 100 < inside * 93 || hit * 100 < m * 25 {
                     continue;
                 }
                 tried += 1;
@@ -399,244 +598,295 @@ impl<'a, 'd> Bench<'a, 'd> {
     }
 
     /// `y` hangs on a column of few words: a word for each (a code list), or a rule for each.
+    /// Searched on the small bench; the best ways are learnt again on every line.
     fn by_kind(&self, g: &Goal, s: &Goal, partial: &[(Expr, f32)]) -> Option<Cand> {
         let db = self.full.db;
-        let lab = &self.full;
-        let n = lab.line.len();
-        let train: Vec<bool> = (0..n).map(|i| g.on[i] && !lab.held[i]).collect();
-        let total = train.iter().filter(|t| **t).count();
-        // switches: columns of the row, and of rows picked for it
-        struct Switch {
-            expr: Expr,
-            ids: Vec<Key>,
-            cost: f32,
-        }
-        let mut sw: Vec<Switch> = self
+        let small = &self.small;
+        let mut sw: Vec<(Expr, Vec<Key>, f32, Option<usize>)> = self
             .facts
             .cats
             .iter()
             .map(|c| {
                 let k: Vec<Key> = c.values.iter().map(key).collect();
-                Switch {
-                    expr: c.expr.clone(),
-                    ids: c.ids.iter().map(|i| k[*i as usize]).collect(),
-                    cost: c.cost,
-                }
+                let ids = self.at.iter().map(|i| k[c.ids[*i] as usize]).collect();
+                (c.expr.clone(), ids, c.cost, None)
             })
             .collect();
-        for p in self
+        let plain = self
             .picks
             .iter()
-            .filter(|p| p.filter == Pred::True)
-            .take(24)
-        {
+            .enumerate()
+            .filter(|p| p.1.filter == Pred::True);
+        for (pi, p) in plain.take(30) {
             let k = &self.sets[p.set];
-            let fr = p.frame(k);
-            for c in kids::cats(db, &fr, 0, 6.0) {
+            for c in kids::cats(db, &p.frame(k), 0, 6.0) {
                 if c.values.len() <= 16 {
-                    sw.push(Switch {
-                        expr: p.expr(k, c.expr.clone()),
-                        ids: vec![],
-                        cost: c.cost + p.cost,
-                    });
+                    let v: Vec<Key> = c.values.iter().map(key).collect();
+                    let ids = c.ids.iter().map(|i| v[*i as usize]).collect();
+                    sw.push((p.expr(k, c.expr.clone()), ids, c.cost + p.cost, Some(pi)));
                 }
             }
         }
-        sw.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-        sw.truncate(90);
-        let words = g.fld.distinct;
-        let xs: Vec<(Expr, f32, Vec<bool>)> = {
-            let mut seen: Set<Key> = Set::default();
-            par(partial.len().min(60), |i| {
-                let x = lab.scope.eval(db, &partial[i].0);
-                (partial[i].0.clone(), partial[i].1, lab.same(g, &x))
-            })
-            .into_iter()
-            .filter(|x| seen.insert(x.2.iter().fold(1, |h, b| mix(h, *b as u64))))
-            .collect()
+        sw.sort_by(|a, b| a.2.total_cmp(&b.2));
+        sw.truncate(110);
+        let judge = |lab: &Lab, g: &Goal, e: Expr, c: f32| {
+            let x = lab.scope.eval(db, &e);
+            let same = lab.same(g, &x);
+            (e, c, same)
         };
-        let mut found: Vec<(f32, usize, Expr, f32)> = par(sw.len(), |si| {
-            let w = &sw[si];
-            let ids: Vec<Key> = if w.ids.is_empty() {
-                lab.scope.eval(db, &w.expr).iter().map(key).collect()
-            } else {
-                w.ids.clone()
+        let mut seen: Set<Key> = Set::default();
+        let xs: Vec<Way> = par(partial.len().min(80), |i| {
+            judge(small, s, partial[i].0.clone(), partial[i].1)
+        })
+        .into_iter()
+        .filter(|x| seen.insert(x.2.iter().fold(1, |h, b| mix(h, *b as u64))))
+        .collect();
+        let text = g.fld.is == Is::Text;
+        let mut found: Vec<(f32, Expr, Vec<(Expr, f32)>, f32)> = par(sw.len(), |si| {
+            let (e, ids, cost, pick) = &sw[si];
+            let words: Vec<Word> = match pick {
+                Some(p) if text => self.pick_words(*p),
+                _ => vec![],
             };
-            let mut kinds: Map<Key, Vec<usize>> = Map::default();
-            (0..n)
-                .filter(|i| train[*i])
-                .for_each(|i| kinds.entry(ids[i]).or_default().push(i));
-            if kinds.len() < 2 || kinds.len() > 40 {
-                return None;
-            }
-            let mut kinds: Vec<(Key, Vec<usize>)> = kinds.into_iter().collect();
-            kinds.sort_by_key(|k| std::cmp::Reverse(k.1.len()));
-            // what explains each kind: one word, or one of the partial rules
-            let mut how: Vec<(Key, Result<Value, usize>, usize, usize)> = vec![];
-            let (mut hit, mut price) = (0usize, w.cost + 2.0);
-            let mut used: Vec<usize> = vec![];
-            for (k, at) in &kinds {
-                let mut c: Map<Key, (usize, usize)> = Map::default();
-                at.iter()
-                    .for_each(|i| c.entry(g.keys[*i]).or_insert((0, *i)).0 += 1);
-                let (cn, ci) = c.values().copied().max().unwrap();
-                let mut b: (usize, Result<Value, usize>, f32) =
-                    (cn, Ok(g.y[ci].clone()), 1.0 + (words as f32).log2());
-                for (xi, x) in xs.iter().enumerate() {
-                    let m = at.iter().filter(|i| x.2[**i]).count();
-                    let c = if used.contains(&xi) { 1.0 } else { x.1 + 3.0 };
-                    if m as f32 * 2.0 - c > b.0 as f32 * 2.0 - b.2 {
-                        b = (m, Err(xi), c);
-                    }
-                }
-                if let Err(x) = b.1 {
-                    used.push(x);
-                }
-                hit += b.0;
-                price += b.2;
-                how.push((*k, b.1, b.0, at.len()));
-            }
-            if hit * 100 < total * 60 {
-                return None;
-            }
-            // each word must have been seen often enough to be more than memory
-            let singles = how.iter().filter(|h| h.3 < 2).count();
-            if singles * 3 > how.len() && how.len() > 3 {
-                return None;
-            }
-            let word_of: Map<Key, Value> = {
-                let v = lab.scope.eval(db, &w.expr);
-                v.into_iter().map(|v| (key(&v), v)).collect()
-            };
-            // pieces still open: text put together for that kind of row
-            for h in how.iter_mut() {
-                if h.2 * 10 < h.3 * 9 && h.3 >= 8 && g.fld.is == Is::Text && hit * 10 > total * 5 {
-                    let at: Vec<usize> = (0..self.at.len())
-                        .filter(|i| s.on[*i] && !self.small.held[*i] && ids[self.at[*i]] == h.0)
-                        .take(24)
-                        .collect();
-                    if let Some((e, c)) = text::assemble(s, &at, &self.words) {
-                        let same = lab.same(g, &lab.scope.eval(db, &e));
-                        let m = (0..n)
-                            .filter(|i| train[*i] && ids[*i] == h.0 && same[*i])
-                            .count();
-                        if m > h.2 {
-                            hit += m - h.2;
-                            h.2 = m;
-                            price += c;
-                            h.1 = Err(usize::MAX - extra_push(e));
-                        }
-                    }
-                }
-            }
-            let all_words = how.iter().all(|h| h.1.is_ok());
-            let expr = if all_words {
-                let pairs = how
-                    .iter()
-                    .filter(|h| h.0 != BLANK)
-                    .map(|h| (word_of[&h.0].clone(), h.1.clone().unwrap()))
-                    .filter(|p| !p.1.is_blank())
-                    .collect::<Vec<_>>();
-                if pairs.is_empty() {
+            let more = |kind: Key| -> Option<Way> {
+                if !text {
                     return None;
                 }
-                let e = Expr::Map {
-                    of: Box::new(w.expr.clone()),
-                    pairs,
-                    otherwise: None,
-                };
-                match how.iter().find(|h| h.0 == BLANK) {
-                    Some(h) if !h.1.as_ref().unwrap().is_blank() => {
-                        call(Func::Coalesce, vec![e, Expr::Const(h.1.clone().unwrap())])
-                    }
-                    _ => e,
-                }
-            } else {
-                // the commonest rule stands last, as "otherwise"
-                let mut groups: Vec<(Expr, Vec<Value>, bool, usize)> = vec![];
-                for h in &how {
-                    let e = match &h.1 {
-                        Ok(v) => Expr::Const(v.clone()),
-                        Err(i) if *i > xs.len() => extra_get(usize::MAX - *i),
-                        Err(i) => xs[*i].0.clone(),
-                    };
-                    let v = word_of[&h.0].clone();
-                    match groups.iter_mut().find(|g| g.0 == e) {
-                        Some(g) => {
-                            g.2 |= v.is_blank();
-                            g.1.push(v);
-                            g.3 += h.3;
-                        }
-                        None => groups.push((e, vec![v.clone()], v.is_blank(), h.3)),
-                    }
-                }
-                if groups.len() < 2 {
-                    return None;
-                }
-                let last = groups
-                    .iter()
-                    .enumerate()
-                    .filter(|g| !matches!(g.1 .0, Expr::Const(_)))
-                    .max_by_key(|g| g.1 .3)
-                    .map_or(0, |g| g.0);
-                let o = groups.remove(last);
-                let when = groups
-                    .into_iter()
-                    .map(|(e, v, blank, _)| {
-                        let v: Vec<Value> = v.into_iter().filter(|v| !v.is_blank()).collect();
-                        let mut p = vec![];
-                        match v.len() {
-                            0 => {}
-                            1 => {
-                                p.push(cmp_pred(w.expr.clone(), Op::Eq, Expr::Const(v[0].clone())))
-                            }
-                            _ => p.push(Pred::In {
-                                of: Box::new(w.expr.clone()),
-                                values: v,
-                            }),
-                        }
-                        if blank {
-                            p.push(Pred::Blank(Box::new(w.expr.clone())));
-                        }
-                        (
-                            if p.len() == 1 {
-                                p.pop().unwrap()
-                            } else {
-                                Pred::Any(p)
-                            },
-                            e,
-                        )
-                    })
+                let at: Vec<usize> = (0..ids.len())
+                    .filter(|i| s.on[*i] && !small.held[*i] && ids[*i] == kind)
+                    .take(24)
                     .collect();
-                Expr::Case {
-                    when,
-                    otherwise: Box::new(o.0),
-                }
+                let near = text::assemble(s, &at, &words);
+                let (e, c) = near.or_else(|| text::assemble(s, &at, &self.words))?;
+                Some(judge(small, s, e, c))
             };
-            let rate = hit as f32 / total as f32;
-            Some((rate * 100.0 - price * 0.05, si, expr, price))
+            let k = kinds(small, s, ids, e, *cost, &xs, &more)?;
+            Some((k.score, e.clone(), k.used, *cost))
         })
         .into_iter()
         .flatten()
         .collect();
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut best = None;
-        for (_, _, e, c) in found.into_iter().take(5) {
-            better(&mut best, lab.weigh(g, e, c));
+        for (_, e, used, cost) in found.into_iter().take(4) {
+            let ids: Vec<Key> = self.full.scope.eval(db, &e).iter().map(key).collect();
+            let xs: Vec<Way> = used
+                .into_iter()
+                .map(|u| judge(&self.full, g, u.0, u.1))
+                .collect();
+            if let Some(k) = kinds(&self.full, g, &ids, &e, cost, &xs, &|_| None) {
+                better(&mut best, self.full.weigh(g, k.expr, k.price));
+            }
         }
         best
     }
+    /// The columns of a picked row, as pieces of text.
+    fn pick_words(&self, p: usize) -> Vec<Word> {
+        let (db, p) = (self.full.db, &self.picks[p]);
+        let k = &self.sets[p.set];
+        let fr = p.frame(k);
+        let mut out = vec![];
+        for (i, node) in fr.nodes.iter().enumerate().filter(|n| n.1.depth <= 1) {
+            for c in 0..db.width(node.table) {
+                let x = db.col(node.table, c);
+                if x.date || x.numeric && !x.whole || x.blanks == x.keys.len() {
+                    continue;
+                }
+                let v = (0..fr.n).map(|j| fr.value(db, i, c, j).clone()).collect();
+                let e = p.expr(k, col(&node.alias, db.name(node.table, c)));
+                out.push(Word {
+                    expr: e,
+                    cost: p.cost + node.cost + 1.0 + c as f32 * 0.02,
+                    v,
+                });
+            }
+        }
+        out
+    }
 }
-// texts put together inside `by_kind`, kept by number while the pieces are being compared
-thread_local!(static EXTRA: std::cell::RefCell<Vec<Expr>> = const { std::cell::RefCell::new(vec![]) });
-fn extra_push(e: Expr) -> usize {
-    EXTRA.with(|x| {
-        x.borrow_mut().push(e);
-        x.borrow().len() - 1
+
+/// A rule, its price, and the lines it is right on.
+type Way = (Expr, f32, Vec<bool>);
+struct Kinds {
+    score: f32,
+    expr: Expr,
+    price: f32,
+    /// The rules the expression is made of.
+    used: Vec<(Expr, f32)>,
+}
+
+/// What explains the lines of each kind: one word, or one of the rules in `xs`; `more` makes a new one.
+fn kinds(
+    lab: &Lab,
+    g: &Goal,
+    ids: &[Key],
+    switch: &Expr,
+    cost: f32,
+    xs: &[Way],
+    more: &dyn Fn(Key) -> Option<Way>,
+) -> Option<Kinds> {
+    let n = lab.line.len();
+    let train: Vec<bool> = (0..n).map(|i| g.on[i] && !lab.held[i]).collect();
+    let total = train.iter().filter(|t| **t).count();
+    let mut by: Map<Key, Vec<usize>> = Map::default();
+    (0..n)
+        .filter(|i| train[*i])
+        .for_each(|i| by.entry(ids[i]).or_default().push(i));
+    if by.len() < 2 || by.len() > 40 {
+        return None;
+    }
+    let mut by: Vec<(Key, Vec<usize>)> = by.into_iter().collect();
+    by.sort_by_key(|k| (std::cmp::Reverse(k.1.len()), k.0));
+    let mut own: Vec<Way> = vec![];
+    // kind, word or number of a rule (own ones after `xs`), lines right, lines
+    let mut how: Vec<(Key, Result<Value, usize>, usize, usize)> = vec![];
+    let (mut hit, mut price) = (0usize, cost + 2.0);
+    let mut used: Vec<usize> = vec![];
+    let word = 1.0 + (g.fld.distinct as f32).max(2.0).log2();
+    for (k, at) in &by {
+        let mut c: Map<Key, (usize, usize)> = Map::default();
+        at.iter()
+            .for_each(|i| c.entry(g.keys[*i]).or_insert((0, *i)).0 += 1);
+        let (cn, ci) = c.values().copied().max().unwrap();
+        let mut b: (usize, Result<Value, usize>, f32) = (cn, Ok(g.y[ci].clone()), word);
+        for (xi, x) in xs.iter().chain(&own).enumerate() {
+            let m = at.iter().filter(|i| x.2[**i]).count();
+            let c = if used.contains(&xi) { 1.0 } else { x.1 + 3.0 };
+            if m as f32 * 2.0 - c > b.0 as f32 * 2.0 - b.2 {
+                b = (m, Err(xi), c);
+            }
+        }
+        if b.0 * 10 < at.len() * 9 && at.len() >= 8 {
+            if let Some(w) = more(*k) {
+                let m = at.iter().filter(|i| w.2[**i]).count();
+                if m > b.0 {
+                    b = (m, Err(xs.len() + own.len()), w.1 + 3.0);
+                    own.push(w);
+                }
+            }
+        }
+        if let Err(x) = b.1 {
+            used.push(x);
+        }
+        hit += b.0;
+        price += b.2;
+        how.push((*k, b.1, b.0, at.len()));
+    }
+    if hit * 100 < total * 60 {
+        return None;
+    }
+    // each kind must have been seen often enough to be more than memory
+    let singles = how.iter().filter(|h| h.3 < 2).count();
+    if singles * 3 > how.len() && how.len() > 3 {
+        return None;
+    }
+    let word_of: Map<Key, Value> = lab
+        .scope
+        .eval(lab.db, switch)
+        .into_iter()
+        .map(|v| (key(&v), v))
+        .collect();
+    let all_words = how.iter().all(|h| h.1.is_ok());
+    let way = |i: usize| {
+        if i < xs.len() {
+            &xs[i]
+        } else {
+            &own[i - xs.len()]
+        }
+    };
+    let expr = if all_words {
+        let pairs: Vec<(Value, Value)> = how
+            .iter()
+            .filter(|h| h.0 != BLANK)
+            .map(|h| (word_of[&h.0].clone(), h.1.clone().unwrap()))
+            .filter(|p| !p.1.is_blank())
+            .collect();
+        // a different word for nearly every code is a list of names learnt by heart: the next code has none
+        let different = pairs.iter().map(|p| key(&p.1)).collect::<Set<Key>>().len();
+        if pairs.is_empty() || pairs.len() > 12 && different * 10 > pairs.len() * 6 {
+            return None;
+        }
+        let e = Expr::Map {
+            of: Box::new(switch.clone()),
+            pairs,
+            otherwise: None,
+        };
+        match how.iter().find(|h| h.0 == BLANK) {
+            Some(h) if !h.1.as_ref().unwrap().is_blank() => {
+                call(Func::Coalesce, vec![e, Expr::Const(h.1.clone().unwrap())])
+            }
+            _ => e,
+        }
+    } else {
+        let mut groups: Vec<(Expr, Vec<Value>, bool, usize)> = vec![];
+        for h in &how {
+            let e = match &h.1 {
+                Ok(v) => Expr::Const(v.clone()),
+                Err(i) => way(*i).0.clone(),
+            };
+            let v = word_of[&h.0].clone();
+            match groups.iter_mut().find(|g| g.0 == e) {
+                Some(g) => {
+                    g.2 |= v.is_blank();
+                    g.1.push(v);
+                    g.3 += h.3;
+                }
+                None => groups.push((e, vec![v.clone()], v.is_blank(), h.3)),
+            }
+        }
+        if groups.len() < 2 {
+            return None;
+        }
+        // the commonest rule stands last, as "otherwise"
+        let last = groups
+            .iter()
+            .enumerate()
+            .filter(|g| !matches!(g.1 .0, Expr::Const(_)))
+            .max_by_key(|g| g.1 .3)
+            .map_or(0, |g| g.0);
+        let o = groups.remove(last);
+        let when = groups
+            .into_iter()
+            .map(|(e, v, blank, _)| {
+                let v: Vec<Value> = v.into_iter().filter(|v| !v.is_blank()).collect();
+                let mut p = vec![];
+                match v.len() {
+                    0 => {}
+                    1 => p.push(cmp_pred(switch.clone(), Op::Eq, Expr::Const(v[0].clone()))),
+                    _ => p.push(Pred::In {
+                        of: Box::new(switch.clone()),
+                        values: v,
+                    }),
+                }
+                if blank {
+                    p.push(Pred::Blank(Box::new(switch.clone())));
+                }
+                (
+                    if p.len() == 1 {
+                        p.pop().unwrap()
+                    } else {
+                        Pred::Any(p)
+                    },
+                    e,
+                )
+            })
+            .collect();
+        Expr::Case {
+            when,
+            otherwise: Box::new(o.0),
+        }
+    };
+    used.sort();
+    used.dedup();
+    Some(Kinds {
+        score: hit as f32 / total as f32 * 100.0 - price * 0.05,
+        expr,
+        price,
+        used: used
+            .into_iter()
+            .map(|i| (way(i).0.clone(), way(i).1))
+            .collect(),
     })
-}
-fn extra_get(i: usize) -> Expr {
-    EXTRA.with(|x| x.borrow()[i].clone())
 }
 
 /// Without the rounding and blanking put around it.
@@ -647,7 +897,7 @@ pub fn bare(e: &Expr) -> Expr {
             args,
         } if args.len() == 2 && matches!(args[1], Expr::Const(_)) => bare(&args[0]),
         Expr::Call {
-            f: Func::DateOnly | Func::ToNumber,
+            f: Func::DateOnly | Func::ToNumber | Func::Trim | Func::Upper | Func::Lower,
             args,
         } => bare(&args[0]),
         e => e.clone(),

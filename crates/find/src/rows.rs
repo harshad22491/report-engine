@@ -307,27 +307,35 @@ fn dated_rows(s: &mut Shape, a: &Anchor) {
             .iter()
             .map(|d| cut.is_none() || *d < cut)
             .collect();
-        let facts = Facts::new(db, &frame, 9.0, false);
-        let (preds, _) = facts.filter(&train, &good, 1);
-        let mask = Scope {
-            frame: frame.clone(),
-            group: None,
-        }
-        .test(db, &and(preds.clone()));
-        let (mut hit, mut extra) = (0usize, 0usize);
-        for i in 0..mask.len() {
-            if mask[i] {
-                if good[i] {
-                    hit += 1
-                } else {
-                    extra += step
+        // the row's own columns first; a lookup must earn its place
+        for (far, facts) in [
+            Facts::new(db, &frame, 9.0, false).near(),
+            Facts::new(db, &frame, 9.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (preds, _) = facts.filter(&train, &good, 1);
+            let mask = Scope {
+                frame: frame.clone(),
+                group: None,
+            }
+            .test(db, &and(preds.clone()));
+            let (mut hit, mut extra) = (0usize, 0usize);
+            for i in 0..mask.len() {
+                if mask[i] {
+                    if good[i] {
+                        hit += 1
+                    } else {
+                        extra += step
+                    }
                 }
             }
-        }
-        let f1 = 2.0 * hit as f64 / (hit + extra + s.lab.line.len()) as f64;
-        let q = f1 - ti as f64 * 0.002 - preds.len() as f64 * 0.002;
-        if best.as_ref().is_none_or(|b| q > b.0) {
-            best = Some((q, ti, preds, mask, frame));
+            let f1 = 2.0 * hit as f64 / (hit + extra + s.lab.line.len()) as f64;
+            let q = f1 - ti as f64 * 0.002 - preds.len() as f64 * 0.002 - far as f64 * 0.004;
+            if best.as_ref().is_none_or(|b| q > b.0) {
+                best = Some((q, ti, preds, mask, frame.clone()));
+            }
         }
     }
     let Some((_, ti, preds, mask, frame)) = best else {
@@ -462,6 +470,28 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
         }
     }
     let want = good.iter().filter(|g| **g).count().max(1);
+    let mut filter = filter;
+    if ever.len() <= 80 && days.len() >= 4 && extra * 100 > hit.max(1) * 3 {
+        // nothing in the data picks these few: people did, and always the same ones
+        if let Some((p, h, e)) = by_name(&frame, db, &good, days.len()) {
+            if h * 100 >= hit * 97 && e * 3 < extra {
+                (filter, hit, extra) = (p, h, e);
+            }
+        }
+    }
+    // a report made on the first, or the last, of every month
+    let every = |f: &dyn Fn(NaiveDate) -> bool| reg.d.iter().flatten().all(|d| f(*d));
+    let day = |e: Expr| cmp_pred(call(Func::Day, vec![e]), Op::Eq, Expr::Const(Value::Int(1)));
+    let next = |d: NaiveDate| d.succ_opt().is_some_and(|d| d.day() == 1);
+    if every(&|d| d.day() == 1) {
+        filter = and(vec![day(Expr::ReportDate), filter]);
+    } else if every(&next) {
+        let e = call(
+            Func::AddDays,
+            vec![Expr::ReportDate, Expr::Const(Value::Int(1))],
+        );
+        filter = and(vec![day(e), filter]);
+    }
     // every date there is: the row does not hang on it unless the filter says so
     s.rule.day = Some(DayRule {
         date: Expr::Const(Value::Date(NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())),
@@ -473,6 +503,49 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
     s.found = ((hit as f64 * scale) as usize).min(reg.n());
     s.extra = (extra as f64 * scale) as usize;
     s.sure = s.found * 100 >= reg.n() * 93 && s.extra * 100 <= s.found * 6;
+}
+
+/// The rows named one by one, by a column that tells them apart.
+fn by_name(frame: &Frame, db: &Db, good: &[bool], days: usize) -> Option<(Pred, usize, usize)> {
+    let t = frame.nodes[0].table;
+    let mut best: Option<(usize, usize)> = None;
+    for c in 0..db.width(t) {
+        let k = db.col(t, c);
+        if k.date || k.blanks > 0 || k.numeric && !k.whole || db.distinct(t, c) < db.rows(t) {
+            continue;
+        }
+        let word = matches!(db.cells(t, c).first(), Some(Value::Text(_)));
+        if best.is_none_or(|b| (word as usize) > b.1) {
+            best = Some((c, word as usize));
+        }
+    }
+    let c = best?.0;
+    let mut n: std::collections::BTreeMap<u32, usize> = Default::default();
+    (0..frame.n)
+        .filter(|i| good[*i])
+        .for_each(|i| *n.entry(frame.rows[0][i]).or_default() += 1);
+    let few: Vec<u32> = n
+        .iter()
+        .filter(|x| *x.1 * 2 >= days)
+        .map(|x| *x.0)
+        .collect();
+    if few.is_empty() {
+        return None;
+    }
+    let (mut hit, mut extra) = (0, 0);
+    for i in (0..frame.n).filter(|i| few.contains(&frame.rows[0][*i])) {
+        if good[i] {
+            hit += 1
+        } else {
+            extra += 1
+        }
+    }
+    let values = few
+        .iter()
+        .map(|r| db.cells(t, c)[*r as usize].clone())
+        .collect();
+    let of = Box::new(col("row", db.name(t, c)));
+    Some((Pred::In { of, values }, hit, extra))
 }
 
 /// One line is many rows taken together: per day, per day and worker, per month and buyer.
@@ -518,7 +591,8 @@ pub fn record_key(reg: &Reg, among: &[usize]) -> Option<Vec<usize>> {
     Some(by)
 }
 
-pub fn plans(db: &Db, reg: &Reg, anchors: &[Anchor], hits: &crate::anchor::Hits) -> Vec<Plan> {
+/// `whole`: every line is all rows of its date, whatever else is in it.
+pub fn plans(db: &Db, reg: &Reg, anchors: &[Anchor], whole: bool) -> Vec<Plan> {
     let Some(df) = reg.day else { return vec![] };
     let covered: BTreeSet<NaiveDate> = reg.d.iter().flatten().copied().collect();
     if covered.len() < 3 {
@@ -574,7 +648,7 @@ pub fn plans(db: &Db, reg: &Reg, anchors: &[Anchor], hits: &crate::anchor::Hits)
             }
         }
     };
-    if record_key(reg, &[]).is_some() {
+    if whole || record_key(reg, &[]).is_some() {
         for t in 0..db.n() {
             if db.rows(t) < 3 {
                 continue;
@@ -617,7 +691,6 @@ pub fn plans(db: &Db, reg: &Reg, anchors: &[Anchor], hits: &crate::anchor::Hits)
             try_table(&frame, names, a.table);
         }
     }
-    let _ = hits;
     out.sort_by(|a, b| b.quality.total_cmp(&a.quality));
     out
 }

@@ -82,8 +82,16 @@ pub fn hits(db: &Db, reg: &Reg) -> Hits {
 pub fn candidates(db: &Db, reg: &Reg, hits: &Hits) -> Vec<usize> {
     let worth = |t: usize| {
         let mut best = vec![0f32; reg.f.len()];
-        for (f, _, s) in &hits[t] {
+        for (f, c, s) in &hits[t] {
+            // numbers without gaps hold any count one likes
+            let k = db.col(t, *c);
+            let dense = if k.whole && reg.f[*f].is == Is::Number {
+                (db.distinct(t, *c) as f32 / (k.max - k.min + 1.0) as f32).min(1.0)
+            } else {
+                0.0
+            };
             let v = s
+                * (1.0 - dense * 0.8)
                 * (reg.f[*f].distinct as f32).log2().clamp(0.3, 8.0)
                 * if reg.f[*f].is == Is::Number { 0.6 } else { 1.0 };
             best[*f] = best[*f].max(v);
@@ -108,6 +116,19 @@ pub fn candidates(db: &Db, reg: &Reg, hits: &Hits) -> Vec<usize> {
     let top = v.first().map_or(0.0, |t| score[*t]);
     v.retain(|t| score[*t] >= top * 0.3);
     v.truncate(14);
+    // a list of the people or places the lines are about, though it says nothing of the dates
+    let mut lists: Vec<(f32, usize)> = vec![];
+    for t in (0..db.n()).filter(|t| !v.contains(t)) {
+        for (f, c, s) in &hits[t] {
+            let one = db.distinct(t, *c) + db.col(t, *c).blanks == db.rows(t);
+            if reg.f[*f].is == Is::Text && *s > 0.9 && one {
+                lists.push((reg.f[*f].distinct as f32 - db.rows(t) as f32 * 1e-6, t));
+            }
+        }
+    }
+    lists.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lists.dedup_by_key(|x| x.1);
+    v.extend(lists.into_iter().take(5).map(|x| x.1));
     v
 }
 
@@ -213,7 +234,7 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
         let mut out = vec![];
         for a in o {
             let s = seen.entry(a.f).or_default();
-            if *s >= 2 || out.len() >= most || a.w < 1.5 {
+            if *s >= 2 || out.len() >= most || a.w < if out.is_empty() { 0.5 } else { 1.5 } {
                 continue;
             }
             *s += 1;
@@ -327,6 +348,19 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
     let got = par(reg.n(), |r| {
         let mut out = vec![];
         let b = vote(r, &pr, &by, &mut out);
+        // a line written by hand always resembles some row a little: it must agree with a good part of
+        // what it could agree with
+        let reach: f32 = by
+            .iter()
+            .enumerate()
+            .filter(|(f, a)| !a.is_empty() && reg.f[*f].keys[r] != BLANK)
+            .map(|(_, a)| a.iter().map(|x| x.1).fold(0.0, f32::max))
+            .sum();
+        // and with more than the best of so many rows would by luck
+        let luck = (frame.n.max(2) as f32).log2() + 4.0;
+        if b < reach * 0.4 || b < reach * 0.85 && b < luck {
+            return (NONE, 0, 0.0);
+        }
         (out.first().copied().unwrap_or(NONE), out.len() as u32, b)
     });
     let bits = got.iter().map(|x| x.2).sum::<f32>() / reg.n().max(1) as f32;

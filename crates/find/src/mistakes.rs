@@ -105,6 +105,16 @@ pub fn judge(
     if let (Some(a), Some(b)) = (number(y), number(x)) {
         let (p, q) = (plain(a, f.dec.max(decimals(a)).min(4)), plain(b, f.dec));
         let shift = |k: f64| (a - b * k).abs() <= 0.51 / pow10(f.dec) * k.max(1.0) && b != 0.0;
+        if [10.0, 100.0, 1000.0, 0.1, 0.01, 0.001]
+            .iter()
+            .any(|k| shift(*k))
+        {
+            return (
+                DecimalPoint,
+                format!("The decimal point slipped: {ys} instead of {xs}."),
+                0.95,
+            );
+        }
         if swapped(&p, &q)
             || swapped(
                 &format!("{:.*}", f.dec as usize, a),
@@ -119,16 +129,6 @@ pub fn judge(
         }
         if from_above {
             return above_text();
-        }
-        if [10.0, 100.0, 1000.0, 0.1, 0.01, 0.001]
-            .iter()
-            .any(|k| shift(*k))
-        {
-            return (
-                DecimalPoint,
-                format!("The decimal point slipped: {ys} instead of {xs}."),
-                0.95,
-            );
         }
         let (dp, dq) = (digits(&p), digits(&q));
         if dp.len() == dq.len()

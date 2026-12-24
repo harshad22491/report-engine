@@ -292,8 +292,13 @@ pub fn combine(lab: &Lab, g: &Goal, pool: &[Num], three: bool) -> Vec<(Expr, f32
                                 || say(o2, say(o, p.expr.clone(), q.expr.clone()), r.expr.clone());
                             if t.ok(x) {
                                 out.push((e(), c));
-                            } else if (o, o2) != (O::Mul, O::Mul) && t.n >= 12 {
-                                if let Some(k) = t.ok_scaled(x) {
+                            } else if t.n >= 12 {
+                                // three factors take only a change of unit
+                                let unit = |k: &f64| {
+                                    (o, o2) != (O::Mul, O::Mul)
+                                        || [1e-3, 1e-6, 1e-2, 1e3].contains(k)
+                                };
+                                if let Some(k) = t.ok_scaled(x).filter(unit) {
                                     out.push((scale(e(), k), c + 5.0));
                                 }
                             }

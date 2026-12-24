@@ -34,6 +34,10 @@ impl Fit {
     }
 }
 /// Bits left after paying for the exceptions.
+fn padded_text(x: &[Value]) -> bool {
+    x.iter()
+        .any(|x| matches!(x, Value::Text(t) if t.len() != t.trim().len()))
+}
 pub fn worth(f: &Fit, cost: f32) -> f32 {
     let p = (f.rate() as f32).clamp(1e-6, 1.0 - 1e-6);
     let h = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
@@ -204,6 +208,32 @@ impl<'a, 'd> Lab<'a, 'd> {
         }
         if f.blank_zero {
             e = call(Func::Coalesce, vec![e, Expr::Const(Value::Int(0))]);
+        }
+        if g.fld.is == Is::Text {
+            // capitals and spaces do not count in the search; they do in the report
+            let (mut n, mut as_is, mut up, mut low, mut tidy) = (0, 0, 0, 0, 0);
+            for ((y, x), _) in g.y.iter().zip(x).zip(&g.on).filter(|x| *x.1) {
+                if let (Value::Text(a), Value::Text(b)) = (y, x) {
+                    let a = a.trim();
+                    if a.to_uppercase() == b.trim().to_uppercase()
+                        && a.chars().any(|c| c.is_alphabetic())
+                    {
+                        n += 1;
+                        as_is += (a == &**b) as usize;
+                        tidy += (a == b.trim()) as usize;
+                        up += (a == b.trim().to_uppercase()) as usize;
+                        low += (a == b.trim().to_lowercase()) as usize;
+                    }
+                }
+            }
+            if n > 0 && as_is * 10 < n * 9 {
+                if tidy < n && tidy * 50 < n * 49 && up.max(low) > tidy {
+                    e = call(if up >= low { Func::Upper } else { Func::Lower }, vec![e]);
+                }
+                if as_is < tidy || as_is < up.max(low) && padded_text(x) {
+                    e = call(Func::Trim, vec![e]);
+                }
+            }
         }
         // codes that lost or gained their zeros, and dates that carry a time
         let mut plain = 0;

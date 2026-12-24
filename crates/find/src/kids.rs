@@ -5,7 +5,9 @@ use crate::lab::*;
 use crate::links::{self, Src};
 use crate::reg::*;
 use crate::scope::*;
+use crate::weigh;
 use model::*;
+use std::sync::OnceLock;
 
 pub struct KidSet {
     pub over: Option<Over>,
@@ -15,6 +17,9 @@ pub struct KidSet {
     pub ok: Vec<bool>,
     pub cost: f32,
     pub cats: Vec<Cat>,
+    plain: OnceLock<Vec<Measure>>,
+    pairs: OnceLock<Vec<Measure>>,
+    long: OnceLock<Vec<weigh::Long>>,
 }
 /// A column of few words, to filter by.
 pub struct Cat {
@@ -128,6 +133,20 @@ pub fn one_of(cat: &Cat, keep: &[bool]) -> Pred {
             Pred::Any(p)
         }
     };
+    if let Expr::Case { when, .. } = &cat.expr {
+        // the two sides of nought
+        let p = when[0].0.clone();
+        let first = cat
+            .values
+            .iter()
+            .position(|v| Expr::Const(v.clone()) == when[0].1)
+            == Some(0);
+        return if keep[0] == first {
+            p
+        } else {
+            Pred::Not(Box::new(p))
+        };
+    }
     let (kv, kb) = said(true);
     let (dv, db) = said(false);
     if dv.len() + (db as usize) < kv.len() + kb as usize || dv.is_empty() && db {
@@ -139,6 +158,34 @@ pub fn one_of(cat: &Cat, keep: &[bool]) -> Pred {
     list(kv, kb)
 }
 
+/// Money in and money out in one column, told apart by the sign.
+fn signs(db: &Db, fr: &Frame) -> Vec<Cat> {
+    let t = fr.nodes[0].table;
+    let mut out = vec![];
+    for c in (0..db.width(t)).filter(|c| db.col(t, *c).numeric && !db.col(t, *c).code) {
+        let x: Vec<f64> = (0..fr.n)
+            .map(|j| number(fr.value(db, 0, c, j)).unwrap_or(f64::NAN))
+            .collect();
+        let below = x.iter().filter(|x| **x < 0.0).count();
+        if below * 50 < x.len() || below * 50 > x.len() * 49 {
+            continue;
+        }
+        let e = col(&fr.nodes[0].alias, db.name(t, c));
+        let p = cmp_pred(e, Op::Lt, Expr::Const(Value::Int(0)));
+        let (minus, plus) = (Value::text("-"), Value::text("+"));
+        out.push(Cat {
+            expr: Expr::Case {
+                when: vec![(p, Expr::Const(minus.clone()))],
+                otherwise: Box::new(Expr::Const(plus.clone())),
+            },
+            ids: x.iter().map(|x| !(*x < 0.0) as u8).collect(),
+            values: vec![minus, plus],
+            cost: 2.0 + c as f32 * 0.02,
+        });
+    }
+    out.truncate(3);
+    out
+}
 /// First day of the month of the report date.
 pub fn month_start() -> Expr {
     call(
@@ -174,8 +221,12 @@ impl KidSet {
             ok,
             cost,
             cats: vec![],
+            plain: OnceLock::new(),
+            pairs: OnceLock::new(),
+            long: OnceLock::new(),
         };
         s.cats = cats(db, &s.kids.frame, 0, 12.0);
+        s.cats.extend(signs(db, &s.kids.frame));
         s
     }
     /// The fold as an expression, with the joins it needs.
@@ -211,6 +262,21 @@ impl KidSet {
             over,
         }
     }
+    /// Columns of many words, to find one word in.
+    pub fn long(&self, db: &Db) -> &[weigh::Long] {
+        self.long.get_or_init(|| weigh::long(db, &self.kids.frame))
+    }
+    /// What can be added up over these rows: single columns, or products of two.
+    pub fn some(&self, db: &Db, deep: bool) -> &[Measure] {
+        let plain = self
+            .plain
+            .get_or_init(|| self.measures(db, self.over.is_none() || self.cost < 9.0));
+        if deep {
+            self.pairs.get_or_init(|| self.products(plain))
+        } else {
+            plain
+        }
+    }
     pub fn measures(&self, db: &Db, nested: bool) -> Vec<Measure> {
         let fr = &self.kids.frame;
         let mut out = vec![Measure {
@@ -226,6 +292,7 @@ impl KidSet {
             for c in 0..db.width(node.table) {
                 let k = db.col(node.table, c);
                 if !k.numeric
+                    || k.code
                     || k.min == k.max
                     || (i > 0
                         && node
@@ -261,7 +328,7 @@ impl KidSet {
                 let Some(over) = over_of(db, l, &root.alias) else {
                     continue;
                 };
-                let Some(k) = inner.kids(db, &over) else {
+                let Some(k) = inner.kids(db, &over, &[], &Pred::True) else {
                     continue;
                 };
                 if k.frame.n > 400_000 {
@@ -270,6 +337,7 @@ impl KidSet {
                 for c in 0..db.width(l.from) {
                     let x = db.col(l.from, c);
                     if !x.numeric
+                        || x.code
                         || x.min == x.max
                         || l.on.iter().any(|o| matches!(o.1, Src::Col(a) if a == c))
                     {
@@ -354,7 +422,13 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
         .filter(|i| scope.frame.nodes[*i].depth <= 1 && scope.frame.nodes[*i].cost < 9.0)
         .take(9)
         .collect();
-    if scope.group.is_none() || daily {
+    if daily {
+        let monthly = scope
+            .frame
+            .day
+            .iter()
+            .flatten()
+            .all(|d| chrono::Datelike::day(d) == 1);
         for i in near {
             let node = &scope.frame.nodes[i];
             let most = if i == 0 { 16 } else { 5 };
@@ -367,41 +441,69 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                     continue;
                 };
                 let cost = node.cost * 1.5 + l.cost + 2.0;
-                if !daily {
-                    plan.push((over, Pred::True, cost));
+                let had = plan.len();
+                for (d, joins, far) in dates_of(db, l.from) {
+                    windows(&mut plan, &over, &d, joins, monthly, cost + far);
+                }
+                if plan.len() == had {
+                    plan.push((over.clone(), Pred::True, cost));
+                }
+                if i > 0 {
                     continue;
                 }
-                let mut any = false;
-                for c in 0..db.width(l.from) {
-                    let k = db.col(l.from, c);
-                    if !k.date || k.blanks * 2 > k.keys.len() {
-                        continue;
-                    }
-                    any = true;
-                    let name = db.name(l.from, c).to_string();
-                    let mut same = over.clone();
-                    same.on.push((name.clone(), Expr::ReportDate));
-                    let day = |op| {
-                        cmp_pred(
-                            call(Func::DateOnly, vec![col("child", &name)]),
-                            op,
-                            Expr::ReportDate,
-                        )
+                // rows below these: they name the line through the row above them
+                for m in links::into(db, l.from)
+                    .iter()
+                    .filter(|m| m.cost < 9.0)
+                    .take(3)
+                {
+                    let mut fr = Frame::new("child", m.from, vec![], vec![]);
+                    let at = fr.follow(db, 0, m);
+                    let up = lifted(&fr, at);
+                    let ties: Vec<Pred> = over
+                        .on
+                        .iter()
+                        .map(|(c, e)| cmp_pred(col(&up.alias, c), Op::Eq, e.clone()))
+                        .collect();
+                    let deep = Over {
+                        table: db.raw.tables[m.from].name.clone(),
+                        on: vec![],
+                        joins: vec![up.clone()],
+                        order_by: vec![],
                     };
-                    plan.push((same, Pred::True, cost + 1.0));
-                    plan.push((over.clone(), day(Op::Le), cost + 2.0));
-                    plan.push((over.clone(), day(Op::Lt), cost + 3.0));
-                    plan.push((
-                        over.clone(),
-                        and(vec![
-                            day(Op::Le),
-                            cmp_pred(col("child", &name), Op::Ge, month_start()),
-                        ]),
-                        cost + 3.0,
-                    ));
+                    let mut own = vec![];
+                    for c in 0..db.width(l.from) {
+                        let k = db.col(l.from, c);
+                        if k.date && k.blanks * 2 <= k.keys.len() {
+                            own.push(call(
+                                Func::DateOnly,
+                                vec![col(&up.alias, db.name(l.from, c))],
+                            ));
+                        }
+                    }
+                    for d in own {
+                        let from = plan.len();
+                        windows(&mut plan, &deep, &d, vec![], monthly, cost + m.cost + 3.0);
+                        for p in &mut plan[from..] {
+                            let mut v = ties.clone();
+                            v.push(p.1.clone());
+                            p.1 = and(v);
+                        }
+                    }
                 }
-                if !any {
-                    plan.push((over, Pred::True, cost));
+            }
+        }
+    } else if scope.group.is_none() {
+        for i in near {
+            let node = &scope.frame.nodes[i];
+            let most = if i == 0 { 16 } else { 5 };
+            for l in links::into(db, node.table)
+                .iter()
+                .filter(|l| l.cost < 13.0)
+                .take(most)
+            {
+                if let Some(over) = over_of(db, l, &node.alias) {
+                    plan.push((over, Pred::True, node.cost * 1.5 + l.cost + 2.0));
                 }
             }
         }
@@ -415,20 +517,289 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
         };
         plan.push((over, Pred::True, 6.0));
     }
+    if scope.group.is_none() && !daily {
+        // rows of the same bill and also of the same item: two codes the row and the line share
+        let more: Vec<Plan> = plan
+            .iter()
+            .filter(|p| p.2 < 16.0)
+            .take(14)
+            .cloned()
+            .collect();
+        let root = scope.frame.nodes[0].table;
+        let mine = links::out_of(db, root);
+        for (over, base, cost) in more {
+            let Some(t) = db.table(&over.table) else {
+                continue;
+            };
+            for l in links::out_of(db, t)
+                .iter()
+                .filter(|l| l.on.len() == 1 && l.cost < 9.0)
+            {
+                let Src::Col(c) = l.on[0].1 else { continue };
+                if over.on.iter().any(|o| o.0 == db.name(t, c)) || db.distinct(t, c) < 5 {
+                    continue;
+                }
+                let to = mine.iter().find(|m| {
+                    m.to == l.to && m.on.len() == 1 && m.on[0].0 == l.on[0].0 && m.cost < 9.0
+                });
+                let Some(Src::Col(r)) = to.map(|m| m.on[0].1.clone()) else {
+                    continue;
+                };
+                if over.on.iter().any(|o| o.1 == col("row", db.name(root, r))) {
+                    continue;
+                }
+                let mut o = over.clone();
+                o.on.push((db.name(t, c).to_string(), col("row", db.name(root, r))));
+                plan.push((o, base.clone(), cost + 2.0));
+            }
+        }
+    }
     plan.sort_by(|a, b| a.2.total_cmp(&b.2));
-    plan.truncate(70);
+    plan.truncate(if daily { 90 } else { 70 });
+    build(db, scope, &plan)
+}
+/// A lookup under a name that cannot be mistaken for one of the line's own.
+fn lifted(fr: &Frame, at: usize) -> Join {
+    let mut j = fr.nodes[at].join.clone().unwrap();
+    let old = std::mem::take(&mut j.alias);
+    j.alias = format!("of_{old}");
+    let name = |a: &str| {
+        if a == old {
+            format!("of_{old}")
+        } else {
+            a.to_string()
+        }
+    };
+    rename_pred(&mut j.filter, &name);
+    j
+}
+fn rename_pred(p: &mut Pred, name: &dyn Fn(&str) -> String) {
+    match p {
+        Pred::All(v) | Pred::Any(v) => v.iter_mut().for_each(|p| rename_pred(p, name)),
+        Pred::Not(p) => rename_pred(p, name),
+        Pred::Cmp { left, right, .. } => {
+            rename(left, name);
+            rename(right, name)
+        }
+        Pred::In { of, .. } | Pred::Blank(of) => rename(of, name),
+        _ => {}
+    }
+}
+/// The dates of a table's rows: their own, or those of what they belong to.
+fn dates_of(db: &Db, t: usize) -> Vec<(Expr, Vec<Join>, f32)> {
+    let good = |t: usize, c: &usize| {
+        let k = db.col(t, *c);
+        k.date && k.blanks * 2 <= k.keys.len()
+    };
+    let mut out: Vec<(Expr, Vec<Join>, f32)> = (0..db.width(t))
+        .filter(|c| good(t, c))
+        .map(|c| {
+            (
+                call(Func::DateOnly, vec![col("child", db.name(t, c))]),
+                vec![],
+                c as f32 * 0.02,
+            )
+        })
+        .collect();
+    for l in links::out_of(db, t).iter().filter(|l| l.cost < 9.0).take(6) {
+        let mut fr = Frame::new("child", t, vec![], vec![]);
+        let at = fr.follow(db, 0, l);
+        let j = lifted(&fr, at);
+        // a list of things has no day of its own
+        if db.rows(l.to) * 40 < db.rows(t) {
+            continue;
+        }
+        for c in (0..db.width(l.to)).filter(|c| good(l.to, c)) {
+            let e = call(Func::DateOnly, vec![col(&j.alias, db.name(l.to, c))]);
+            out.push((e, vec![j.clone()], l.cost + 1.0));
+        }
+    }
+    out.truncate(6);
+    out
+}
+/// The rows of the report date, up to it, before it, since the first of the month.
+fn windows(
+    plan: &mut Vec<Plan>,
+    over: &Over,
+    d: &Expr,
+    joins: Vec<Join>,
+    monthly: bool,
+    cost: f32,
+) {
+    let mut over = over.clone();
+    over.joins.extend(joins);
+    let day = |op, e: Expr| cmp_pred(d.clone(), op, e);
+    if monthly {
+        // the report date is the first of the month
+        let later = |n: i64| {
+            let k = Expr::Const(Value::Int(n));
+            call(Func::AddDays, vec![Expr::ReportDate, k])
+        };
+        let back = call(Func::Day, vec![later(31)]);
+        let one = Expr::Const(Value::Int(1));
+        let next = call(
+            Func::AddDays,
+            vec![later(31), call(Func::Sub, vec![one, back])],
+        );
+        let from = day(Op::Ge, Expr::ReportDate);
+        let to = day(Op::Lt, next);
+        plan.push((over.clone(), and(vec![from, to.clone()]), cost + 1.0));
+        plan.push((over.clone(), to, cost + 2.0));
+        plan.push((over, day(Op::Lt, Expr::ReportDate), cost + 2.5));
+        return;
+    }
+    let mut same = over.clone();
+    match d {
+        Expr::Call { args, .. } if matches!(&args[0], Expr::Col { alias, .. } if alias == "child") =>
+        {
+            if let Expr::Col { column, .. } = &args[0] {
+                same.on.push((column.clone(), Expr::ReportDate));
+            }
+            plan.push((same, Pred::True, cost + 1.0));
+        }
+        _ => plan.push((same, day(Op::Eq, Expr::ReportDate), cost + 1.0)),
+    }
+    plan.push((over.clone(), day(Op::Le, Expr::ReportDate), cost + 2.0));
+    plan.push((over.clone(), day(Op::Lt, Expr::ReportDate), cost + 3.0));
+    let from = day(Op::Ge, month_start());
+    plan.push((
+        over,
+        and(vec![day(Op::Le, Expr::ReportDate), from]),
+        cost + 3.0,
+    ));
+}
+type Plan = (Over, Pred, f32);
+fn build(db: &Db, scope: &Scope, plan: &[Plan]) -> Vec<KidSet> {
     par(plan.len(), |i| {
         let (over, base, cost) = &plan[i];
-        let mut k = scope.kids(db, over)?;
+        let mut k = scope.kids(db, over, &[], base)?;
         if k.frame.n == 0 || k.frame.n > 400_000 {
             return None;
         }
-        widen(db, &mut k.frame, 2, scope.frame.nodes.len() + 12, 11.0);
+        widen(db, &mut k.frame, 2, 14, 11.0);
         Some(KidSet::new(db, Some(over.clone()), k, base.clone(), *cost))
     })
     .into_iter()
     .flatten()
     .collect()
+}
+/// The report's own table from the start, or from the first of the month, up to the report date: all of it,
+/// or the rows that share a person, an item, a place with the line.
+pub fn running(db: &Db, scope: &Scope, rule: &RowRule) -> Vec<KidSet> {
+    let Some(d) = rule
+        .day
+        .as_ref()
+        .filter(|d| !matches!(d.date, Expr::Const(_)))
+    else {
+        return vec![];
+    };
+    let Some(t) = db.table(&rule.table) else {
+        return vec![];
+    };
+    let name = |a: &str| {
+        if a == "row" {
+            "child".to_string()
+        } else {
+            format!("run_{a}")
+        }
+    };
+    let mut used = vec![];
+    aliases(&d.date, &mut used);
+    let joins: Vec<Join> = scope
+        .frame
+        .joins_for(&used)
+        .into_iter()
+        .map(|mut j| {
+            j.alias = name(&j.alias);
+            j.on.iter_mut().for_each(|x| rename(&mut x.1, &name));
+            j
+        })
+        .collect();
+    let mut date = d.date.clone();
+    rename(&mut date, &name);
+    if !matches!(
+        date,
+        Expr::Call {
+            f: Func::DateOnly,
+            ..
+        }
+    ) {
+        date = call(Func::DateOnly, vec![date]);
+    }
+    let day = |op| cmp_pred(date.clone(), op, Expr::ReportDate);
+    // columns every row of a line shares
+    let same = |c: usize| {
+        let k = &db.col(t, c).keys;
+        scope.group.as_ref().is_none_or(|g| {
+            let r = &g.frame.rows[0];
+            (0..scope.frame.n).all(|i| {
+                let mut x = g.of(i).map(|j| k[r[j] as usize]);
+                x.next().is_none_or(|a| x.all(|b| a == b))
+            })
+        })
+    };
+    let mut by: Vec<Vec<usize>> = vec![vec![]];
+    for l in links::out_of(db, t).iter().filter(|l| l.cost < 11.0) {
+        let c: Vec<usize> =
+            l.on.iter()
+                .filter_map(|o| if let Src::Col(c) = o.1 { Some(c) } else { None })
+                .collect();
+        if c.len() == l.on.len() && !by.contains(&c) && c.iter().all(|c| same(*c)) && by.len() < 7 {
+            by.push(c);
+        }
+    }
+    let mut plan: Vec<Plan> = vec![];
+    for c in by {
+        let over = Over {
+            table: rule.table.clone(),
+            on: c
+                .iter()
+                .map(|c| (db.name(t, *c).to_string(), col("row", db.name(t, *c))))
+                .collect(),
+            joins: joins.clone(),
+            order_by: vec![],
+        };
+        let cost = 9.0 + c.len() as f32;
+        let from = cmp_pred(date.clone(), Op::Ge, month_start());
+        plan.push((over.clone(), and(vec![day(Op::Le), from]), cost));
+        plan.push((over.clone(), day(Op::Le), cost));
+        plan.push((over, day(Op::Lt), cost + 1.0));
+    }
+    build(db, scope, &plan)
+}
+fn rename(e: &mut Expr, name: &dyn Fn(&str) -> String) {
+    match e {
+        Expr::Col { alias, .. } => *alias = name(alias),
+        Expr::Call { args, .. } => args.iter_mut().for_each(|a| rename(a, name)),
+        _ => {}
+    }
+}
+/// Plain totals of a set, for sums with other columns.
+pub fn totals(db: &Db, k: &KidSet, lines: usize) -> Vec<(Expr, f32, Vec<f64>)> {
+    k.measures(db, false)
+        .iter()
+        .map(|m| {
+            let v = (0..lines)
+                .map(|i| {
+                    let r = k.kids.of(i).filter(|j| k.ok[*j] && !m.v[*j].is_nan());
+                    r.map(|j| m.v[j]).sum()
+                })
+                .collect();
+            let f = if m.count {
+                AggFunc::Count
+            } else {
+                AggFunc::Sum
+            };
+            let e = call(
+                Func::Coalesce,
+                vec![
+                    k.agg(f, m.expr.clone(), Pred::True, vec![]),
+                    Expr::Const(Value::Int(0)),
+                ],
+            );
+            (e, k.cost + m.cost + 3.0, v)
+        })
+        .collect()
 }
 pub fn group_set(db: &Db, scope: &Scope) -> Option<KidSet> {
     scope
@@ -512,7 +883,7 @@ pub fn sum_with_filter(
             hits: h0,
             cost: k.cost + m.cost + if scale == 1.0 { 0.0 } else { 3.0 },
         };
-        if falls && h0 < 0.97 {
+        if falls && h0 < 0.995 {
             let under = x0
                 .iter()
                 .zip(y)
@@ -592,6 +963,10 @@ pub fn sum_with_filter(
                 let Some((h, _, ci, keep, z, price)) = step else {
                     break;
                 };
+                // near the end a condition must still put lines right, or it only learns mistakes
+                if cur.hits > 0.9 && (h - cur.hits) * (filled as f64) < 1.5 {
+                    break;
+                }
                 used[ci] = true;
                 let cat = &k.cats[ci];
                 on.iter_mut()
@@ -601,7 +976,7 @@ pub fn sum_with_filter(
                 cur.cost += price;
                 cur.hits = h;
                 x = z;
-                if h > 0.97 {
+                if h > 0.995 {
                     break;
                 }
             }
@@ -632,11 +1007,8 @@ pub fn numbers(
     let got = par(sets.len(), |si| {
         let k = &sets[si];
         let mut out: Vec<(usize, Expr, f32, f64)> = vec![];
-        let mut ms = k.measures(lab.db, k.over.is_none() || k.cost < 9.0);
-        if deep {
-            let p = k.products(&ms);
-            ms.extend(p);
-        }
+        let plain = k.some(lab.db, false);
+        let ms = k.some(lab.db, deep);
         for (gi, (g, at)) in goals.iter().enumerate() {
             if g.fld.is != Is::Number {
                 continue;
@@ -647,7 +1019,7 @@ pub fn numbers(
                 .collect();
             let few: Vec<usize> = (0..at.len()).step_by((at.len() / 36).max(1)).collect();
             let (fa, fy): (Vec<usize>, Vec<f64>) = few.iter().map(|i| (at[*i], y[*i])).unzip();
-            for m in &ms {
+            for m in ms {
                 if m.count && g.fld.dec > 0 {
                     continue;
                 }
@@ -664,8 +1036,11 @@ pub fn numbers(
                     out.push((gi, scaled(e, f.scale), f.cost + 3.0, f.hits));
                 }
             }
+            if deep {
+                continue;
+            }
             // the greatest, the least, how many different
-            for m in ms
+            for m in plain
                 .iter()
                 .filter(|m| !m.count && matches!(m.expr, Expr::Col { .. }))
             {

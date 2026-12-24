@@ -9,3 +9,5 @@ threads = []
 [dependencies]
 model.workspace = true
 chrono.workspace = true
+[dev-dependencies]
+eval = { path = "../eval" }

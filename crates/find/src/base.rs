@@ -1,6 +1,7 @@
 //! The database seen through normalised keys: column profiles, value indexes, unique keys. All worked out on demand.
 use crate::cell::*;
 use model::{Database, Kind, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const NONE: u32 = u32::MAX;
@@ -116,13 +117,26 @@ pub struct Col {
     pub max: f64,
     pub date: bool,
     pub time: bool,
+    /// Names a thing ("007", a running number): never a quantity to add up.
+    pub code: bool,
     index: OnceLock<Index>,
+}
+
+/// Rows by a key worked out through lookups, and by date inside a key.
+pub struct Keyed(Vec<(Key, i32, u32)>);
+impl Keyed {
+    pub fn get(&self, k: Key) -> &[(Key, i32, u32)] {
+        let a = self.0.partition_point(|x| x.0 < k);
+        let n = self.0[a..].partition_point(|x| x.0 == k);
+        &self.0[a..a + n]
+    }
 }
 
 pub struct Db<'a> {
     pub raw: &'a Database,
     cols: Vec<Vec<OnceLock<Col>>>,
     multi: Mutex<Map<(usize, Vec<usize>), Arc<Index>>>,
+    keyed: Mutex<HashMap<String, Arc<Keyed>>>,
     unique: Vec<OnceLock<Vec<Vec<usize>>>>,
     pub(crate) links: Vec<OnceLock<Vec<crate::links::Link>>>,
     pub(crate) kids: Vec<OnceLock<Vec<crate::links::Link>>>,
@@ -138,6 +152,7 @@ impl<'a> Db<'a> {
                 .map(|t| t.columns.iter().map(|_| OnceLock::new()).collect())
                 .collect(),
             multi: Default::default(),
+            keyed: Default::default(),
             unique: raw.tables.iter().map(|_| OnceLock::new()).collect(),
             links: raw.tables.iter().map(|_| OnceLock::new()).collect(),
             kids: raw.tables.iter().map(|_| OnceLock::new()).collect(),
@@ -179,10 +194,17 @@ impl<'a> Db<'a> {
                 max: f64::MIN,
                 date: matches!(raw.kind, Kind::Date | Kind::DateTime),
                 time: false,
+                code: false,
                 index: OnceLock::new(),
             };
             let (mut filled, mut dates) = (0usize, 0usize);
             for v in &raw.cells {
+                if let Value::Text(t) = v {
+                    // "007" or "01  ": nobody writes a quantity so
+                    let b = t.as_bytes();
+                    col.code |= b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit()
+                        || b.last() == Some(&b' ') && b[0].is_ascii_digit();
+                }
                 let k = key(v);
                 if k == BLANK {
                     col.blanks += 1;
@@ -213,8 +235,22 @@ impl<'a> Db<'a> {
             col.date = dates * 2 > filled;
             col.numeric &= filled > 0;
             col.whole &= col.numeric;
+            if col.whole && !col.code && filled > 30 && col.blanks == 0 {
+                // each number once, with few gaps: a running number
+                let near = col.max - col.min < filled as f64 * 3.0;
+                col.code = near && col.keys.iter().collect::<Set<_>>().len() == filled;
+            }
             col
         })
+    }
+    pub fn keyed(&self, name: String, make: impl Fn() -> Vec<(Key, i32, u32)>) -> Arc<Keyed> {
+        if let Some(x) = self.keyed.lock().unwrap().get(&name) {
+            return x.clone();
+        }
+        let mut v = make();
+        v.sort_unstable();
+        let k = Arc::new(Keyed(v));
+        self.keyed.lock().unwrap().entry(name).or_insert(k).clone()
     }
     pub fn index(&self, t: usize, c: usize) -> &Index {
         let col = self.col(t, c);

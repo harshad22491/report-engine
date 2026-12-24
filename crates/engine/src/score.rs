@@ -93,11 +93,7 @@ fn same(want: &Value, got: &Value) -> bool {
         return (a - b).abs() < 0.0051;
     }
     let t = |v: &Value| match v {
-        Value::Text(t) => t
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase(),
+        Value::Text(t) => t.split_whitespace().collect::<Vec<_>>().join(" "),
         v => run::value(v).to_string().trim_matches('"').to_string(),
     };
     t(want) == t(got)
@@ -206,7 +202,20 @@ pub fn score(
         let (region, f) = (&regions[i], &findings[i]);
         let field = |h: &str| {
             let exact = f.fields.iter().position(|x| bare(&x.heading) == bare(h));
-            exact.or_else(|| f.fields.iter().position(|x| same_heading(&x.heading, h)))
+            let near = || f.fields.iter().position(|x| same_heading(&x.heading, h));
+            // the one figure of a grid stands under dates, not under a name
+            let only = || match &region.layout {
+                Layout::Cross { measures } if measures.len() <= 1 => {
+                    f.fields.iter().position(|x| x.heading == "Value")
+                }
+                _ => None,
+            };
+            let spare = |i: &usize| {
+                !r.columns
+                    .iter()
+                    .any(|c| bare(&c.heading) == bare(&f.fields[*i].heading))
+            };
+            exact.or_else(near).or_else(|| only().filter(spare))
         };
         // the rows of the exam, made by the rule
         let monthly = f
