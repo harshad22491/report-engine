@@ -8,6 +8,7 @@ Rules that never bend
 - A wrong rule said with confidence is ten times worse than "I could not find it".
 - No company's names, codes, tables or rules in the code. If a fix mentions a word from one test company, it is the wrong fix.
 - Values a person might own (rows, names, codes) never go to logs.
+- This repository is public and holds code only: no data files, made-up ones included. Tests make what they need when they run.
 - No network calls except to the database the user named and the local page.
 
-Commands: `cargo test --workspace`; use your own `CARGO_TARGET_DIR` when several people build at once. `cargo fmt` before you finish. Practice companies: `bench/dev/`; format in `docs/BENCH.md`.
+Commands: `cargo test --workspace`; use your own `CARGO_TARGET_DIR` when several people build at once. `cargo fmt` before you finish. Practice companies are kept outside git in `bench/dev/`; format in `docs/BENCH.md`.

@@ -5,5 +5,18 @@ target/
 *.csv
 .data/
 node_modules/
-# made-up practice files may be versioned
-!bench/dev/**
+# This repository is public and holds code only. No data of any kind, made-up data included.
+bench/
+*.db
+*.duckdb
+*.mdb
+*.accdb
+*.xlsb
+*.xlsm
+*.tsv
+*.bak
+*.wasm
+dist/
+__pycache__/
+*.pyc
+.env*

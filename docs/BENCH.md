@@ -1,5 +1,5 @@
 # Practice and exam companies
-One folder per company:
+Kept on the developer's machine only, never in git. One folder per company:
 
     company.toml     name, trade, one line on each report
     db.sqlite        the whole database as it stands on the last day (types declared as in a real one)
