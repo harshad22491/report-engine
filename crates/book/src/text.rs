@@ -577,20 +577,20 @@ pub(crate) fn total(s: &str) -> u8 {
     }
     if matches!(
         words.as_slice(),
+        ["opening" | "closing", "balance" | "stock"] | ["brought" | "carried", "forward"]
+    ) {
+        return 2;
+    }
+    if matches!(
+        words.as_slice(),
         ["average"]
             | ["avg"]
-            | ["opening", "balance"]
-            | ["closing", "balance"]
             | ["opening"]
             | ["closing"]
-            | ["opening", "stock"]
-            | ["closing", "stock"]
             | ["b", "f"]
             | ["c", "f"]
             | ["bf"]
             | ["cf"]
-            | ["brought", "forward"]
-            | ["carried", "forward"]
             | ["count"]
             | ["min"]
             | ["max"]

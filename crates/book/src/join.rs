@@ -264,9 +264,6 @@ fn stacked(parts: &[&Flat], f: &Flat, all: &[Flat]) -> bool {
         .collect();
     let dated = parts.iter().all(|p| p.title.is_some() == f.title.is_some()) && f.title.is_some();
     let no_titles = |f: &Flat| f.table.titles.is_empty();
-    if f.cross.is_some() {
-        return under;
-    }
     let says = |f: &Flat| f.table.titles.first().cloned().unwrap_or_default();
     if under {
         return dated || no_titles(f) || says(f) == says(first) || on_sheet.len() >= 3;
@@ -378,6 +375,27 @@ pub(crate) fn align(old: &[String], new: &[String]) -> Vec<Option<usize>> {
         if to[i].is_none() && !taken[j] {
             to[i] = Some(j);
             taken[j] = true;
+        }
+    }
+    // a group name that came or went over the same last word
+    let leaf = |s: &str| text::norm(s.rsplit(" / ").next().unwrap_or(s));
+    for i in 0..new.len() {
+        if to[i].is_some() {
+            continue;
+        }
+        let l = leaf(&new[i]);
+        let fits: Vec<usize> = (0..old.len())
+            .filter(|j| !taken[*j] && leaf(&old[*j]) == l)
+            .collect();
+        let twins = (0..new.len())
+            .filter(|k| to[*k].is_none() && leaf(&new[*k]) == l)
+            .count();
+        if let ([j], 1) = (fits.as_slice(), twins) {
+            let one_level = !new[i].contains(" / ") || !old[*j].contains(" / ");
+            if one_level || new.len() == old.len() && *j == i {
+                to[i] = Some(*j);
+                taken[*j] = true;
+            }
         }
     }
     to

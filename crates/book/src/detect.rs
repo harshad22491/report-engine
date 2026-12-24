@@ -832,6 +832,24 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
     done.append(&mut open);
     done.sort_by_key(|o| (o.head.top, o.head.c1));
     let mut out: Vec<Table> = done.iter().map(|o| clean(g, o)).collect();
+    // headings without rows count only when they look like headings and no other list starts right under them
+    let empty = |i: usize| {
+        let o = &done[i].head;
+        out[i].body.is_empty()
+            && (look(g, o.top, o.c1, o.c2).styled == 0
+                || done.iter().any(|n| {
+                    n.head.top > o.bottom
+                        && n.head.top <= o.bottom + 6
+                        && n.head.c1 <= o.c2
+                        && n.head.c2 >= o.c1
+                }))
+    };
+    let drop: Vec<bool> = (0..out.len()).map(empty).collect();
+    let mut i = 0;
+    out.retain(|_| {
+        i += 1;
+        !drop[i - 1]
+    });
     // lists without headings, only where nothing else was found
     if out.is_empty() {
         out.extend(bare(g));
@@ -1373,7 +1391,11 @@ fn titles(g: &Grid, all: &mut [Table]) {
                         && o.is_some_and(|o| o.0 >= r && x.c >= o.1 && x.c <= o.2)
                         && !(m[1] <= c2 && m[3] >= c1)
                 });
-                if !x.value.is_blank() && !theirs {
+                let inside = busy[k..]
+                    .iter()
+                    .take_while(|b| b.0 == r)
+                    .any(|b| b.1 <= x.c && b.2 >= x.c);
+                if !x.value.is_blank() && !theirs && !inside {
                     line.push(txt(&x.value));
                 }
             }
