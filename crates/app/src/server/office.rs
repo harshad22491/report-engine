@@ -36,6 +36,8 @@ pub struct Job {
     pub steps: Vec<Step>,
     /// How far the step at work is, 0 to 1, when that is known.
     pub part: Option<f32>,
+    /// How far it will be when the list it is at is done.
+    pub next: Option<f32>,
     pub seconds: u64,
     #[serde(skip)]
     since: Option<Instant>,
@@ -881,10 +883,10 @@ impl Office {
         }
         held(&self.job).next(Some(about));
         let findings = find::find_in(&store, &regions, &find::Opts::default(), &|_, part| {
-            let (part, say) = progress(&regions, part);
+            let (part, next, say) = progress(&regions, part);
             let mut j = held(&self.job);
             j.say(say);
-            j.part = Some(part);
+            (j.part, j.next) = (Some(part), Some(next));
         });
         drop(store);
         held(&self.job).next(Some(format!("{} reports", findings.len())));

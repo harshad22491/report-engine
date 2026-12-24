@@ -101,6 +101,7 @@ function rowsCard(p: Proof) {
   }
   if (r.decision?.action === 'correct' && r.decision.cells != null)
     body.append(h('p', { class: 'fact' }, `As corrected: ${r.decision.matched} of ${r.decision.cells} rows found.`));
+  if (r.doubt && !r.decision) body.append(h('p', { class: 'warn-box' }, r.doubt));
   if (!r.used && r.explain && !r.decision)
     body.append(h('p', { class: 'warn-box' }, 'Until somebody accepts this rule, no row and no column is filled from the database.'));
   if (r.only_in_book.length || r.only_in_db.length) {

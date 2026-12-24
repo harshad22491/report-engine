@@ -55,6 +55,33 @@ pub fn verdict(f: &FieldFinding) -> Verdict {
     }
 }
 /// The rule that decides which rows exist.
+/// Why a rule for the rows that fits may still be chance: it draws a line through an amount ("balance over
+/// 184,000"), which can part today's names from the others without being what people go by.
+pub fn doubt(f: &Finding) -> Option<String> {
+    fn amount(e: &Expr) -> Option<f64> {
+        match e {
+            Expr::Const(v @ (Value::Int(_) | Value::Num(_))) => {
+                v.as_f64().filter(|x| x.abs() > 1.0)
+            }
+            _ => None,
+        }
+    }
+    fn line(p: &Pred) -> Option<f64> {
+        match p {
+            Pred::All(v) | Pred::Any(v) => v.iter().find_map(line),
+            Pred::Not(p) => line(p),
+            Pred::Cmp { left, op, right } if !matches!(op, Op::Eq | Op::Ne) => {
+                amount(left).or(amount(right))
+            }
+            _ => None,
+        }
+    }
+    let at = f.rowset.as_ref().and_then(|r| line(&r.filter))?;
+    Some(format!(
+        "The limit of {} fits the old files, but it may be chance. If people do not go by it, correct the condition.",
+        crate::desk::plain::number(at)
+    ))
+}
 pub fn rows_verdict(f: &Finding) -> Verdict {
     let s = &f.score;
     if let Some(w) = &f.sql {
@@ -68,6 +95,7 @@ pub fn rows_verdict(f: &Finding) -> Verdict {
     }
     match f.rowset {
         None => Verdict::Typed,
+        Some(_) if doubt(f).is_some() => Verdict::Check,
         Some(_)
             if s.rows >= ENOUGH_CELLS
                 && s.rows_found as f64 >= ENOUGH_RIGHT * s.rows as f64

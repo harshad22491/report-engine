@@ -497,6 +497,7 @@ impl<S: Store> Desk<S> {
             "from": r.from, "to": r.to, "rows": r.rows,
             "rowset": {
                 "verdict": proof::rows_verdict(&r.finding), "explain": rows_said, "exact": exact,
+                "doubt": proof::doubt(&r.finding),
                 "score": r.finding.score, "used": e.basis.is_some(), "by_people": e.by_people(),
                 "sql": r.finding.sql.as_ref().map(|w| &w.text),
                 "filter": e.rule().or(r.finding.rowset.as_ref()).map(|x| text::pred(&x.filter)),
@@ -705,13 +706,14 @@ fn layout_words(l: &Layout) -> String {
         Layout::Cross { .. } => "Names down, days across".into(),
     }
 }
-/// How far the search is, 0 to 1, when `find` says it is at `part` of the lists: a long list counts for more.
-pub fn progress(regions: &[Region], part: f32) -> (f32, String) {
-    let weight = |r: &Region| (r.rows.len() * r.fields.len()).max(1) as f32;
+/// How far the search is, 0 to 1, and where it will be after the list it is at, when `find` says it is at `part`
+/// of the lists. A long list counts for more, but not in step with its length.
+pub fn progress(regions: &[Region], part: f32) -> (f32, f32, String) {
+    let weight = |r: &Region| ((r.rows.len() * r.fields.len()).max(1) as f32).sqrt();
     let at = part.clamp(0.0, 1.0) * regions.len() as f32;
     let i = (at + 1e-3) as usize;
     let Some(now) = regions.get(i) else {
-        return (1.0, String::new());
+        return (1.0, 1.0, String::new());
     };
     let before: f32 = regions[..i].iter().map(weight).sum();
     let all: f32 = regions.iter().map(weight).sum();
@@ -720,6 +722,7 @@ pub fn progress(regions: &[Region], part: f32) -> (f32, String) {
     let title = titles(&ids).swap_remove(i);
     (
         done,
+        (before + weight(now)) / all,
         format!("Report {} of {}: {title}", i + 1, regions.len()),
     )
 }

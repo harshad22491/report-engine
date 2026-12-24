@@ -6,6 +6,18 @@ import { plural, sizeText } from './format.ts';
 import type { BookFile, Progress, ReportLine } from './types.ts';
 
 let watching = false;
+/** Lists of the search that are done are counted; how far the one at work is, is guessed from the time the others took. */
+let pace = { part: -1, first: 0, at: 0 };
+function guess(p: Progress) {
+  const now = Date.now(), part = p.part ?? 0, next = p.next ?? part;
+  if (part !== pace.part) pace = { part, first: part > pace.part && pace.part >= 0 ? pace.first : now, at: now };
+  const usual = part > 0 && pace.at > pace.first ? (pace.at - pace.first) / part * (next - part) : 25000;
+  return part + (next - part) * 0.95 * (1 - Math.exp(-(now - pace.at) / Math.max(usual, 500)));
+}
+function bar(p: Progress, label: string) {
+  const x = guess(p);
+  return h('div', { class: 'part' }, h('progress', { max: 1, value: x, 'aria-label': label }), h('span', null, `about ${Math.floor(x * 100)}%`));
+}
 export async function setupScreen(root: HTMLElement) {
   const p = await app.back.progress();
   if (p.running || p.error) return running(root, p);
@@ -15,7 +27,7 @@ export async function setupScreen(root: HTMLElement) {
 
 // ------------------------------------------------------------ while it works
 function running(root: HTMLElement, p: Progress) {
-  const list = h('ol', { class: 'steps', 'aria-live': 'polite' });
+  const list = h('ol', { class: 'steps' });
   const head = h('h1', null, '');
   const foot = h('div', { class: 'row' });
   const clock = h('p', { class: 'faint clock' });
@@ -23,7 +35,7 @@ function running(root: HTMLElement, p: Progress) {
     head.textContent = p.error ? 'The work stopped' : 'Working on the rules';
     fill(list, p.steps.map((s) => h('li', { class: s.state }, h('span', { class: 'mark' }, s.state === 'done' ? icon('check', 15) : s.state === 'fail' ? icon('alert', 15) : ''),
       h('div', null, h('b', null, s.label), s.detail ? h('div', { class: 'faint' }, s.detail) : null,
-        s.state === 'run' && p.part != null ? h('div', { class: 'part' }, h('progress', { max: 1, value: p.part, 'aria-label': s.label }), h('span', null, `${Math.floor(p.part * 100)}%`)) : null))));
+        s.state === 'run' && p.part != null ? bar(p, s.label) : null))));
     clock.textContent = p.seconds != null ? `${p.running ? 'At work for' : 'Took'} ${Math.floor(p.seconds / 60)}:${String(p.seconds % 60).padStart(2, '0')}` : '';
     fill(foot, p.error ? [h('p', { class: 'problem', role: 'alert' }, p.error), button('Back', async () => { await app.back.clear().catch(() => {}); location.hash = link('setup'); app.redraw(); })] : null);
   };

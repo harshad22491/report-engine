@@ -98,13 +98,18 @@ try {
   }
   if (!later) {
   await page.locator('.steps').waitFor();
-  if (!process.env.DEFINITIONS) await look('2-working');
   const from = Date.now();
+  if (await page.locator('progress').waitFor({ timeout: 60000 }).then(() => true, () => false)) {
+    await page.waitForTimeout(9000);
+    if (await page.locator('progress').count()) await look('2-working');
+  }
   await page.waitForFunction(() => location.hash.startsWith('#/proof') || document.querySelector('.problem'), null, { timeout: 900000 });
   check(!(await page.locator('.problem').count()), `the search ends well, after ${Math.round((Date.now() - from) / 1000)} s`);
   }
   await page.locator('main h1').waitFor();
   await look('3-proof', true);
+  const yes = page.locator('.rows-card').getByRole('button', { name: 'Accept' });
+  if (await yes.count()) { await yes.click(); await yes.waitFor({ state: 'detached' }); console.log('the rule for the rows had to be accepted'); }
   const columns = page.locator('main table a');
   check((await columns.count()) > 0, 'the proof lists columns');
   const doubt = page.locator('main table tr', { hasText: 'Check this' }).locator('a');

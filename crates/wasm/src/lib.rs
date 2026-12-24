@@ -4,6 +4,8 @@
 #[path = "../../source/src/convert.rs"]
 #[allow(dead_code)]
 mod convert;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod quick;
 mod sqlite;
 mod tables;
 
@@ -14,6 +16,10 @@ use serde::Deserialize;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static MEMORY: quick::Quick = quick::Quick::new();
 
 /// Memory in a browser is short; the installed app has no such limit.
 const MOST_ROWS: usize = 3_000_000;
@@ -125,9 +131,9 @@ impl Page {
             &format!("{} lists, {lines} rows. {}", regions.len(), bad.join(" ")),
         );
         let found = find::find_in(&store, &regions, &find::Opts::default(), &|_, part| {
-            let (part, say) = app::desk::progress(&regions, part);
+            let (part, next, say) = app::desk::progress(&regions, part);
             tell(9, &say);
-            tell(10, &part.to_string());
+            tell(10, &format!("{part} {next}"));
         });
         drop(store);
         let mut db = Database::default();

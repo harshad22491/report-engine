@@ -80,7 +80,7 @@ class Inside implements Backend {
   private tell(step: number, detail: string) {
     const s = this.state.steps;
     const now = s.findIndex((x) => x.state === 'run');
-    if (step === 10) { this.state.part = Number(detail); return; }
+    if (step === 10) { [this.state.part, this.state.next] = detail.split(' ').map(Number); return; }
     if (step === 9) { if (s[now]) s[now]!.detail = detail; return; }
     this.state.part = null;
     if (step > 0 && s[step - 1]) { s[step - 1]!.state = 'done'; s[step - 1]!.detail = detail; }

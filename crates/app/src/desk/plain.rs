@@ -54,7 +54,6 @@ fn full(w: &str) -> Option<&'static str> {
         "vat" => "VAT",
         "mrp" => "MRP",
         "id" => "ID",
-        "lr" => "LR",
         _ => return None,
     })
 }
@@ -63,6 +62,8 @@ const KIND: [&str; 17] = [
     "tbl", "tb", "table", "mst", "mast", "master", "trn", "txn", "trans", "hdr", "head", "header",
     "data", "dbo", "public", "t", "m",
 ];
+/// The same without a gap before them; `dtl` stays, because a line is not its paper.
+const GLUED: [&str; 6] = ["mst", "mast", "hdr", "dtl", "trn", "tbl"];
 /// Parts of a column's name that only say its type.
 const TYPE: [&str; 9] = [
     "str", "int", "lng", "cur", "dbl", "bln", "txt", "dte", "var",
@@ -93,8 +94,35 @@ fn split(name: &str) -> Vec<String> {
     out
 }
 fn words(w: &[String]) -> String {
-    let one = |w: &String| full(w).map_or(w.clone(), String::from);
+    let one = |w: &String| match full(w) {
+        Some(f) => f.to_string(),
+        // Three letters that nobody can speak are said letter by letter.
+        None if w.len() < 4
+            && w.chars()
+                .all(|c| c.is_ascii_alphabetic() && !"aeiouy".contains(c)) =>
+        {
+            w.to_uppercase()
+        }
+        None => w.clone(),
+    };
     w.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+/// `ordhdr`: the kind of table written without a gap.
+fn unglued(w: Vec<String>) -> Vec<String> {
+    let mut out = vec![];
+    for x in w {
+        let end = GLUED
+            .iter()
+            .find(|e| x.len() > e.len() + 1 && x.ends_with(**e));
+        match end {
+            Some(e) => {
+                out.push(x[..x.len() - e.len()].to_string());
+                out.push(e.to_string());
+            }
+            None => out.push(x),
+        }
+    }
+    out
 }
 fn single(s: &str) -> String {
     let end = |x: &str| s.len() > x.len() + 1 && s.ends_with(x);
@@ -120,7 +148,7 @@ fn many(s: &str) -> String {
 }
 /// What one row of a table is: `mst_customers` -> customer.
 fn thing(table: &str) -> String {
-    let mut w = split(table);
+    let mut w = unglued(split(table));
     let all = w.clone();
     w.retain(|x| !KIND.contains(&x.as_str()));
     if w.is_empty() {
@@ -128,7 +156,7 @@ fn thing(table: &str) -> String {
     }
     let s = single(&words(&w));
     // "t14" says nothing to anybody: better said as it stands.
-    if s.chars().any(|c| c.is_ascii_digit()) || s.chars().count() < 3 {
+    if s.chars().any(|c| c.is_ascii_digit()) || s.chars().count() < 3 && s.to_uppercase() != s {
         return format!("row of {}", table.rsplit('.').next().unwrap_or(table));
     }
     s
@@ -136,8 +164,9 @@ fn thing(table: &str) -> String {
 /// What a column holds, without the name of its own table: `grn_date` of grn -> date.
 fn held(column: &str, table: &str) -> String {
     let mut w = split(column);
-    let own = split(table);
-    if w.len() > 1 && TYPE.contains(&w[0].as_str()) {
+    let own = unglued(split(table));
+    // `m_date`, `strName`: a letter for the table, or the type
+    if w.len() > 1 && (w[0].len() == 1 || TYPE.contains(&w[0].as_str())) {
         w.remove(0);
     }
     while w.len() > 1 && own.iter().any(|t| *t == w[0] || single(t) == w[0]) {
@@ -163,7 +192,7 @@ fn between(field: &str, thing: &str) -> &'static str {
     let last = |s: &str| s.rsplit(' ').next().unwrap_or("").to_string();
     let paper = [
         "receipt", "invoice", "bill", "order", "voucher", "challan", "note", "line", "slip",
-        "entry", "booking", "document", "cheque", "LR",
+        "entry", "booking", "document", "cheque",
     ];
     let written = [
         "date", "number", "amount", "quantity", "rate", "total", "remarks", "remark", "discount",
@@ -378,6 +407,15 @@ impl<'r> Names<'r> {
                 }
                 parts.join(if all { " and " } else { " or " })
             }
+            Pred::Cmp {
+                left,
+                op: op @ (Op::Eq | Op::Ne),
+                right,
+            } if self.flag(left, right).is_some() => {
+                let (whose, flag, on) = self.flag(left, right)?;
+                let on = on == ((*op == Op::Eq) == yes);
+                format!("{whose} is {}marked “{flag}”", if on { "" } else { "not " })
+            }
             Pred::Cmp { left, op, right } => {
                 let op = match (op, yes) {
                     (Op::Eq, true) | (Op::Ne, false) => "is",
@@ -420,6 +458,25 @@ impl<'r> Names<'r> {
             }
         })
     }
+    /// `is_optional = 0`: the voucher, optional, no.
+    fn flag(&self, e: &Expr, v: &Expr) -> Option<(String, String, bool)> {
+        let (Expr::Col { alias, column }, Expr::Const(v)) = (e, v) else {
+            return None;
+        };
+        let on = match v {
+            Value::Bool(b) => *b,
+            Value::Int(0) => false,
+            Value::Int(1 | -1) => true,
+            _ => return None,
+        };
+        let mut w = split(column);
+        let i = w
+            .iter()
+            .position(|x| x == "is" || x == "has")
+            .filter(|i| *i < 2 && i + 1 < w.len())?;
+        w.drain(..=i);
+        Some((self.owner(alias, 0), words(&w), on))
+    }
     /// Every column a rule reads, in the order it reads them.
     fn read(&self, e: &'r Expr, out: &mut Vec<String>) {
         let mut add = |s: String| {
@@ -443,8 +500,29 @@ impl<'r> Names<'r> {
         }
     }
 }
+/// 184000.0 -> 184,000
+pub fn number(x: f64) -> String {
+    let s = x.abs().to_string();
+    let (whole, rest) = s.split_once('.').map_or((s.as_str(), ""), |p| p);
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 && whole.len() > 4 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if !rest.is_empty() && rest != "0" {
+        out = format!("{out}.{rest}");
+    }
+    if x < 0.0 {
+        out.insert(0, '-');
+    }
+    out
+}
 fn constant(v: &Value) -> String {
     match v {
+        Value::Int(i) => number(*i as f64),
+        Value::Num(x) => number(*x),
         v if v.is_blank() => "blank".into(),
         Value::Text(t) => format!("“{}”", t.trim()),
         Value::Date(d) => d.format("%d/%m/%Y").to_string(),
@@ -484,9 +562,10 @@ pub fn rows(rule: &RowRule) -> String {
     let mut s = if rule.group_by.is_empty() {
         format!("One line for each {one}.")
     } else {
-        let by: Vec<String> = rule.group_by.iter().map(|e| n.expr(e)).collect();
+        let bare = |s: String| s.strip_prefix("the ").map(String::from).unwrap_or(s);
+        let by: Vec<String> = rule.group_by.iter().map(|e| bare(n.expr(e))).collect();
         format!(
-            "The {} added up, one line for {}.",
+            "The {} added up, one line for each {}.",
             many(&one),
             list(&by, "and")
         )
@@ -633,10 +712,43 @@ mod tests {
         );
     }
     #[test]
+    fn yes_and_no_and_amounts_read_as_words() {
+        let mut r = rule();
+        let cmp = |c, op, v| Pred::Cmp {
+            left: Box::new(col("g", c)),
+            op,
+            right: Box::new(Expr::Const(v)),
+        };
+        r.day = None;
+        r.filter = Pred::All(vec![
+            cmp("is_cancelled", Op::Eq, Value::Int(0)),
+            cmp("total", Op::Le, Value::Num(-184000.0)),
+        ]);
+        assert_eq!(
+            rows(&r),
+            "One line for each goods receipt line. Only where the goods receipt is not marked “cancelled” and the total on the goods receipt is at most -184,000."
+        );
+        assert_eq!(
+            (number(1234.5), number(56789.25), number(0.0)),
+            ("1234.5".into(), "56,789.25".into(), "0".into())
+        );
+    }
+    #[test]
     fn names_that_say_nothing_stay_as_they_are() {
         let mut r = rule();
         r.table = "T14".into();
         assert_eq!(column(&r, &col("row", "F3")), "The f3 of the row of T14.");
+        r.table = "BKGMST".into();
+        r.group_by = vec![col("row", "B_DATE"), col("row", "B_DPT")];
+        assert_eq!(column(&r, &col("row", "B_DATE")), "The date of the BKG.");
+        assert!(rows(&r).starts_with(
+            "The BKGs added up, one line for each date of the BKG and DPT of the BKG."
+        ));
+        r.table = "orddtl".into();
+        assert_eq!(
+            column(&r, &col("row", "qty")),
+            "The quantity on the order line."
+        );
         assert_eq!(
             (single("cities"), single("bus"), many("entry")),
             ("city".into(), "bus".into(), "entries".into())

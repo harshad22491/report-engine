@@ -10,6 +10,8 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 from=$(cd "$1" && pwd); shift
 target=${CARGO_TARGET_DIR:-$here/target}
 cd "$here"
+# Every browser since 2023 has the wide instructions; they take a fifth off the search.
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128"
 cargo build -p wasm --lib --profile page --target wasm32-unknown-unknown ${JOBS:+-j $JOBS}
 mkdir -p web/dist/try
 python3 crates/wasm/samples.py "$from" web/dist/try/samples.bin "$@"
