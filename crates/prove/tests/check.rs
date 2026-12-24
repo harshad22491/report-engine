@@ -89,6 +89,7 @@ fn world(name: &str) -> World {
     let report = Report {
         name: "book".into(),
         region: region.id.clone(),
+        more: vec![],
         day: d,
         cut,
     };
@@ -104,6 +105,9 @@ fn def(toml: &str, sql: &str) -> Def {
     d
 }
 fn run(w: &World, toml: &str, sql: &str) -> Result<Proof, String> {
+    ask(w, toml, sql, 3)
+}
+fn ask(w: &World, toml: &str, sql: &str, examples: usize) -> Result<Proof, String> {
     let mut s = source::open(&w.db.to_string_lossy()).unwrap();
     check(
         s.as_mut(),
@@ -111,7 +115,11 @@ fn run(w: &World, toml: &str, sql: &str) -> Result<Proof, String> {
         &w.report,
         &def(toml, sql),
         &mut Mask::off(),
-        3,
+        examples,
+        &|| {
+            let db = prove::values::read(&w.db.to_string_lossy(), &[]).ok()?.0;
+            Some(prove::values::Values::new(&db))
+        },
     )
 }
 fn say(p: &Proof, h: &str) -> Say {
@@ -246,4 +254,228 @@ fn the_same_step_again_and_again() {
     let p = run(&w, TOML, &q).unwrap();
     assert!(p.text.contains("workbook = SELECT +1"), "{}", p.text);
     assert_eq!(say(&p, "AMOUNT"), Say::NotSure);
+}
+
+/// Lines of the list whose place in the database is one of `i`.
+fn drop_lines(w: &mut World, gone: impl Fn(u64) -> bool) -> usize {
+    let n = w.region.rows.len();
+    w.region.rows.retain(|r| !gone(paper(r)));
+    n - w.region.rows.len()
+}
+fn paper(r: &Record) -> u64 {
+    find::cell::show(&r.cells[1].value)[2..]
+        .parse::<u64>()
+        .unwrap()
+        - 1000
+}
+fn change(w: &World, sql: &str) {
+    let c = rusqlite::Connection::open(&w.db).unwrap();
+    c.execute_batch(sql).unwrap();
+}
+fn again(w: &mut World) {
+    (w.report.day, w.report.cut) = split(&find::reg::Reg::new(&w.region));
+}
+fn date(w: &mut World, line: usize, d: NaiveDate) {
+    w.region.rows[line].cells[0].value = Value::Date(d);
+}
+fn kinds(p: &Proof, k: MistakeKind) -> usize {
+    p.finding.mistakes.iter().filter(|m| m.kind == k).count()
+}
+
+#[test]
+fn mistyped_dates_do_not_stretch_the_range() {
+    let mut w = world("odd");
+    date(&mut w, 20, day(6 + 365));
+    date(&mut w, 100, day(37 + 61));
+    date(&mut w, 150, day(55 - 31));
+    again(&mut w);
+    assert_eq!(w.report.cut, Some(day(60)));
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+    assert!(
+        p.text.contains("for 2026-01-01 to 2026-03-21"),
+        "{}",
+        p.text
+    );
+    let days = |p: &Proof| {
+        let m = p.finding.mistakes.iter();
+        m.filter(|m| m.heading == "DATE").count()
+    };
+    assert_eq!(days(&p), 3, "{:?}", p.finding.mistakes);
+    let p = run(&w, TOML, &RIGHT.replace("dead = 0 AND", "")).unwrap();
+    assert!(!p.rows.ok, "{}", p.text);
+}
+#[test]
+fn dates_the_book_does_not_cover() {
+    // a month left out, and a last day with one line of three
+    let mut w = world("gap");
+    drop_lines(&mut w, |i| (75..120).contains(&i) || i > 237);
+    again(&mut w);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.done, "{}", p.text);
+    assert!(p.text.contains("2026-01-26 to 2026-02-09"), "{}", p.text);
+    assert!(p.rows.not_covered > 30);
+    let p = run(&w, TOML, &RIGHT.replace("dead = 0 AND", "")).unwrap();
+    assert!(!p.rows.ok && !p.done, "{}", p.text);
+    // every fifth day missing is no gap: the SELECT lacks a filter on the day
+    let mut w = world("days");
+    drop_lines(&mut w, |i| i / 3 % 5 == 4);
+    again(&mut w);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok, "{}", p.text);
+}
+#[test]
+fn few_forgotten_lines_pass_but_not_with_a_trait() {
+    let gone = |i: u64| i % 29 == 4;
+    let mut w = world("forgot");
+    let n = drop_lines(&mut w, gone);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.done && p.text.contains("forgotten lines"), "{}", p.text);
+    assert_eq!(kinds(&p, MistakeKind::MissingRow), n);
+    // the same few, but the database says why
+    change(&w, "ALTER TABLE paper ADD COLUMN kind TEXT; UPDATE paper SET kind = 'N'; UPDATE paper SET kind = 'X' WHERE (CAST(substr(no, 3) AS INTEGER) - 1000) % 29 = 4");
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok && !p.done, "{}", p.text);
+    assert!(p.text.contains("kind = \"X\""), "{}", p.text);
+    assert!(p.finding.sql.is_none() && !p.text.contains("settled"));
+    // with the filter it is right
+    let p = run(
+        &w,
+        TOML,
+        &RIGHT.replace("dead = 0", "dead = 0 AND kind <> 'X'"),
+    )
+    .unwrap();
+    assert!(p.done, "{}", p.text);
+    // a date that is filled in on those lines alone
+    change(&w, "ALTER TABLE paper ADD COLUMN back TEXT; UPDATE paper SET back = date(dt, '+1 day') WHERE kind = 'X'; UPDATE paper SET kind = 'N'");
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok && p.text.contains("back filled"), "{}", p.text);
+    // only on the dates kept aside: refused, and not told which
+    let mut w = world("late");
+    drop_lines(&mut w, |i| i > 180 && gone(i));
+    change(&w, "ALTER TABLE paper ADD COLUMN kind TEXT; UPDATE paper SET kind = 'N'; UPDATE paper SET kind = 'X' WHERE CAST(substr(no, 3) AS INTEGER) > 1180 AND (CAST(substr(no, 3) AS INTEGER) - 1000) % 29 = 4");
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok && !p.text.contains("kind"), "{}", p.text);
+}
+#[test]
+fn leading_zeros() {
+    let mut w = world("zeros");
+    change(&w, "UPDATE paper SET no = '0' || substr(no, 3)");
+    for r in &mut w.region.rows {
+        r.cells[1].value = Value::Int(1000 + paper(r) as i64);
+    }
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.done && p.text.contains("leading zeros"), "{}", p.text);
+    // 01005 and 1005 are two papers
+    change(&w, "INSERT INTO paper SELECT substr(no, 2), dt, firm, amt + 3, 0 FROM paper WHERE no IN ('01005', '01050', '01093')");
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.done, "{}", p.text);
+    assert_eq!(say(&p, "PAPER"), Say::NotSure);
+}
+#[test]
+fn slips_on_the_kept_dates() {
+    let line = |w: &World, i: u64| w.region.rows.iter().position(|r| paper(r) == i).unwrap();
+    let put = |w: &mut World, i: u64, f: &dyn Fn(f64) -> f64| {
+        let l = line(w, i);
+        let v = &mut w.region.rows[l].cells[3].value;
+        *v = Value::Num(f(find::cell::number(v).unwrap()));
+    };
+    let above = |w: &World, i: u64| {
+        find::cell::number(&w.region.rows[line(w, i) - 1].cells[3].value).unwrap()
+    };
+    // three of 54 are wrong in the workbook, each in another way
+    let mut w = world("slips");
+    put(&mut w, 185, &|x| x * 100.0);
+    put(&mut w, 200, &|x| x / 10.0);
+    let up = above(&w, 222);
+    put(&mut w, 222, &|_| up);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert_eq!(say(&p, "AMOUNT"), Say::Accepted, "{}", p.text);
+    assert!(p.text.contains("look like typing slips"), "{}", p.text);
+    // near by: the same step, a small step, lines in a row, another figure
+    let near: [(&str, [(u64, f64, f64); 3]); 4] = [
+        (
+            "same",
+            [(185, 1.0, 50.0), (200, 1.0, 50.0), (222, 1.0, 50.0)],
+        ),
+        (
+            "small",
+            [(185, 1.0, 1.0), (200, 1.0, -2.0), (222, 1.0, 3.0)],
+        ),
+        (
+            "row",
+            [(200, 100.0, 0.0), (201, 0.1, 0.0), (202, 10.0, 0.0)],
+        ),
+        (
+            "else",
+            [(185, 1.1, 0.0), (200, 0.93, 0.0), (222, 1.31, 0.0)],
+        ),
+    ];
+    for (name, how) in near {
+        let mut w = world(name);
+        for (i, by, plus) in how {
+            put(&mut w, i, &|x| x * by + plus);
+        }
+        let p = run(&w, TOML, RIGHT).unwrap();
+        assert_eq!(say(&p, "AMOUNT"), Say::NotSure, "{name} {}", p.text);
+        assert!(p.text.contains("do not look like typing slips"), "{name}");
+    }
+}
+/// Without examples nothing may pass that is refused with them.
+#[test]
+fn equal_steps_are_seen_without_examples() {
+    let w = world("quiet");
+    let q = RIGHT.replace(
+        "amt \"",
+        "amt - (CAST(substr(no, 3) AS INTEGER) % 25 = 3) \"",
+    );
+    for n in [0, 3] {
+        let p = ask(&w, TOML, &q, n).unwrap();
+        assert_eq!(say(&p, "AMOUNT"), Say::NotSure, "{n} {}", p.text);
+    }
+}
+#[test]
+fn one_definition_for_several_lists() {
+    let w = world("parts");
+    let (mut a, mut b) = (w.region.clone(), w.region.clone());
+    a.rows
+        .retain(|r| r.cells[0].value.as_date().unwrap() < day(31));
+    b.rows
+        .retain(|r| r.cells[0].value.as_date().unwrap() >= day(31));
+    b.id = "Book.xlsx / Next / 1".into();
+    for r in &mut b.rows {
+        r.cells
+            .iter_mut()
+            .for_each(|c| c.at = c.at.replace("Sheet", "Next"));
+        // other order of the columns
+        r.cells.swap(2, 3);
+    }
+    b.fields.swap(2, 3);
+    b.fields[3].heading = "Firm.".into();
+    let l = b.rows.len() - 40;
+    b.rows[l].cells[2].value = Value::Num(7.0);
+    // the later list comes first in the workbook
+    let all = [b.clone(), a.clone()];
+    assert_eq!(prove::join::groups(&all), [[1, 0]]);
+    let parts = [&all[1], &all[0]];
+    let mut v = world("whole");
+    v.region = prove::join::together(&parts);
+    assert_eq!(v.region.rows.len(), w.region.rows.len());
+    let p = run(&v, TOML, RIGHT).unwrap();
+    assert!(p.done, "{}", p.text);
+    let f = prove::join::apart(&p.finding, &parts);
+    assert_eq!(
+        (f[0].region.as_str(), f[1].region.as_str()),
+        (a.id.as_str(), b.id.as_str())
+    );
+    assert_eq!((f[0].mistakes.len(), f[1].mistakes.len()), (1, 1));
+    assert!(f[1].mistakes[0].at.starts_with("Next!"));
+    assert_eq!(f[1].fields[3].heading, "Firm.");
+    let sql = f[1].sql.as_ref().unwrap();
+    assert!(sql
+        .columns
+        .iter()
+        .any(|c| c == &("Firm.".to_string(), "FIRM".to_string())));
+    // two branches with the same dates are two reports
+    assert_eq!(prove::join::groups(&[a.clone(), a]).len(), 2);
 }

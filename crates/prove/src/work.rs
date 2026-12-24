@@ -1,5 +1,6 @@
 //! The two folders of a set-up: the work folder the analyst sees, and the private one it does not
 //! (where the database is, where the workbooks are, which dates are kept aside, what masks stand for).
+use crate::span::span;
 use crate::{text, Res};
 use chrono::NaiveDate;
 use find::reg::Reg;
@@ -24,10 +25,29 @@ pub struct Report {
     /// File name in the work folder: `dispatch-jul`.
     pub name: String,
     pub region: String,
+    /// More lists that are the same report: other months, on other sheets or in other files.
+    #[serde(default)]
+    pub more: Vec<String>,
     /// The heading that says which report date a line belongs to.
     pub day: Option<String>,
     /// First report date that is kept aside. None: every fourth line is.
     pub cut: Option<NaiveDate>,
+}
+impl Report {
+    /// Every list of the workbooks this report stands for.
+    pub fn parts<'a>(&self, all: &'a [Region]) -> Res<Vec<&'a Region>> {
+        std::iter::once(&self.region)
+            .chain(&self.more)
+            .map(|id| {
+                all.iter().find(|g| g.id == *id).ok_or_else(|| {
+                    format!(
+                        "{}: the workbooks have changed; run `engine open` again",
+                        self.name
+                    )
+                })
+            })
+            .collect()
+    }
 }
 pub struct Work {
     pub dir: PathBuf,
@@ -196,12 +216,12 @@ pub fn split(reg: &Reg) -> (Option<String>, Option<NaiveDate>) {
     let Some(day) = reg.day else {
         return (None, None);
     };
-    let mut days: Vec<NaiveDate> = reg.d.iter().flatten().copied().collect();
+    let mut days: Vec<NaiveDate> = vec![];
+    if let Some(s) = span(&reg.d) {
+        // a slip of the finger (2062 for 2026) is not the latest date
+        days.extend((0..reg.n()).filter(|l| !s.odd[*l]).filter_map(|l| reg.d[l]));
+    }
     days.sort();
-    // a slip of the finger (2062 for 2026) is not the latest date
-    let edge = days.len() / 200;
-    let last = days.len().checked_sub(edge + 1).map(|i| days[i]);
-    days.retain(|d| last.is_some_and(|l| *d <= l + chrono::Days::new(45)));
     days.dedup();
     let cut = (days.len() >= 2).then(|| days[days.len() - days.len().div_ceil(4)]);
     (Some(reg.f[day].heading.clone()), cut)
@@ -213,14 +233,11 @@ pub fn aside(reg: &mut Reg, r: &Report) -> Vec<bool> {
         .as_ref()
         .and_then(|h| reg.f.iter().position(|f| f.heading == *h));
     reg.set_day(day);
-    let mut last = None;
+    // a line without a date, or with an odd one, goes with the one above it
+    let near = span(&reg.d).map_or(vec![None; reg.n()], |s| s.near);
     (0..reg.n())
         .map(|i| match r.cut {
-            // a line without a date goes with the one above it
-            Some(cut) => {
-                last = reg.d[i].or(last);
-                last.is_none_or(|d| d >= cut)
-            }
+            Some(cut) => near[i].is_none_or(|d| d >= cut),
             None => i % 4 == 3,
         })
         .collect()

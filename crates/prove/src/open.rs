@@ -1,5 +1,6 @@
 //! Makes the work folder: everything the analyst may see, as plain text, without the dates kept aside.
 use crate::ask::{mask_of, save_mask, short};
+use crate::join::{groups, together};
 use crate::mask::{amounts, Mask};
 use crate::values::{of_field, read, Values};
 use crate::work::{aside, random, regions, split, Private, Report, Work};
@@ -62,9 +63,9 @@ fn names(regions: &[Region]) -> Vec<String> {
 }
 
 pub fn open(a: &[String]) -> Res<()> {
-    let a = Args::new(a, &["mask", "scale", "no-find"])?;
+    let a = Args::new(a, &["mask", "scale", "no-find", "apart"])?;
     a.only(&[
-        "db", "books", "work", "mask", "scale", "show", "hide", "no-find",
+        "db", "books", "work", "mask", "scale", "show", "hide", "no-find", "apart",
     ])?;
     let need = |n: &str| {
         a.get(n)
@@ -96,14 +97,28 @@ pub fn open(a: &[String]) -> Res<()> {
     if raws.is_empty() {
         return Err("no lists were found in these workbooks".into());
     }
+    let mut more: Vec<Vec<String>> = vec![vec![]; raws.len()];
+    if !a.has("apart") {
+        let groups = groups(&raws);
+        more = groups
+            .iter()
+            .map(|g| g[1..].iter().map(|i| raws[*i].id.clone()).collect())
+            .collect();
+        raws = groups
+            .iter()
+            .map(|g| together(&g.iter().map(|i| &raws[*i]).collect::<Vec<_>>()))
+            .collect();
+    }
     let reports: Vec<Report> = names(&raws)
         .into_iter()
         .zip(&raws)
-        .map(|(name, raw)| {
+        .zip(more)
+        .map(|((name, raw), more)| {
             let (day, cut) = split(&Reg::new(raw));
             Report {
                 name,
                 region: raw.id.clone(),
+                more,
                 day,
                 cut,
             }
@@ -566,7 +581,17 @@ fn draft(
         .iter()
         .map(|i| q(&reg.f[*i].heading))
         .collect();
-    let mut t = format!("key = [{}]\n", key.join(", "));
+    let mut t = String::new();
+    if !r.more.is_empty() {
+        t += &format!(
+            "# One definition for {} lists of the workbooks: the same headings, other dates.\n",
+            r.more.len() + 1
+        );
+        for id in std::iter::once(&r.region).chain(&r.more) {
+            t += &format!("#   {}\n", q(&id.replace(['\n', '\r'], " ")));
+        }
+    }
+    t += &format!("key = [{}]\n", key.join(", "));
     if let Some(d) = r.day.as_ref().filter(|_| select.is_some()) {
         t += &format!(
             "# result column with the report date\nday = {}\n",

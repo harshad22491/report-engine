@@ -7,9 +7,13 @@
 pub mod alarm;
 pub mod ask;
 pub mod def;
+pub mod join;
+pub mod look;
 pub mod mask;
 pub mod open;
 pub mod prove;
+pub mod span;
+pub mod ties;
 pub mod values;
 pub mod work;
 
@@ -18,13 +22,14 @@ pub(crate) fn text<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-const HELP: &str = "\
+/// The commands of this crate, one per line.
+pub const HELP: &str = "\
 engine setup                                   what to type to set a company up with an AI analyst
-engine open --db PLACE --books DIR --work DIR  make the work folder  [--mask] [--scale] [--show T.C] [--hide T.C] [--no-find]
+engine open --db PLACE --books DIR --work DIR  make the work folder  [--mask] [--scale] [--show T.C] [--hide T.C] [--no-find] [--apart]
 engine ask \"SELECT ...\"                        one guarded SELECT  [--rows 40] [--from D --to D]
 engine where VALUE...                          columns of the database that hold these values
 engine where --heading \"H\" --report R          columns that hold what staff wrote under a heading
-engine prove [REPORT...]                       check reports/<name>.toml + .sql against the workbooks  [--out FILE]
+engine prove [REPORT...]                       check reports/<name>.toml + .sql against the workbooks  [--out FILE] [--examples N|all]
 ask, where and prove run inside the work folder, or take --work DIR.";
 
 /// Runs the subcommands of this crate; `None` when the first word is not one of them.
