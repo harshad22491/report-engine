@@ -60,7 +60,7 @@ pub fn hits(db: &Db, reg: &Reg) -> Hits {
                 {
                     continue;
                 }
-                let ix = db.index(t, c);
+                let ix = db.head(t, c);
                 let need = w.len() as f32 * 0.4;
                 let mut hit = 0;
                 for (i, k) in w.iter().enumerate() {
@@ -198,12 +198,12 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
     let mut attrs: Vec<Attr> = vec![];
     for (i, node) in frame.nodes.iter().enumerate() {
         for (f, c, share) in &hits[node.table] {
-            let keys = &db.col(node.table, *c).keys;
+            let keys = &db.col(node.table, *c);
             let (mut p, mut m) = (0f32, 0f32);
             for r in frame.rows[i].iter().step_by(step) {
                 m += 1.0;
                 if *r != NONE {
-                    p += freq[*f].get(&keys[*r as usize]).unwrap_or(&0.0);
+                    p += freq[*f].get(&keys.key(*r as usize)).unwrap_or(&0.0);
                 }
             }
             let p = (p / m).max(0.5 / m).max(1e-5);
@@ -221,10 +221,16 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
         return None;
     }
     let keys_of = |a: &Attr| -> Vec<Key> {
-        let k = &db.col(frame.nodes[a.node].table, a.col).keys;
+        let k = db.col(frame.nodes[a.node].table, a.col);
         frame.rows[a.node]
             .iter()
-            .map(|r| if *r == NONE { BLANK } else { k[*r as usize] })
+            .map(|r| {
+                if *r == NONE {
+                    BLANK
+                } else {
+                    k.key(*r as usize)
+                }
+            })
             .collect()
     };
     let probes = |list: &[Attr], most: usize| -> Vec<(usize, Index)> {

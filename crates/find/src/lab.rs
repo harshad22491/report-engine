@@ -64,6 +64,7 @@ pub fn better(best: &mut Option<Cand>, c: Cand) -> bool {
 }
 
 /// What is asked of a computed column: the values of one field on the anchored lines.
+#[derive(Clone)]
 pub struct Goal<'r> {
     pub f: usize,
     pub fld: &'r Fld,
@@ -318,6 +319,7 @@ impl<'a, 'd> Lab<'a, 'd> {
             }
             Kids {
                 start,
+                out: vec![],
                 frame: k.frame.pick(&rows),
             }
         });
@@ -351,7 +353,7 @@ impl<'a, 'd> Lab<'a, 'd> {
             let node = &frame.nodes[i];
             let col_ = self.db.col(node.table, c);
             let mut out: Vec<(usize, Cand)> = vec![];
-            if col_.blanks == col_.keys.len() {
+            if col_.blanks == col_.len() {
                 return out;
             }
             for (gi, g) in goals.iter().enumerate() {

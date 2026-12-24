@@ -63,9 +63,9 @@ pub fn alike(a: &str, b: &str) -> f32 {
 
 /// Share of the values of `a` that are found in `b`, on a sample.
 fn inside(db: &Db, a: (usize, usize), b: (usize, usize), most: usize) -> f64 {
-    let (ia, ib) = (db.index(a.0, a.1), db.index(b.0, b.1));
+    let (ia, ib) = (db.head(a.0, a.1), db.head(b.0, b.1));
     let (mut n, mut hit) = (0, 0);
-    for (k, _) in ia.groups().take(most) {
+    for &k in ia.keys.iter().take(most) {
         n += 1;
         hit += ib.has(k) as usize;
         if n >= 12 && hit * 2 < n {
@@ -77,8 +77,8 @@ fn inside(db: &Db, a: (usize, usize), b: (usize, usize), most: usize) -> f64 {
 
 fn compatible(db: &Db, a: (usize, usize), b: (usize, usize)) -> bool {
     let (x, y) = (db.col(a.0, a.1), db.col(b.0, b.1));
-    x.blanks < x.keys.len()
-        && y.blanks < y.keys.len()
+    x.blanks < x.len()
+        && y.blanks < y.len()
         && x.date == y.date
         && !(x.numeric && !x.whole)
         && !(x.numeric && y.numeric && (x.max > y.max || x.min < y.min) && {
@@ -158,7 +158,7 @@ fn search(db: &Db, t: usize, into: Option<usize>) -> Vec<Link> {
                     o = db
                         .index(p, c)
                         .groups()
-                        .map(|(_, r)| (Src::Const(db.cells(p, c)[r[0] as usize].clone()), 4.0))
+                        .map(|(_, r)| (Src::Const(db.cell(p, c, r[0] as usize).clone()), 4.0))
                         .collect();
                 }
                 choice.push(o);
@@ -226,7 +226,7 @@ fn combos(
         if !twice && !ours.is_empty() {
             let part = |i: usize| {
                 joint(on.iter().map(|x| match &x.1 {
-                    Src::Col(a) => db.col(t, *a).keys[i],
+                    Src::Col(a) => db.col(t, *a).key(i),
                     Src::Const(v) => key(v),
                 }))
             };
@@ -284,22 +284,22 @@ fn lists(db: &Db, t: usize, p: usize, u: &[usize], from: &[usize], per: &mut [Ve
             if t == p || !compatible(db, (t, a), (p, code)) {
                 continue;
             }
-            let ia = db.index(t, a);
+            let ia = db.head(t, a);
             if inside(db, (t, a), (p, code), 40) < 0.9 {
                 continue;
             }
             for (v, rows) in db.index(p, kind).groups() {
                 let (mut n, mut hit) = (0, 0);
-                for (k, _) in ia.groups().take(60) {
+                for &k in ia.keys.iter().take(60) {
                     n += 1;
                     hit += ix.has(joint([v, k].into_iter())) as usize;
                 }
                 if hit * 10 < n * 9 || rows.len() < 2 && n > 1 {
                     continue;
                 }
-                let cover = (rows.len() as f32 / ia.distinct as f32).max(1.0).log2();
-                let what = &db.cells(p, kind)[rows[0] as usize];
-                let name = alike(db.name(t, a), &show(what))
+                let cover = (rows.len() as f32 / ia.keys.len() as f32).max(1.0).log2();
+                let what = db.cell(p, kind, rows[0] as usize);
+                let name = alike(db.name(t, a), &show(&what))
                     .max(alike(db.name(t, a), db.name(p, code)) * 0.7);
                 let cost = 2.0
                     + cover.min(8.0) * if tcol.numeric { 1.0 } else { 0.5 }

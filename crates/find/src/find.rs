@@ -13,6 +13,10 @@ use crate::scope::*;
 use crate::solve::*;
 use model::*;
 
+macro_rules! say {
+    ($o:expr, $($x:tt)*) => { if $o.verbose { eprintln!($($x)*) } };
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Opts {
     /// Print what is tried (to tune the finder, never in the product).
@@ -21,13 +25,20 @@ pub struct Opts {
 pub type Progress<'p> = &'p (dyn Fn(&str, f32) + Sync);
 
 pub fn find(db: &Database, regions: &[Region], opts: &Opts, progress: Progress) -> Vec<Finding> {
+    find_in(&Store::of(db), regions, opts, progress)
+}
+/// The same for tables that were packed one by one: a large copy never has to be in memory as a whole.
+pub fn find_in(db: &Store, regions: &[Region], opts: &Opts, progress: Progress) -> Vec<Finding> {
+    say!(opts, "tables packed in {} MB", db.bytes() >> 20);
     let db = Db::new(db);
     regions
         .iter()
         .enumerate()
         .map(|(i, r)| {
             progress(&r.id, i as f32 / regions.len() as f32);
-            region(&db, r, opts)
+            let f = region(&db, r, opts);
+            db.tidy();
+            f
         })
         .collect()
 }
@@ -37,10 +48,6 @@ struct Answer<'a, 'd> {
     /// Best rule per field, worked out on the shape's lines.
     best: Vec<Option<Cand>>,
     total: f32,
-}
-
-macro_rules! say {
-    ($o:expr, $($x:tt)*) => { if $o.verbose { eprintln!($($x)*) } };
 }
 
 pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
@@ -531,10 +538,12 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
     };
     // which rows a report has comes first: figures beside the wrong rows prove nothing
     let f1 = 2.0 * a.shape.found as f64 / (a.shape.found + a.shape.extra + n) as f64;
-    let rows_known = a.shape.sure || f1 >= 0.8;
+    // rows picked by hand from a table that has them all are known too, though no rule picks them
+    let one_each = !a.shape.daily && !a.shape.group && a.shape.found * 100 >= n * 95;
+    let rows_known = a.shape.sure || f1 >= 0.8 || one_each;
     let mut rules: Vec<Expr> = vec![];
     let mut shown: Vec<(usize, Expr, f64)> = vec![];
-    if let Some(d) = reg.day.filter(|_| a.shape.group) {
+    if let Some(d) = reg.day.filter(|_| a.shape.group || a.shape.daily) {
         // the lines were found by it
         if let Some(c) = &mut a.best[d] {
             c.expr = Expr::ReportDate;

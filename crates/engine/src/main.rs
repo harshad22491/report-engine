@@ -1,20 +1,84 @@
 //! engine inspect --db X
-//! engine find  --db X --books DIR --out result.json [-v]
+//! engine find  --db X --books DIR --out result.json [--rows N] [-v]
+//!              --rows: read at most N rows of each table; every table cut short is named in a warning
 //! engine run   --result result.json --db X --report R --from 2026-10-01 --to 2026-10-31
+//! engine run   --result result.json --db X --report R --keys lines.json --to 2026-10-31
+//!              for reports whose rows people choose: lines.json is a list of {heading: typed value}, the
+//!              engine finds each line's row by them and fills the other columns
 //! engine score COMPANY_DIR [-v] [--report WORDS]
 //! engine setup|open|ask|where|prove: set up with an analyst, see crates/prove
 mod run;
 mod score;
 use chrono::NaiveDate;
 use model::*;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 type Res<T> = Result<T, String>;
 
-pub fn load_db(place: &str) -> Res<Database> {
+/// Reads tables of a copy one after another, the largest first, and hands each on. `only`: just these tables,
+/// and of large ones just these columns.
+fn each_table(
+    place: &str,
+    only: Option<&(BTreeSet<String>, BTreeSet<String>)>,
+    most: usize,
+    take: &mut dyn FnMut(Table),
+) -> Res<(Vec<String>, Vec<Link>)> {
     let mut s = source::open(place).map_err(|e| e.to_string())?;
-    s.load_all(&source::Limits::default())
-        .map_err(|e| e.to_string())
+    let limits = source::Limits {
+        rows: most,
+        bytes: 6 << 30,
+        seconds: 1200,
+        ..Default::default()
+    };
+    *s.limits() = limits;
+    let cat = s.catalog().map_err(|e| e.to_string())?;
+    let mut t: Vec<&source::TableInfo> = cat
+        .tables
+        .iter()
+        .filter(|t| !t.view && only.is_none_or(|o| o.0.contains(&t.name)))
+        .collect();
+    let names = t.iter().map(|t| t.name.clone()).collect();
+    t.sort_by_key(|t| std::cmp::Reverse(t.rows.unwrap_or(0) * t.columns.len() as u64));
+    for t in t {
+        let mut what = source::Read::all(&t.name);
+        if let Some((_, columns)) = only.filter(|_| t.rows.is_none_or(|r| r > 50_000)) {
+            let c = t.columns.iter().map(|c| c.name.clone());
+            what.columns = c.filter(|c| columns.contains(c)).collect();
+        }
+        let r = s.read(&what).map_err(|e| e.to_string())?;
+        if let Some(why) = r.cut {
+            eprintln!(
+                "WARNING: table {} was cut at the limit of {why}: only its first {} rows are here, so totals \
+                 and rows of this table can be wrong or missing.",
+                t.name, r.table.rows
+            );
+        }
+        take(r.table);
+    }
+    Ok((names, cat.links))
+}
+/// Rows read of one table at most, unless `--rows` says otherwise.
+const MOST: usize = 20_000_000;
+fn sorted<T>(names: &[String], tables: &mut [T], name: impl Fn(&T) -> &str) {
+    tables.sort_by_key(|t| names.iter().position(|n| n == name(t)));
+}
+pub fn load_db(place: &str, only: Option<&(BTreeSet<String>, BTreeSet<String>)>) -> Res<Database> {
+    let mut tables = vec![];
+    let (names, declared_links) = each_table(place, only, MOST, &mut |t| tables.push(t))?;
+    sorted(&names, &mut tables, |t| &t.name);
+    Ok(Database {
+        tables,
+        declared_links,
+    })
+}
+/// The same, packed as it comes.
+pub fn load_store(place: &str, most: Option<usize>) -> Res<find::Store> {
+    let mut store = find::Store::default();
+    let (names, links) = each_table(place, None, most.unwrap_or(MOST), &mut |t| store.add(t))?;
+    sorted(&names, &mut store.tables, |t| &t.name);
+    store.declared_links = links;
+    Ok(store)
 }
 pub fn load_books(dir: &str) -> Res<Vec<Region>> {
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -72,7 +136,7 @@ fn go(a: &[String]) -> Res<()> {
     }
     match a.first().map(|s| s.as_str()) {
         Some("inspect") => {
-            for t in load_db(&need(a, "--db")?)?.tables {
+            for t in load_db(&need(a, "--db")?, None)?.tables {
                 println!(
                     "{} ({} rows): {}",
                     t.name,
@@ -86,10 +150,11 @@ fn go(a: &[String]) -> Res<()> {
             }
         }
         Some("find") => {
-            let db = load_db(&need(a, "--db")?)?;
+            let most = arg(a, "--rows").map(|n| n.parse().map_err(|_| format!("{n} is no number")));
+            let db = load_store(&need(a, "--db")?, most.transpose()?)?;
             let regions = load_books(&need(a, "--books")?)?;
             let tell = |s: &str, p: f32| eprintln!("{:>3.0}% {s}", p * 100.0);
-            let f = find::find(&db, &regions, &find::Opts { verbose }, &tell);
+            let f = find::find_in(&db, &regions, &find::Opts { verbose }, &tell);
             for f in &f {
                 println!(
                     "\n{}  ({} of {} rows found, {} extra)",
@@ -128,7 +193,21 @@ fn go(a: &[String]) -> Res<()> {
                         .find(|f| f.region.to_lowercase().contains(&r.to_lowercase()))
                 })
                 .ok_or(format!("no report {r}"))?;
-            let db = load_db(&need(a, "--db")?)?;
+            let db = load_db(&need(a, "--db")?, Some(&run::needs(f)))?;
+            if let Some(k) = arg(a, "--keys") {
+                let lines: Vec<run::Typed> =
+                    serde_json::from_slice(&std::fs::read(&k).map_err(|e| format!("{k}: {e}"))?)
+                        .map_err(|e| format!("{k}: {e}"))?;
+                let to = arg(a, "--to").or(arg(a, "--from"));
+                let to =
+                    day(&to.ok_or("--to is missing: the report date of lines that give none")?)?;
+                let rows = run::chosen(&db, f, &lines, to)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             let period = Period {
                 from: day(&need(a, "--from")?)?,
                 to: day(&need(a, "--to")?)?,

@@ -22,12 +22,13 @@ struct Lines<'k> {
 }
 impl<'k> Lines<'k> {
     fn new(k: &'k KidSet, g: &Goal, at: &[usize]) -> Option<Lines<'k>> {
+        let at: Vec<usize> = at.iter().copied().filter(|l| k.kids.has(*l)).collect();
         let y: Vec<f64> = at.iter().map(|l| number(&g.y[*l]).unwrap_or(0.0)).collect();
         let filled = y.iter().filter(|v| **v != 0.0).count();
         let tol = 0.5 / pow10(g.fld.dec) * 1.0001;
         (filled >= 5).then(|| Lines {
             k,
-            at: at.to_vec(),
+            at,
             filled,
             y,
             tol,
@@ -68,7 +69,7 @@ pub fn long(db: &Db, fr: &Frame) -> Vec<Long> {
             if x.date
                 || x.numeric && !x.whole
                 || !(8..=20_000).contains(&d)
-                || d * 10 > x.keys.len() * 9 && node.depth == 0
+                || d * 10 > x.len() * 9 && node.depth == 0
             {
                 continue;
             }
@@ -77,7 +78,7 @@ pub fn long(db: &Db, fr: &Frame) -> Vec<Long> {
             let ids: Vec<u32> = (0..fr.n)
                 .map(|j| {
                     let v = fr.value(db, i, c, j);
-                    *seen.entry(key(v)).or_insert_with(|| {
+                    *seen.entry(key(&v)).or_insert_with(|| {
                         values.push(v.clone());
                         values.len() as u32 - 1
                     })
@@ -628,7 +629,7 @@ pub fn joined(db: &Db, k: &KidSet, g: &Goal, at: &[usize]) -> Vec<Way> {
                     .kids
                     .of(i)
                     .filter(|j| k.ok[*j] && on(*j) && fr.rows[ni][*j] != NONE)
-                    .map(|j| x.keys[fr.rows[ni][j] as usize])
+                    .map(|j| x.key(fr.rows[ni][j] as usize))
                     .filter(|k| *k != BLANK)
                     .collect();
                 v.sort_unstable();

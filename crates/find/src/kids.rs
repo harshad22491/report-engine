@@ -61,7 +61,7 @@ pub fn cats(db: &Db, frame: &Frame, root: usize, dear: f32) -> Vec<Cat> {
             for j in 0..frame.n {
                 let k = match frame.rows[i][j] {
                     NONE => BLANK,
-                    r => col_.keys[r as usize],
+                    r => col_.key(r as usize),
                 };
                 blank |= k == BLANK;
                 let next = seen.len();
@@ -164,7 +164,7 @@ fn signs(db: &Db, fr: &Frame) -> Vec<Cat> {
     let mut out = vec![];
     for c in (0..db.width(t)).filter(|c| db.col(t, *c).numeric && !db.col(t, *c).code) {
         let x: Vec<f64> = (0..fr.n)
-            .map(|j| number(fr.value(db, 0, c, j)).unwrap_or(f64::NAN))
+            .map(|j| number(&fr.value(db, 0, c, j)).unwrap_or(f64::NAN))
             .collect();
         let below = x.iter().filter(|x| **x < 0.0).count();
         if below * 50 < x.len() || below * 50 > x.len() * 49 {
@@ -303,7 +303,7 @@ impl KidSet {
                     continue;
                 }
                 let v: Vec<f64> = (0..fr.n)
-                    .map(|j| number(fr.value(db, i, c, j)).unwrap_or(f64::NAN))
+                    .map(|j| number(&fr.value(db, i, c, j)).unwrap_or(f64::NAN))
                     .collect();
                 out.push(Measure {
                     expr: col(&node.alias, db.name(node.table, c)),
@@ -345,7 +345,7 @@ impl KidSet {
                     }
                     let cells: Vec<f64> = k.frame.rows[0]
                         .iter()
-                        .map(|r| number(&db.cells(l.from, c)[*r as usize]).unwrap_or(0.0))
+                        .map(|r| number(&db.cell(l.from, c, *r as usize)).unwrap_or(0.0))
                         .collect();
                     let v: Vec<f64> = (0..fr.n)
                         .map(|i| {
@@ -474,7 +474,7 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                     let mut own = vec![];
                     for c in 0..db.width(l.from) {
                         let k = db.col(l.from, c);
-                        if k.date && k.blanks * 2 <= k.keys.len() {
+                        if k.date && k.blanks * 2 <= k.len() {
                             own.push(call(
                                 Func::DateOnly,
                                 vec![col(&up.alias, db.name(l.from, c))],
@@ -589,7 +589,7 @@ fn rename_pred(p: &mut Pred, name: &dyn Fn(&str) -> String) {
 fn dates_of(db: &Db, t: usize) -> Vec<(Expr, Vec<Join>, f32)> {
     let good = |t: usize, c: &usize| {
         let k = db.col(t, *c);
-        k.date && k.blanks * 2 <= k.keys.len()
+        k.date && k.blanks * 2 <= k.len()
     };
     let mut out: Vec<(Expr, Vec<Join>, f32)> = (0..db.width(t))
         .filter(|c| good(t, c))
@@ -670,18 +670,26 @@ fn windows(
 }
 type Plan = (Over, Pred, f32);
 fn build(db: &Db, scope: &Scope, plan: &[Plan]) -> Vec<KidSet> {
-    par(plan.len(), |i| {
-        let (over, base, cost) = &plan[i];
-        let mut k = scope.kids(db, over, &[], base)?;
-        if k.frame.n == 0 || k.frame.n > 400_000 {
-            return None;
+    // a row looked at costs some hundred bytes with its lookups and sums: the nearest tables get the most
+    let mut left: usize = 1_500_000;
+    let mut out: Vec<KidSet> = vec![];
+    for part in plan.chunks(8) {
+        let most = (left / 5).clamp(12_000, 300_000);
+        let sets = par(part.len(), |i| {
+            let (over, base, cost) = &part[i];
+            let mut k = scope.some_kids(db, over, base, most)?;
+            if k.frame.n == 0 {
+                return None;
+            }
+            widen(db, &mut k.frame, 2, 14, 11.0);
+            Some(KidSet::new(db, Some(over.clone()), k, base.clone(), *cost))
+        });
+        for s in sets.into_iter().flatten() {
+            left = left.saturating_sub(s.kids.frame.n);
+            out.push(s);
         }
-        widen(db, &mut k.frame, 2, 14, 11.0);
-        Some(KidSet::new(db, Some(over.clone()), k, base.clone(), *cost))
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    }
+    out
 }
 /// The report's own table from the start, or from the first of the month, up to the report date: all of it,
 /// or the rows that share a person, an item, a place with the line.
@@ -729,11 +737,11 @@ pub fn running(db: &Db, scope: &Scope, rule: &RowRule) -> Vec<KidSet> {
     let day = |op| cmp_pred(date.clone(), op, Expr::ReportDate);
     // columns every row of a line shares
     let same = |c: usize| {
-        let k = &db.col(t, c).keys;
+        let k = db.col(t, c);
         scope.group.as_ref().is_none_or(|g| {
             let r = &g.frame.rows[0];
             (0..scope.frame.n).all(|i| {
-                let mut x = g.of(i).map(|j| k[r[j] as usize]);
+                let mut x = g.of(i).map(|j| k.key(r[j] as usize));
                 x.next().is_none_or(|a| x.all(|b| a == b))
             })
         })
@@ -781,6 +789,9 @@ pub fn totals(db: &Db, k: &KidSet, lines: usize) -> Vec<(Expr, f32, Vec<f64>)> {
         .map(|m| {
             let v = (0..lines)
                 .map(|i| {
+                    if !k.kids.has(i) {
+                        return f64::NAN;
+                    }
                     let r = k.kids.of(i).filter(|j| k.ok[*j] && !m.v[*j].is_nan());
                     r.map(|j| m.v[j]).sum()
                 })
@@ -1013,6 +1024,10 @@ pub fn numbers(
             if g.fld.is != Is::Number {
                 continue;
             }
+            let at: Vec<usize> = at.iter().copied().filter(|l| k.kids.has(*l)).collect();
+            if at.len() < 5 {
+                continue;
+            }
             let y: Vec<f64> = at
                 .iter()
                 .map(|l| number(&g.y[lines[*l]]).unwrap_or(0.0))
@@ -1026,7 +1041,7 @@ pub fn numbers(
                 if sum_with_filter(k, &fa, &fy, g.fld.dec, m, &[]).is_none() {
                     continue;
                 }
-                if let Some(f) = sum_with_filter(k, at, &y, g.fld.dec, m, &[]) {
+                if let Some(f) = sum_with_filter(k, &at, &y, g.fld.dec, m, &[]) {
                     let e = k.agg(
                         f.f,
                         f.of.clone(),
@@ -1086,7 +1101,7 @@ pub fn numbers(
                         if !lab.db.keylike(node.table, c) {
                             continue;
                         }
-                        let keys = &lab.db.col(node.table, c).keys;
+                        let keys = lab.db.col(node.table, c);
                         let hit = fa
                             .iter()
                             .zip(&fy)
@@ -1097,7 +1112,7 @@ pub fn numbers(
                                     .filter(|j| k.ok[*j])
                                     .map(|j| k.kids.frame.rows[i][j])
                                     .filter(|r| *r != NONE)
-                                    .map(|r| keys[r as usize])
+                                    .map(|r| keys.key(r as usize))
                                     .filter(|k| *k != BLANK)
                                     .collect();
                                 s.len() as f64 == **y
@@ -1156,7 +1171,7 @@ pub struct Pick {
 pub fn picks(db: &Db, sets: &[KidSet], filtered: bool) -> Vec<Pick> {
     let mut out = vec![];
     for (si, k) in sets.iter().enumerate() {
-        if k.over.is_none() {
+        if k.over.is_none() || !k.kids.out.is_empty() {
             continue;
         }
         let n = k.kids.start.len() - 1;
@@ -1171,7 +1186,7 @@ pub fn picks(db: &Db, sets: &[KidSet], filtered: bool) -> Vec<Pick> {
             let mut o: Vec<(f32, usize)> = (0..db.width(t))
                 .filter_map(|c| {
                     let x = db.col(t, c);
-                    if !(x.date || x.numeric && x.whole) || x.blanks * 5 > x.keys.len() {
+                    if !(x.date || x.numeric && x.whole) || x.blanks * 5 > x.len() {
                         return None;
                     }
                     let (mut ties, mut pairs) = (0, 0);
@@ -1179,7 +1194,7 @@ pub fn picks(db: &Db, sets: &[KidSet], filtered: bool) -> Vec<Pick> {
                         let r = k.kids.of(i);
                         for j in r.clone().skip(1).take(6) {
                             pairs += 1;
-                            ties += (cmp(fr.value(db, 0, c, j), fr.value(db, 0, c, j - 1))
+                            ties += (cmp(&fr.value(db, 0, c, j), &fr.value(db, 0, c, j - 1))
                                 == std::cmp::Ordering::Equal)
                                 as usize;
                         }
@@ -1220,7 +1235,7 @@ pub fn picks(db: &Db, sets: &[KidSet], filtered: bool) -> Vec<Pick> {
                         match c {
                             None => it.last(),
                             Some(c) => it.reduce(|a, b| {
-                                let o = cmp(fr.value(db, 0, *c, a), fr.value(db, 0, *c, b));
+                                let o = cmp(&fr.value(db, 0, *c, a), &fr.value(db, 0, *c, b));
                                 // among equals the first stored comes first
                                 match (o, last) {
                                     (std::cmp::Ordering::Greater, false)

@@ -203,13 +203,13 @@ fn dated_rows(s: &mut Shape, a: &Anchor) {
                     } else {
                         all.follow(db, 0, node.link.as_ref().unwrap())
                     };
-                    let cells = db.cells(node.table, c);
+                    let cells = db.col(node.table, c);
                     let (mut rows, mut d) = (vec![], vec![]);
                     for r in 0..n {
                         if all.rows[at][r] == NONE {
                             continue;
                         }
-                        let Some(x) = cells[all.rows[at][r] as usize].as_date() else {
+                        let Some(x) = cells.cell(all.rows[at][r] as usize).as_date() else {
                             continue;
                         };
                         if let Some(rd) = report_day(&w, x, &off) {
@@ -388,7 +388,9 @@ fn key_values(db: &Db, reg: &Reg, a: &Anchor, r: u32) -> Vec<Value> {
     for t in &a.attrs {
         let row = a.frame.rows[t.node][r as usize];
         if row != NONE {
-            v[t.f] = db.cells(a.frame.nodes[t.node].table, t.col)[row as usize].clone();
+            v[t.f] = db
+                .cell(a.frame.nodes[t.node].table, t.col, row as usize)
+                .clone();
         }
     }
     v
@@ -514,7 +516,7 @@ fn by_name(frame: &Frame, db: &Db, good: &[bool], days: usize) -> Option<(Pred, 
         if k.date || k.blanks > 0 || k.numeric && !k.whole || db.distinct(t, c) < db.rows(t) {
             continue;
         }
-        let word = matches!(db.cells(t, c).first(), Some(Value::Text(_)));
+        let word = matches!(db.cell(t, c, 0), Value::Text(_));
         if best.is_none_or(|b| (word as usize) > b.1) {
             best = Some((c, word as usize));
         }
@@ -542,7 +544,7 @@ fn by_name(frame: &Frame, db: &Db, good: &[bool], days: usize) -> Option<(Pred, 
     }
     let values = few
         .iter()
-        .map(|r| db.cells(t, c)[*r as usize].clone())
+        .map(|r| db.cell(t, c, *r as usize).clone())
         .collect();
     let of = Box::new(col("row", db.name(t, c)));
     Some((Pred::In { of, values }, hit, extra))
@@ -619,9 +621,9 @@ pub fn plans(db: &Db, reg: &Reg, anchors: &[Anchor], whole: bool) -> Vec<Plan> {
                 };
                 for w in ws {
                     // share of the workbook's dates on which this table has rows
-                    let cells = db.cells(node.table, c);
+                    let cells = db.col(node.table, c);
                     let have: BTreeSet<NaiveDate> = cells
-                        .iter()
+                        .values()
                         .filter_map(|v| report_day(w, v.as_date()?, &off))
                         .collect();
                     let share = covered.iter().filter(|d| have.contains(d)).count() as f64
@@ -720,12 +722,13 @@ pub fn grouped<'a, 'd>(
     let mut probe = Frame::new("row", p.table, vec![0], vec![None]);
     wide(db, &mut probe);
     let at = follow_like(db, &mut frame, &probe, p.node);
-    let cells = db.cells(frame.nodes[at].table, p.col);
+    let cells = db.col(frame.nodes[at].table, p.col);
     let mut rows = vec![];
     let mut days = vec![];
     for r in 0..n {
         if frame.rows[at][r] != NONE {
-            if let Some(d) = cells[frame.rows[at][r] as usize]
+            if let Some(d) = cells
+                .cell(frame.rows[at][r] as usize)
                 .as_date()
                 .and_then(|x| report_day(&p.window, x, &off))
                 .filter(|d| covered.contains(d))
@@ -797,6 +800,7 @@ pub fn grouped<'a, 'd>(
     let kids = Kids {
         frame: frame.pick(&at),
         start: start.clone(),
+        out: vec![],
     };
     let first: Vec<usize> = (0..line.len()).map(|i| start[i] as usize).collect();
     let mut top = kids.frame.pick(&first);

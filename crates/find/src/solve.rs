@@ -93,7 +93,7 @@ impl<'a, 'd> Bench<'a, 'd> {
             }
             for c in 0..db.width(node.table) {
                 let k = db.col(node.table, c);
-                if k.blanks == k.keys.len() || k.min == k.max && k.numeric {
+                if k.blanks == k.len() || k.min == k.max && k.numeric {
                     continue;
                 }
                 let v: Vec<Value> = (0..fr.n).map(|j| fr.value(db, i, c, j).clone()).collect();
@@ -163,6 +163,9 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .map(|m| {
                     let v = (0..fr.n)
                         .map(|l| {
+                            if !k.kids.has(l) {
+                                return f64::NAN;
+                            }
                             k.kids
                                 .of(l)
                                 .filter(|j| k.ok[*j] && !m.v[*j].is_nan())
@@ -245,6 +248,124 @@ impl<'a, 'd> Bench<'a, 'd> {
         for c in got {
             better(best, c);
         }
+    }
+
+    fn balance(&self, s: &Goal) -> Vec<(Expr, f32)> {
+        let (db, small) = (self.small.db, &self.small);
+        let train: Vec<usize> = (0..small.line.len())
+            .filter(|i| s.on[*i] && !small.held[*i] && !s.y[*i].is_blank())
+            .collect();
+        if train.len() < 8 {
+            return vec![];
+        }
+        let few: Vec<usize> = train
+            .iter()
+            .copied()
+            .step_by((train.len() / 130).max(1))
+            .collect();
+        // columns that hold amounts, not marks and small counts
+        let amount = |n: &&Num| {
+            let big = n.v.iter().filter(|x| x.abs() > 1.5).count();
+            !n.date && big * 10 >= n.v.len() && !matches!(n.expr, Expr::Agg { .. })
+        };
+        let bases: Vec<&Num> = self.nums.iter().filter(amount).take(8).collect();
+        let sets: Vec<&KidSet> = self
+            .sets
+            .iter()
+            .filter(|k| k.cost < 16.0)
+            .take(24)
+            .collect();
+        let sums: Vec<(Expr, f32, Vec<f64>)> =
+            par(sets.len(), |i| kids::totals(db, sets[i], small.line.len()))
+                .into_iter()
+                .flatten()
+                .collect();
+        if self.timed && std::env::var("FIND_ONLY").is_ok() {
+            for b in &bases {
+                eprintln!("    base {:.1} {:?}", b.cost, b.expr);
+            }
+            for k in &sets {
+                eprintln!(
+                    "    set {:.1} {} {:?}",
+                    k.cost,
+                    k.over.as_ref().map_or("", |o| &o.table),
+                    k.base
+                );
+            }
+        }
+        let tol = 0.5 / 10f64.powi(s.fld.dec as i32) * 1.0001;
+        let mut out: Vec<(f64, Expr, f32)> = vec![];
+        for b in &bases {
+            let zero = Expr::Const(Value::Int(0));
+            let own = if b.v.iter().any(|x| x.is_nan()) {
+                call(Func::Coalesce, vec![b.expr.clone(), zero.clone()])
+            } else {
+                b.expr.clone()
+            };
+            let at = |l: usize| if b.v[l].is_nan() { 0.0 } else { b.v[l] };
+            for sign in [1.0, -1.0] {
+                let mut goal = s.clone();
+                for (l, y) in goal.y.iter_mut().enumerate() {
+                    *y = Value::Num(number(y).unwrap_or(0.0) - sign * at(l));
+                }
+                let left: Vec<f64> = goal.y.iter().map(|y| number(y).unwrap_or(0.0)).collect();
+                let join = |e: Expr| {
+                    if sign > 0.0 {
+                        call(Func::Add, vec![own.clone(), e])
+                    } else {
+                        call(Func::Sub, vec![e, own.clone()])
+                    }
+                };
+                // rows that say something: more was booked than nothing
+                for (e, cost, v) in &sums {
+                    for k in [1.0, -1.0] {
+                        let right = |l: &&usize| (k * v[**l] - left[**l]).abs() <= tol;
+                        let first = few.iter().take(20).filter(right).count();
+                        if first < 5.min(few.len() / 2) {
+                            continue;
+                        }
+                        let told = |l: &&usize| v[**l].abs() > 0.0;
+                        let hit = few.iter().filter(told).filter(right).count();
+                        let n = few.iter().filter(told).count().max(1);
+                        let share = hit as f64 / n as f64;
+                        if hit >= 5 && share > 0.3 {
+                            let e = if k > 0.0 {
+                                join(e.clone())
+                            } else if sign > 0.0 {
+                                call(Func::Sub, vec![own.clone(), e.clone()])
+                            } else {
+                                let both = call(Func::Add, vec![own.clone(), e.clone()]);
+                                call(Func::Sub, vec![zero.clone(), both])
+                            };
+                            out.push((share, e, b.cost + cost + 2.0));
+                        }
+                    }
+                }
+                if out.iter().any(|o| o.0 > 0.9) {
+                    continue;
+                }
+                let ways = par(sets.len().min(12), |i| {
+                    let set = std::slice::from_ref(sets[i]);
+                    let ident: Vec<usize> = (0..small.line.len()).collect();
+                    let g = [(&goal, few.clone())];
+                    let mut o: Vec<weigh::Way> = kids::numbers(small, set, &ident, &g, false)
+                        .into_iter()
+                        .map(|c| (c.1, c.2, c.3))
+                        .collect();
+                    if b.cost < 6.0 && !o.iter().any(|o| o.2 > 0.9) {
+                        let ms = sets[i].some(db, false);
+                        o.extend(weigh::weights(db, sets[i], ms, &goal, &few));
+                    }
+                    o
+                });
+                for (e, cost, share) in ways.into_iter().flatten().filter(|w| w.2 > 0.5) {
+                    let e = call(Func::Coalesce, vec![e, zero.clone()]);
+                    out.push((share, join(e), b.cost + cost + 2.0));
+                }
+            }
+        }
+        out.sort_by(|a, b| (b.0 - b.2 as f64 * 0.003).total_cmp(&(a.0 - a.2 as f64 * 0.003)));
+        out.into_iter().take(8).map(|o| (o.1, o.2)).collect()
     }
 
     /// Totals over the report's own table up to the report date.
@@ -428,6 +549,15 @@ impl<'a, 'd> Bench<'a, 'd> {
         if g.fld.is != Is::Text {
             let c = arith::combine(small, &s, &self.nums, depth == 0);
             partial.extend(c.iter().take(6).cloned());
+            self.judge(&g, c, &mut best);
+            if ok(&best) {
+                return best;
+            }
+        }
+        // 4b. a balance: what a column says, more or less by what was booked since
+        if g.fld.is == Is::Number && depth == 0 && !self.again {
+            let c = self.balance(&s);
+            partial.extend(c.iter().take(4).cloned());
             self.judge(&g, c, &mut best);
             if ok(&best) {
                 return best;
@@ -689,7 +819,7 @@ impl<'a, 'd> Bench<'a, 'd> {
         for (i, node) in fr.nodes.iter().enumerate().filter(|n| n.1.depth <= 1) {
             for c in 0..db.width(node.table) {
                 let x = db.col(node.table, c);
-                if x.date || x.numeric && !x.whole || x.blanks == x.keys.len() {
+                if x.date || x.numeric && !x.whole || x.blanks == x.len() {
                     continue;
                 }
                 let v = (0..fr.n).map(|j| fr.value(db, i, c, j).clone()).collect();

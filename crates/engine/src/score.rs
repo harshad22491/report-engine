@@ -137,7 +137,7 @@ pub fn score(
     )
     .map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
-    let db = crate::load_db(&path("db.sqlite"))?;
+    let store = crate::load_store(&path("db.sqlite"), None)?;
     let mut regions = crate::load_books(&path("books"))?;
     let loaded = start.elapsed().as_secs_f32();
     if let Some(o) = &only {
@@ -149,13 +149,25 @@ pub fn score(
             .collect();
         regions.retain(|r| books.contains(&r.workbook));
     }
-    let findings = find::find(&db, &regions, &find::Opts { verbose }, progress);
+    let findings = find::find_in(&store, &regions, &find::Opts { verbose }, progress);
     let seconds = start.elapsed().as_secs_f32();
+    let (tables, rows) = (
+        store.tables.len(),
+        store.tables.iter().map(|t| t.rows).sum::<usize>(),
+    );
+    drop(store);
+    let mut needs = (BTreeSet::new(), BTreeSet::new());
+    for f in &findings {
+        let n = run::needs(f);
+        needs.0.extend(n.0);
+        needs.1.extend(n.1);
+    }
+    let db = crate::load_db(&path("db.sqlite"), Some(&needs))?;
     let company = dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    println!("# {company}: {} tables, {} rows, {} regions, loaded in {loaded:.1} s, all in {seconds:.1} s", db.tables.len(), db.tables.iter().map(|t| t.rows).sum::<usize>(), regions.len());
+    println!("# {company}: {} tables, {} rows, {} regions, loaded in {loaded:.1} s, all in {seconds:.1} s", tables, rows, regions.len());
     let mut total = Total::default();
     let (mut found_all, mut want_all, mut extra_all) = (0, 0, 0);
     let mut rows_pass = 0;
@@ -215,7 +227,16 @@ pub fn score(
                     .iter()
                     .any(|c| bare(&c.heading) == bare(&f.fields[*i].heading))
             };
-            exact.or_else(near).or_else(|| only().filter(spare))
+            // a name written above a block, or on the tab, has no heading of its own
+            let above = || {
+                r.key.iter().any(|k| bare(k) == bare(h)).then(|| {
+                    let named = |x: &&str| ["Group", "Sheet"].contains(x);
+                    f.fields.iter().position(|x| named(&x.heading.as_str()))
+                })?
+            };
+            exact
+                .or_else(near)
+                .or_else(|| only().or_else(above).filter(spare))
         };
         // the rows of the exam, made by the rule
         let monthly = f
@@ -233,7 +254,12 @@ pub fn score(
             .as_ref()
             .and_then(|r| r.day.as_ref())
             .is_some_and(|d| d.window == Window::UpTo);
-        let dates = if monthly {
+        let by_month = r.key.iter().any(|k| k.to_uppercase().contains("MONTH"));
+        let first = |v: Value| match v.as_date() {
+            Some(d) if by_month => Value::Date(d.with_day(1).unwrap()),
+            _ => v,
+        };
+        let dates = if monthly || by_month {
             None
         } else if open && !want_days.is_empty() {
             Some(want_days.into_iter().collect())
@@ -266,7 +292,7 @@ pub fn score(
                 .zip(&key_at)
                 .map(|(h, at)| {
                     let v = at.map(|i| m.values[i].clone()).filter(|v| !v.is_blank());
-                    v.unwrap_or(
+                    first(v.unwrap_or(
                         if day_field(h)
                             || h.to_uppercase().contains("DATE")
                             || h.to_uppercase().contains("MONTH")
@@ -279,7 +305,7 @@ pub fn score(
                         } else {
                             Value::Null
                         },
-                    )
+                    ))
                 })
                 .collect();
             by_key.entry(key(&k)).or_insert(mi);
@@ -289,7 +315,7 @@ pub fn score(
             let k: Vec<Value> = r
                 .key
                 .iter()
-                .map(|k| e.get(k).map_or(Value::Null, norm))
+                .map(|k| first(e.get(k).map_or(Value::Null, norm)))
                 .collect();
             if let Some(m) = by_key.get(&key(&k)) {
                 pairs.push((ei, *m));

@@ -31,8 +31,14 @@ pub struct Frame {
 pub struct Kids {
     pub start: Vec<u32>,
     pub frame: Frame,
+    /// Lines whose rows were left out, because all of them would be too many to look at.
+    pub out: Vec<bool>,
 }
 impl Kids {
+    /// Whether the rows of this line are here.
+    pub fn has(&self, i: usize) -> bool {
+        self.out.is_empty() || !self.out[i]
+    }
     pub fn of(&self, i: usize) -> std::ops::Range<usize> {
         self.start[i] as usize..self.start[i + 1] as usize
     }
@@ -157,10 +163,10 @@ impl Frame {
         }
         let ix = db.multi_index(l.to, &l.on.iter().map(|x| x.0).collect::<Vec<_>>());
         let base = &self.rows[parent];
-        let parts: Vec<Result<&[Key], Key>> =
+        let parts: Vec<Result<&Col, Key>> =
             l.on.iter()
                 .map(|(_, s)| match s {
-                    Src::Col(a) => Ok(&db.col(l.from, *a).keys[..]),
+                    Src::Col(a) => Ok(db.col(l.from, *a)),
                     Src::Const(v) => Err(key(v)),
                 })
                 .collect();
@@ -171,7 +177,7 @@ impl Frame {
                     return NONE;
                 }
                 let k = joint(parts.iter().map(|p| match p {
-                    Ok(c) => c[*r as usize],
+                    Ok(c) => c.key(*r as usize),
                     Err(k) => *k,
                 }));
                 if k == BLANK {
@@ -247,7 +253,7 @@ impl Frame {
                     .filter(|r| ok.as_ref().is_none_or(|o| o[*r as usize]));
                 it.reduce(|a, b| {
                     for (c, desc) in &rank {
-                        let o = cmp(&db.cells(t, *c)[a as usize], &db.cells(t, *c)[b as usize]);
+                        let o = cmp(&db.cell(t, *c, a as usize), &db.cell(t, *c, b as usize));
                         let o = if *desc { o.reverse() } else { o };
                         if o != Ordering::Equal {
                             return if o == Ordering::Less { a } else { b };
@@ -281,21 +287,26 @@ impl Frame {
         self.rows.push(rows);
         Some(self.nodes.len() - 1)
     }
-    pub fn value<'d>(&self, db: &Db<'d>, node: usize, c: usize, i: usize) -> &'d Value {
-        const N: &Value = &Value::Null;
+    pub fn value(&self, db: &Db, node: usize, c: usize, i: usize) -> Value {
         match self.rows[node][i] {
-            NONE => N,
-            r => &db.cells(self.nodes[node].table, c)[r as usize],
+            NONE => Value::Null,
+            r => db.cell(self.nodes[node].table, c, r as usize),
         }
     }
     pub fn keys(&self, db: &Db, e: &Expr) -> Vec<Key> {
         if let Expr::Col { alias, column } = e {
             if let Some(n) = self.alias(alias) {
                 if let Some(c) = db.find_col(self.nodes[n].table, column) {
-                    let k = &db.col(self.nodes[n].table, c).keys;
+                    let k = db.col(self.nodes[n].table, c);
                     return self.rows[n]
                         .iter()
-                        .map(|r| if *r == NONE { BLANK } else { k[*r as usize] })
+                        .map(|r| {
+                            if *r == NONE {
+                                BLANK
+                            } else {
+                                k.key(*r as usize)
+                            }
+                        })
                         .collect();
                 }
             }
@@ -420,6 +431,56 @@ pub fn pred_aliases(p: &Pred, out: &mut Vec<String>) {
     }
 }
 
+/// The rows of another table each line is tied to: a stretch of a list sorted by key and date.
+struct Tied {
+    t: usize,
+    rows: std::sync::Arc<Keyed>,
+    span: Vec<(usize, usize)>,
+    /// What the ties do not say already.
+    rest: Pred,
+}
+impl Tied {
+    fn many(&self) -> usize {
+        self.span.iter().map(|x| x.1 - x.0).sum()
+    }
+}
+fn of_row(alias: &str, o: &Over) -> bool {
+    alias == "child" || o.joins.iter().any(|j| j.alias == alias)
+}
+/// Every row of a table once, with the lookups of a fold.
+fn whole_table(db: &Db, t: usize, o: &Over) -> Option<Scope> {
+    let all = (0..db.rows(t) as u32).collect();
+    let mut frame = Frame::new("child", t, all, vec![None; db.rows(t)]);
+    for j in &o.joins {
+        frame.add_join(db, j)?;
+    }
+    Some(Scope { frame, group: None })
+}
+/// Whether the report date, or another fold, is part of it.
+fn today(e: &Expr) -> bool {
+    match e {
+        Expr::ReportDate | Expr::Agg { .. } => true,
+        Expr::Col { .. } | Expr::Const(_) => false,
+        Expr::Call { args, .. } => args.iter().any(today),
+        Expr::Case { when, otherwise } => {
+            when.iter().any(|w| today_in(&w.0) || today(&w.1)) || today(otherwise)
+        }
+        Expr::Map { of, otherwise, .. } => {
+            today(of) || otherwise.as_ref().is_some_and(|o| today(o))
+        }
+    }
+}
+fn today_in(p: &Pred) -> bool {
+    match p {
+        Pred::True => false,
+        Pred::All(v) | Pred::Any(v) => v.iter().any(today_in),
+        Pred::Not(p) => today_in(p),
+        Pred::Cmp { left, right, .. } => today(left) || today(right),
+        Pred::In { of, .. } | Pred::StartsWith { of, .. } | Pred::Contains { of, .. } => today(of),
+        Pred::Blank(e) => today(e),
+        Pred::Exists(..) => true,
+    }
+}
 fn days_of(v: &Value) -> Option<i32> {
     use chrono::Datelike;
     v.as_date().map(|d| d.num_days_from_ce())
@@ -482,8 +543,14 @@ impl Scope {
                         Some(k) => k,
                         None => return vec![Value::Null; n],
                     },
-                    Some(o) => match self.kids(db, o, &outer(of, filter, o), filter) {
-                        Some(k) => {
+                    Some(o) => match self.tied(db, o, filter).and_then(|x| {
+                        if let Some(v) = self.swift(db, *f, of, o, &x) {
+                            return Some(Err(v));
+                        }
+                        self.brood(db, o, &outer(of, filter, o), &x, None).map(Ok)
+                    }) {
+                        Some(Err(v)) => return v,
+                        Some(Ok(k)) => {
                             made = k;
                             &made
                         }
@@ -524,9 +591,8 @@ impl Scope {
             }
         }
     }
-    /// The rows of another table that belong to each line.
-    /// `outer`: aliases of the line itself that the fold reads.
-    pub fn kids(&self, db: &Db, o: &Over, outer: &[String], filter: &Pred) -> Option<Kids> {
+    /// What ties the rows of another table to each line: keys, and dates between two bounds.
+    fn tied(&self, db: &Db, o: &Over, filter: &Pred) -> Option<Tied> {
         let t = db.table(&o.table)?;
         let cs: Option<Vec<usize>> = o.on.iter().map(|x| db.find_col(t, &x.0)).collect();
         let cs = cs?;
@@ -538,15 +604,11 @@ impl Scope {
             }
         };
         let mut keys: Vec<Vec<Key>> = o.on.iter().map(|x| keys_of(&x.1)).collect();
-        let mut start = vec![0u32];
-        let (mut rows, mut day): (Vec<u32>, _) = (vec![], vec![]);
         // conditions that tie a row to its line through a lookup, or to its date, choose the rows
         let own = |e: &Expr| {
             let mut a = vec![];
             aliases(e, &mut a);
-            !a.is_empty()
-                && a.iter()
-                    .all(|a| a == "child" || o.joins.iter().any(|j| j.alias == *a))
+            !a.is_empty() && a.iter().all(|a| of_row(a, o))
         };
         let parts = match filter {
             Pred::All(v) => &v[..],
@@ -555,81 +617,74 @@ impl Scope {
         let mut by: Option<&Expr> = None;
         let mut lims: Vec<(Op, Vec<Value>)> = vec![];
         let mut ties: Vec<&Expr> = vec![];
+        let mut rest = vec![];
         for p in parts {
-            let Pred::Cmp { left, op, right } = p else {
-                continue;
-            };
-            if !own(left) || own(right) || matches!(**right, Expr::Const(_)) {
-                continue;
-            }
-            if matches!(
-                **left,
-                Expr::Call {
-                    f: Func::DateOnly,
-                    ..
-                }
-            ) {
-                if by.is_none_or(|b| *b == **left) {
-                    by = Some(left);
-                    lims.push((*op, self.eval(db, right)));
-                }
-            } else if *op == Op::Eq {
-                ties.push(left);
-                keys.push(keys_of(right));
-            }
-        }
-        if by.is_none() && ties.is_empty() {
-            let ix = (!cs.is_empty()).then(|| db.multi_index(t, &cs));
-            if ix.is_none() && self.frame.n * db.rows(t) > 3_000_000 {
-                return None;
-            }
-            for i in 0..self.frame.n {
-                match &ix {
-                    None => rows.extend(0..db.rows(t) as u32),
-                    Some(ix) => {
-                        let k = joint(keys.iter().map(|k| k[i]));
-                        if k != BLANK {
-                            rows.extend_from_slice(ix.get(k));
+            if let Pred::Cmp { left, op, right } = p {
+                if own(left) && !own(right) && !matches!(**right, Expr::Const(_)) {
+                    let day = matches!(
+                        &**left,
+                        Expr::Call {
+                            f: Func::DateOnly,
+                            ..
                         }
+                    );
+                    if day && *op != Op::Ne && by.is_none_or(|b| *b == **left) {
+                        by = Some(left);
+                        lims.push((*op, self.eval(db, right)));
+                        continue;
+                    }
+                    if !day && *op == Op::Eq {
+                        ties.push(left);
+                        keys.push(keys_of(right));
+                        continue;
                     }
                 }
-                day.resize(rows.len(), self.frame.day[i]);
-                start.push(rows.len() as u32);
             }
+            rest.push(p.clone());
+        }
+        let plain = by.is_none() && ties.is_empty();
+        if cs.is_empty() && plain && self.frame.n * db.rows(t) > 3_000_000 {
+            return None;
+        }
+        let name = if plain {
+            format!("{t} {cs:?}")
         } else {
-            let name = format!("{t} {cs:?} {ties:?} {by:?} {:?}", o.joins);
-            let k = db.keyed(name, || {
-                let all = (0..db.rows(t) as u32).collect();
-                let mut frame = Frame::new("child", t, all, vec![None; db.rows(t)]);
-                for j in &o.joins {
-                    frame.add_join(db, j);
-                }
-                let s = Scope { frame, group: None };
-                let mut k: Vec<Vec<Key>> = cs.iter().map(|c| db.col(t, *c).keys.clone()).collect();
+            format!("{t} {cs:?} {ties:?} {by:?} {:?}", o.joins)
+        };
+        let rows = db.keyed(name, || {
+            let mut k: Vec<Vec<Key>> = cs.iter().map(|c| db.col(t, *c).keys().collect()).collect();
+            let mut d = None;
+            if !plain {
+                let s = whole_table(db, t, o)?;
                 k.extend(ties.iter().map(|e| s.frame.keys(db, e)));
-                let d = by.map(|e| s.eval(db, e));
-                (0..db.rows(t))
-                    .filter_map(|r| {
-                        let k = if k.is_empty() {
-                            1
-                        } else {
-                            joint(k.iter().map(|k| k[r]))
-                        };
-                        let d = match &d {
-                            None => 0,
-                            Some(d) => days_of(&d[r])?,
-                        };
-                        (k != BLANK).then_some((k, d, r as u32))
-                    })
-                    .collect()
+                d = by.map(|e| s.eval(db, e));
+            }
+            let all = (0..db.rows(t)).filter_map(|r| {
+                let k = if k.is_empty() {
+                    1
+                } else {
+                    joint(k.iter().map(|k| k[r]))
+                };
+                let d = match &d {
+                    None => 0,
+                    Some(d) => days_of(&d[r])?,
+                };
+                (k != BLANK).then_some((k, d, r as u32))
             });
-            for i in 0..self.frame.n {
+            Some(all.collect())
+        })?;
+        let span = (0..self.frame.n)
+            .map(|i| {
                 let key = if keys.is_empty() {
                     1
                 } else {
                     joint(keys.iter().map(|k| k[i]))
                 };
-                let all = if key == BLANK { &[][..] } else { k.get(key) };
+                let (from, all) = if key == BLANK {
+                    (0, &[][..])
+                } else {
+                    rows.get(key)
+                };
                 let (mut a, mut b) = (0, all.len());
                 for (op, x) in &lims {
                     let Some(x) = days_of(&x[i]) else {
@@ -647,15 +702,111 @@ impl Scope {
                         Op::Ne => {}
                     }
                 }
-                let from = rows.len();
-                rows.extend(all[a.min(b)..b].iter().map(|x| x.2));
-                rows[from..].sort_unstable();
-                if rows.len() > 8_000_000 {
+                (from + a.min(b), from + b)
+            })
+            .collect();
+        Some(Tied {
+            t,
+            rows,
+            span,
+            rest: and(rest),
+        })
+    }
+    /// Totals and counts of many rows, by running sums: no row is touched twice.
+    fn swift(&self, db: &Db, f: AggFunc, of: &Expr, o: &Over, x: &Tied) -> Option<Vec<Value>> {
+        let mut a = vec![];
+        aliases(of, &mut a);
+        pred_aliases(&x.rest, &mut a);
+        o.joins
+            .iter()
+            .for_each(|j| j.on.iter().for_each(|x| aliases(&x.1, &mut a)));
+        if !matches!(f, AggFunc::Sum | AggFunc::Count | AggFunc::Avg)
+            || x.many() < db.rows(x.t).max(20_000)
+            || !a.iter().all(|a| of_row(a, o))
+            || today(of)
+            || today_in(&x.rest)
+        {
+            return None;
+        }
+        let s = whole_table(db, x.t, o)?;
+        let (v, ok) = (s.eval(db, of), s.test(db, &x.rest));
+        let (mut sum, mut n) = (vec![0.0f64], vec![0u32]);
+        for (_, _, r) in &x.rows.0 {
+            let r = *r as usize;
+            let (mut a, mut b) = (*sum.last().unwrap(), *n.last().unwrap());
+            if ok[r] && !v[r].is_blank() {
+                let y = number(&v[r]);
+                if f == AggFunc::Count || y.is_some() {
+                    a += y.unwrap_or(0.0);
+                    b += 1;
+                }
+            }
+            sum.push(a);
+            n.push(b);
+        }
+        let out = x.span.iter().map(|(a, b)| {
+            let (s, n) = (sum[*b] - sum[*a], n[*b] - n[*a]);
+            match f {
+                AggFunc::Count => Value::Int(n as i64),
+                _ if n == 0 => Value::Null,
+                AggFunc::Avg => Value::Num(s / n as f64),
+                _ => Value::Num((s * 1e6).round() / 1e6),
+            }
+        });
+        Some(out.collect())
+    }
+    /// The rows of another table that belong to each line.
+    /// `outer`: aliases of the line itself that the fold reads.
+    pub fn kids(&self, db: &Db, o: &Over, outer: &[String], filter: &Pred) -> Option<Kids> {
+        let x = self.tied(db, o, filter)?;
+        self.brood(db, o, outer, &x, None)
+    }
+    /// The same for at most `most` rows, if need be of some lines only.
+    pub fn some_kids(&self, db: &Db, o: &Over, filter: &Pred, most: usize) -> Option<Kids> {
+        let x = self.tied(db, o, filter)?;
+        self.brood(db, o, &[], &x, Some(most))
+    }
+    fn brood(
+        &self,
+        db: &Db,
+        o: &Over,
+        outer: &[String],
+        x: &Tied,
+        most: Option<usize>,
+    ) -> Option<Kids> {
+        let (t, n) = (x.t, self.frame.n);
+        let mut out = vec![];
+        match most {
+            Some(most) if x.many() > most => {
+                // lines with not too many rows, from all over the report
+                let len = |i: usize| x.span[i].1 - x.span[i].0;
+                let light: Vec<usize> = (0..n).filter(|i| len(*i) <= most / 60).collect();
+                if light.len() < 40 {
                     return None;
                 }
-                day.resize(rows.len(), self.frame.day[i]);
-                start.push(rows.len() as u32);
+                out = vec![true; n];
+                let mut left = most;
+                for j in 0..light.len() {
+                    let i = light[(j * 7919 + 13) % light.len()];
+                    if out[i] && len(i) <= left {
+                        out[i] = false;
+                        left -= len(i);
+                    }
+                }
             }
+            None if x.many() > 2_000_000 => return None,
+            _ => {}
+        }
+        let mut start = vec![0u32];
+        let (mut rows, mut day): (Vec<u32>, _) = (vec![], vec![]);
+        for i in 0..n {
+            if out.is_empty() || !out[i] {
+                let from = rows.len();
+                rows.extend(x.rows.0[x.span[i].0..x.span[i].1].iter().map(|x| x.2));
+                rows[from..].sort_unstable();
+                day.resize(rows.len(), self.frame.day[i]);
+            }
+            start.push(rows.len() as u32);
         }
         // a filter inside a fold may look back at the line it belongs to
         let mut frame = Frame::new("child", t, rows, day);
@@ -682,7 +833,7 @@ impl Scope {
         for j in &o.joins {
             frame.add_join(db, j)?;
         }
-        Some(Kids { start, frame })
+        Some(Kids { start, frame, out })
     }
     pub fn test(&self, db: &Db, p: &Pred) -> Vec<bool> {
         let n = self.frame.n;

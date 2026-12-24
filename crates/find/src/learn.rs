@@ -45,7 +45,7 @@ impl Facts {
                 let e = col(&node.alias, db.name(node.table, c));
                 let cost = node.cost + 1.0 + c as f32 * 0.02;
                 let b: Vec<bool> = (0..frame.n)
-                    .map(|j| frame.rows[i][j] == NONE || k.keys[frame.rows[i][j] as usize] == BLANK)
+                    .map(|j| frame.rows[i][j] == NONE || k.key(frame.rows[i][j] as usize) == BLANK)
                     .collect();
                 let m = b.iter().filter(|x| **x).count();
                 if m > 0 && m < frame.n && !f.blank.iter().any(|o| o.1 == b) {
