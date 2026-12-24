@@ -184,6 +184,8 @@ pub struct Read {
     pub limit: Option<usize>,
     /// Newest first by this column; only sensible on an indexed column of a big table.
     pub newest_by: Option<String>,
+    /// Lowest first by this column; the same advice.
+    pub first_by: Option<String>,
 }
 impl Read {
     pub fn all(table: impl Into<String>) -> Read {

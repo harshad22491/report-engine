@@ -329,11 +329,12 @@ fn render(
         s.push_str(" WHERE ");
         s.push_str(&cond);
     }
-    if let Some(c) = &what.newest_by {
+    let order = what.newest_by.iter().map(|c| (c, " DESC"));
+    if let Some((c, down)) = order.chain(what.first_by.iter().map(|c| (c, ""))).next() {
         let c = info
             .column(c)
             .ok_or_else(|| Error::Unknown(format!("column {c} of {}", info.name)))?;
-        s.push_str(&format!(" ORDER BY {} DESC", name(dialect, &c.name)?));
+        s.push_str(&format!(" ORDER BY {}{down}", name(dialect, &c.name)?));
     }
     if let (true, Some(n)) = (dialect != Dialect::SqlServer, top) {
         s.push_str(&format!(" LIMIT {n}"));

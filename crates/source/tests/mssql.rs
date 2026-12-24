@@ -243,6 +243,7 @@ fn suite(
             ]),
             limit: Some(1),
             newest_by: Some("Dt".into()),
+            ..Read::default()
         })
         .unwrap();
     assert_eq!(
