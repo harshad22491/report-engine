@@ -21,6 +21,7 @@ mod mssql;
 mod mysql;
 #[cfg(feature = "odbc")]
 mod odbc;
+pub mod plan;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod reader;

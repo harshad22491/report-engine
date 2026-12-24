@@ -306,9 +306,8 @@ pub(crate) fn check_as(
                 && t[i - 2].is(")");
             // `(SELECT ...) v(a, b)`, `(VALUES ...) AS v(a, b)`: only a list of plain names may follow
             let names = &t[i + 2..partner[i + 1]];
-            let table = |j: usize| {
-                t[j].is(")") && t[partner[j] + 1].any(&["SELECT", "WITH", "VALUES"])
-            };
+            let table =
+                |j: usize| t[j].is(")") && t[partner[j] + 1].any(&["SELECT", "WITH", "VALUES"]);
             let alias = i >= 1
                 && (table(i - 1) || i >= 2 && t[i - 1].is("AS") && table(i - 2))
                 && !names.is_empty()

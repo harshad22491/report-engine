@@ -106,10 +106,11 @@ impl<W: Wire> Source for Reader<W> {
         }
         // one more than allowed, to know whether anything was left out
         let top = match what.limit {
-            Some(n) if n <= self.limits.rows => n,
-            _ => self.limits.rows.saturating_add(1),
+            Some(n) if n <= self.limits.rows => Some(n),
+            _ if self.limits.rows >= i32::MAX as usize => None,
+            _ => Some(self.limits.rows + 1),
         };
-        let sql = render(dialect, &info, &columns, what, Some(top))?;
+        let sql = render(dialect, &info, &columns, what, top)?;
         let safe = guard::check(&sql, dialect, self.wire.database().as_deref())?;
         let mut rows =
             self.wire

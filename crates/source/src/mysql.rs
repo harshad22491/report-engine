@@ -172,7 +172,10 @@ impl MySql {
             )?;
         }
         go(
-            format!("SET SESSION sql_select_limit = {}", limits.rows as u64 + 1),
+            format!(
+                "SET SESSION sql_select_limit = {}",
+                (limits.rows as u64).saturating_add(1)
+            ),
             true,
         )?;
         go("SET SESSION group_concat_max_len = 1048576".into(), false)?;
