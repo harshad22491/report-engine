@@ -464,7 +464,9 @@ fn settle(c: &mut Column) {
         }
         return;
     }
-    c.kind = if all == 0 || text > 0 {
+    c.kind = if all == 0 {
+        c.kind
+    } else if text > 0 {
         Kind::Text
     } else if time > 0 {
         Kind::DateTime

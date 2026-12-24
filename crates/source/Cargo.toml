@@ -14,5 +14,18 @@ csv = "1.4"
 calamine = { version = "0.40", features = ["chrono"] }
 encoding_rs = "0.8"
 
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "chrono", "native-tls", "sql-browser-tokio"], optional = true }
+tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["winauth"], optional = true }
+
+[features]
+default = ["mssql"]
+# SQL Server, natively
+mssql = ["dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:futures-util"]
+
 [dev-dependencies]
 serde_json.workspace = true

@@ -11,12 +11,18 @@
 //! Every statement, also the ones this crate writes itself, goes through [`guard`].
 //! In a SELECT the two dates are `:from` and `:to` (`@from`/`@to`, `$1`/`$2`, `@P1`/`@P2` work too),
 //! in every dialect and as often as wanted.
+pub mod addr;
 pub mod convert;
 mod folder;
 pub mod guard;
+#[cfg(feature = "mssql")]
+mod mssql;
 mod reader;
 mod sqlite;
+#[cfg(any(feature = "mssql", feature = "odbc"))]
+mod tsql;
 
+pub use addr::Address;
 use chrono::NaiveDate;
 use model::{Database, Kind, Link, Table, Value};
 pub use reader::literal;
@@ -30,6 +36,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The path or address could not be opened.
     Open(String),
+    /// The server shows a certificate nobody vouches for (its own, as most office servers do).
+    /// Ask the person whether to trust it, then add `trust=yes`.
+    Certificate(String),
     /// Signing in failed.
     Login(String),
     /// The guard refused a statement.
@@ -50,6 +59,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Open(s) => write!(f, "could not open: {s}"),
+            Error::Certificate(s) => write!(f, "the server's certificate is not known: {s}"),
             Error::Login(s) => write!(f, "could not sign in: {s}"),
             Error::Refused(s) => write!(f, "refused, only reading is allowed: {s}"),
             Error::Timeout(s) => write!(f, "took too long: {s}"),
@@ -250,9 +260,22 @@ pub trait Source: Send {
     }
 }
 
-/// Open anything: a SQLite file, a CSV or XLSX file, or a folder of them.
+/// Open a database server by its parts.
+pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
+    match a.scheme.as_str() {
+        #[cfg(feature = "mssql")]
+        "mssql" => Ok(Box::new(mssql::open(a)?)),
+        s => Err(Error::Open(format!("this build cannot read {s} databases"))),
+    }
+}
+
+/// Open anything: a SQLite file, a CSV or XLSX file, a folder of them, or an address:
+/// `mssql://user:password@SERVER\\INSTANCE/Database?trust=yes`, `postgres://...`, `mysql://...`.
 pub fn open(place: &str) -> Result<Box<dyn Source>> {
     let place = place.trim();
+    if place.contains("://") {
+        return open_address(&Address::parse(place)?);
+    }
     let path = Path::new(place);
     if path.is_dir() {
         return Ok(Box::new(folder::open(path)?));
