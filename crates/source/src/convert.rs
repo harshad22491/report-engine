@@ -7,6 +7,9 @@ use std::sync::Arc;
 /// `decimal(18,3)` -> Num, `CHAR(10)` -> Text, `datetime2(7)` -> DateTime. None when the type says nothing.
 pub fn kind_of(declared: &str) -> Option<Kind> {
     let low = declared.trim().to_ascii_lowercase();
+    if low.ends_with(']') {
+        return Some(Kind::Text); // PostgreSQL's `integer[]`
+    }
     let (head, args) = match low.split_once('(') {
         Some((h, rest)) => (h.trim(), rest.split(')').next().unwrap_or("")),
         None => (low.as_str(), ""),

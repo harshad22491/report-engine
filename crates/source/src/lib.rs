@@ -17,8 +17,12 @@ mod folder;
 pub mod guard;
 #[cfg(feature = "mssql")]
 mod mssql;
+#[cfg(feature = "mysql")]
+mod mysql;
 #[cfg(feature = "odbc")]
 mod odbc;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod reader;
 mod sqlite;
 #[cfg(any(feature = "mssql", feature = "odbc"))]
@@ -285,6 +289,10 @@ pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
             },
             r => Ok(Box::new(r?)),
         },
+        #[cfg(feature = "postgres")]
+        "postgres" => Ok(Box::new(postgres::open(a)?)),
+        #[cfg(feature = "mysql")]
+        "mysql" => Ok(Box::new(mysql::open(a)?)),
         s => Err(Error::Open(format!("this build cannot read {s} databases"))),
     }
 }

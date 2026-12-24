@@ -1,6 +1,7 @@
 //! Against a real SQL Server. Set `SOURCE_TEST_MSSQL=mssql://sa:password@127.0.0.1:14332/master?trust=yes`
 //! (a throwaway server: the test makes a database `source_test` and a login). Skipped when unset.
 #![cfg(feature = "mssql")]
+mod made;
 use chrono::NaiveDate;
 use model::{Kind, Value};
 use source::{Access, Address, Error, Filter, Limits, Read};
@@ -46,12 +47,14 @@ fn reads_everything_and_changes_nothing() {
         return eprintln!("skipped: no SOURCE_TEST_MSSQL");
     };
     let rt = rt();
+    let secret = made::secret();
     let mut boss = rt.block_on(async {
         let mut c = con(&a, "master").await;
         go(&mut c, "IF DB_ID('source_test') IS NOT NULL BEGIN ALTER DATABASE source_test SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE source_test END").await;
         go(&mut c, "CREATE DATABASE source_test").await;
         go(&mut c, "ALTER DATABASE source_test SET COMPATIBILITY_LEVEL = 110").await;
-        go(&mut c, "IF SUSER_ID('source_reader') IS NULL CREATE LOGIN source_reader WITH PASSWORD = 'R3ad;er/@only?'").await;
+        go(&mut c, "IF SUSER_ID('source_reader') IS NOT NULL DROP LOGIN source_reader").await;
+        go(&mut c, &format!("CREATE LOGIN source_reader WITH PASSWORD = '{secret}'")).await;
         let mut c = con(&a, "source_test").await;
         go(&mut c, "CREATE USER source_reader FOR LOGIN source_reader; ALTER ROLE db_datareader ADD MEMBER source_reader; GRANT SHOWPLAN, VIEW DATABASE STATE TO source_reader").await;
         go(&mut c, "CREATE TYPE dbo.Code FROM varchar(6) NOT NULL").await;
@@ -70,14 +73,20 @@ fn reads_everything_and_changes_nothing() {
         c
     });
 
-    suite(&a, &rt, &mut boss, None);
+    suite(&a, &rt, &mut boss, &secret, None);
     #[cfg(feature = "odbc")]
     if let Ok(driver) = std::env::var("SOURCE_TEST_DRIVER") {
-        suite(&a, &rt, &mut boss, Some(driver));
+        suite(&a, &rt, &mut boss, &secret, Some(driver));
     }
 }
 
-fn suite(a: &Address, rt: &tokio::runtime::Runtime, boss: &mut Con, driver: Option<String>) {
+fn suite(
+    a: &Address,
+    rt: &tokio::runtime::Runtime,
+    boss: &mut Con,
+    secret: &str,
+    driver: Option<String>,
+) {
     eprintln!("driver: {driver:?}");
     let mut addr = a.clone();
     addr.database = "source_test".into();
@@ -109,7 +118,7 @@ fn suite(a: &Address, rt: &tokio::runtime::Runtime, boss: &mut Con, driver: Opti
     ));
 
     addr.user = "source_reader".into();
-    addr.password = "R3ad;er/@only?".into();
+    addr.password = secret.into();
     let mut s = source::open_address(&addr).unwrap();
     assert_eq!(s.access().unwrap(), Access::ReadOnly);
     let cat = s.catalog().unwrap();

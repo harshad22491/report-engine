@@ -104,13 +104,17 @@ impl<W: Wire> Source for Reader<W> {
         if let Some(n) = what.limit {
             limits.rows = limits.rows.min(n);
         }
-        let top = what.limit.map(|n| n.min(self.limits.rows));
-        let sql = render(dialect, &info, &columns, what, top)?;
+        // one more than allowed, to know whether anything was left out
+        let top = match what.limit {
+            Some(n) if n <= self.limits.rows => n,
+            _ => self.limits.rows.saturating_add(1),
+        };
+        let sql = render(dialect, &info, &columns, what, Some(top))?;
         let safe = guard::check(&sql, dialect, self.wire.database().as_deref())?;
         let mut rows =
             self.wire
                 .run(&Safe(safe.sql), &[], Some((&info.name, &columns)), &limits)?;
-        if top.is_some_and(|n| rows.table.rows >= n) && rows.cut == Some("rows") {
+        if what.limit.is_some_and(|n| rows.table.rows >= n) && rows.cut == Some("rows") {
             rows.cut = None; // asked for that many
         }
         Ok(rows)
@@ -288,12 +292,24 @@ fn render(
     what: &Read,
     top: Option<usize>,
 ) -> Result<String> {
+    // times with a zone: as the server's own clock shows them
+    let zoned = |d: &str| {
+        dialect == Dialect::Postgres && d.starts_with("timestamp") && d.ends_with("with time zone")
+    };
     let mut list = Vec::new();
     for c in columns {
         let n = name(dialect, &c.name)?;
         // pictures and files are never copied; only whether there is one
         list.push(if is_binary(&c.declared) {
             format!("CASE WHEN {n} IS NULL THEN NULL ELSE '(file)' END AS {n}")
+        } else if zoned(&c.declared) {
+            format!("CAST({n} AS timestamp) AS {n}")
+        } else if dialect == Dialect::Postgres
+            && c.kind == Kind::Text
+            && !(c.declared.starts_with("char") || c.declared == "text")
+        {
+            // lists, intervals, addresses: as the server writes them
+            format!("CAST({n} AS text) AS {n}")
         } else {
             n
         });
