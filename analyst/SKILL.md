@@ -35,12 +35,12 @@ The SELECT: the database's own dialect, one statement, no comments, `:from` and 
 5. Test the finder's rules too: it can be wrong, and a column it calls typed may have a rule.
 
 ## Never
-- Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no dates of single days. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
+- Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no dates of single days, no list of customers, items or people taken from the lines (`prove` refuses it): find what they have in common in the database, or ask. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
 - Never choose between two rules by the kept percentage. Choose by what makes sense and by the open lines.
 - Never call a column "sql" because it is close. If it is right on 60% or an unknown share, find what the others have in common, or stop.
 
 ## When to stop
-A column is settled when it is ACCEPTED, or when three different ideas have failed: then it is "typed" with a note of what was tried. Many columns really are typed (remarks, vehicle numbers, counts by eye, times); `engine where --heading` finding nothing is a strong sign. "First" is for a rule that fits at least 70% and is changed by hand here and there without a pattern. If a column fails on the kept dates but fits the open ones, the rule is wrong or has changed: look at the latest open month alone. Stop at about 15 versions of one report.
+A column is settled when it is ACCEPTED, or when three different ideas have failed: then it is "typed" with a note of what was tried. Many columns really are typed (remarks, vehicle numbers, counts by eye, times); `engine where --heading` finding nothing is a strong sign. "First" is for a rule that fits at least 80% and is changed by hand here and there without a pattern; a typed figure that only runs close to one in the database (the bank's own balance) is "typed". If a column fails on the kept dates but fits the open ones, the rule is wrong or has changed: look at the latest open month alone. Stop at about 15 versions of one report.
 
 ## Hand over
 Run `engine prove` for all reports. Then write in your answer, short:

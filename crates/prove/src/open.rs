@@ -32,7 +32,14 @@ fn names(regions: &[Region]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for r in regions {
         let one = regions.iter().filter(|o| o.workbook == r.workbook).count() == 1;
-        let rest = r.id.strip_prefix(r.workbook.as_str()).unwrap_or(&r.id);
+        let file = r
+            .workbook
+            .rsplit_once('.')
+            .map_or(r.workbook.as_str(), |x| x.0);
+        let rest =
+            r.id.strip_prefix(r.workbook.as_str())
+                .or(r.id.strip_prefix(file))
+                .unwrap_or(&r.id);
         let mut n = stem(r);
         if n.is_empty() {
             n = "report".into();
@@ -148,74 +155,22 @@ pub fn open(a: &[String]) -> Res<()> {
     };
 
     w.write("schema.md", &schema(&data, &left, &mut m))?;
-    let found = if a.has("no-find") {
-        None
-    } else {
-        let tell = |s: &str, p: f32| eprintln!("Looking for rules: {:.0}% {s}", p * 100.0);
-        Some(find::find(&data, &seen, &find::Opts::default(), &tell))
-    };
     let dialect = source::open(&db).map_err(text)?.dialect();
-    let mut index = String::new();
-    for (i, (raw, r)) in seen.iter().zip(&w.p.reports).enumerate() {
-        let f = found.as_ref().map(|f| &f[i]);
-        let all = Reg::new(&raws[i]).n();
-        let reg = Reg::new(raw);
-        w.write(&format!("books/{}.csv", r.name), &csv(raw, &reg, &mut m))?;
-        w.write(
-            &format!("reports/{}.md", r.name),
-            &about(raw, &reg, r, f, &values, &mut m, all),
-        )?;
-        let toml = format!("reports/{}.toml", r.name);
-        // work already done is never lost
-        if !w.dir.join(&toml).exists() {
-            let (t, sql) = draft(&reg, r, f, &data, dialect);
-            w.write(&toml, &m.text_in_quotes(&t))?;
-            if let Some(q) = sql {
-                w.write(&format!("reports/{}.sql", r.name), &m.sql(&q))?;
-            }
-        }
-        index += &format!(
-            "- {}: {} lines, {} headings, {}; {} lines are kept aside{}\n",
-            r.name,
-            reg.n(),
-            reg.f.len(),
-            match raw.layout {
-                Layout::List => "one list".to_string(),
-                Layout::SheetPerPeriod => "a sheet per period".to_string(),
-                Layout::Cross { .. } =>
-                    "blocks side by side, written out as lines here".to_string(),
-            },
-            all - reg.n(),
-            r.cut.map_or(String::new(), |c| format!(" (from {c} on)"))
-        );
-    }
-    let masked = if w.p.mask {
-        "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n"
-    } else {
-        ""
-    };
-    let scaled = if w.p.scale {
-        "Columns marked * are amounts multiplied by one hidden number: sums and ratios hold, rounding does not show, and a fixed amount in a SELECT must not be copied from here.\n"
-    } else {
-        ""
-    };
-    let place = w.p.reports.len();
-    w.write(
-        "index.md",
-        &format!(
-            "# {place} reports to set up\n{index}\nDatabase: {}. Tables: schema.md (`grep '^## ' schema.md` lists them).\n{masked}{scaled}Each report: reports/NAME.md (headings, what was found), books/NAME.csv (its lines), reports/NAME.toml and .sql (yours to finish; checked by `engine prove NAME`).\n",
-            match dialect {
-                source::Dialect::Sqlite => "SQLite",
-                source::Dialect::SqlServer => "SQL Server",
-                source::Dialect::Postgres => "PostgreSQL",
-                source::Dialect::MySql => "MySQL",
-            }
-        ),
-    )?;
     w.write(".claude/skills/setup-company/SKILL.md", SKILL)?;
     w.write(".claude/settings.json", &settings(&w, &books, &db)?)?;
+    let pages = Pages {
+        w: &w,
+        raws: &raws,
+        seen: &seen,
+        values: &values,
+        data: &data,
+        dialect,
+    };
+    let search = !a.has("no-find");
+    // the folder is of use at once; the finder may need a while
+    let first = pages.write(None, None, search, &mut m)?;
     save_mask(&w, &mut m)?;
-    println!("Work folder: {}\n{index}", w.dir.display());
+    println!("Work folder: {}\n{}", w.dir.display(), pages.list());
     if w.p.mask {
         println!("Masking is on. These text columns stay readable; look through them, and open again with --hide TABLE.COLUMN for any that names a person:\n  {}", readable.join(", "));
     }
@@ -229,6 +184,18 @@ pub fn open(a: &[String]) -> Res<()> {
         "Next: cd {} && claude, then type /setup-company",
         w.dir.display()
     );
+    if search {
+        println!(
+            "The analyst can start; the finder goes on here and adds what it finds to reports/."
+        );
+        let tell = |s: &str, p: f32| eprintln!("Looking for rules: {:.0}% {s}", p * 100.0);
+        let found = find::find(&data, &seen, &find::Opts::default(), &tell);
+        // names made up meanwhile by `ask` stay known
+        let mut m = mask_of(&w);
+        pages.write(Some(&found), Some(&first), false, &mut m)?;
+        save_mask(&w, &mut m)?;
+        println!("Done.");
+    }
     Ok(())
 }
 
@@ -649,4 +616,102 @@ Setting up a company with an AI analyst, on this PC. The app needs no AI afterwa
 Any other tool or a person can do step 3 as well: the method is in WORK/.claude/skills/setup-company/SKILL.md.
 "
     )
+}
+
+struct Pages<'a> {
+    w: &'a Work,
+    raws: &'a [Region],
+    /// The same without the dates kept aside.
+    seen: &'a [Region],
+    values: &'a Values,
+    data: &'a Database,
+    dialect: source::Dialect,
+}
+impl Pages<'_> {
+    fn list(&self) -> String {
+        let mut out = String::new();
+        for ((raw, whole), r) in self.seen.iter().zip(self.raws).zip(&self.w.p.reports) {
+            let (n, all) = (Reg::new(raw).n(), Reg::new(whole).n());
+            out += &format!(
+                "- {}: {n} lines, {} headings, {}; {} lines are kept aside{}\n",
+                r.name,
+                raw.fields.len(),
+                match raw.layout {
+                    Layout::List => "one list",
+                    Layout::SheetPerPeriod => "a sheet per period",
+                    Layout::Cross { .. } => "blocks side by side, written out as lines here",
+                },
+                all - n,
+                r.cut.map_or(String::new(), |c| format!(" (from {c} on)"))
+            );
+        }
+        out
+    }
+    fn index(&self, searching: bool) -> String {
+        let p = &self.w.p;
+        let mut out = format!("# {} reports to set up\n{}\n", p.reports.len(), self.list());
+        if searching {
+            out += "The automatic finder is still at work: its words and draft SELECTs are added to reports/ when it is done (then this line is gone). Files you have changed stay as they are. Start with the rows of the easiest report meanwhile.\n\n";
+        }
+        out += &format!(
+            "Database: {}. Tables: schema.md (`grep '^## ' schema.md` lists them).\n",
+            match self.dialect {
+                source::Dialect::Sqlite => "SQLite",
+                source::Dialect::SqlServer => "SQL Server",
+                source::Dialect::Postgres => "PostgreSQL",
+                source::Dialect::MySql => "MySQL",
+            }
+        );
+        if p.mask {
+            out += "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n";
+        }
+        if p.scale {
+            out += "Columns marked * are amounts multiplied by one hidden number: sums and ratios hold, rounding does not show, and a fixed amount in a SELECT must not be copied from here.\n";
+        }
+        out + "Each report: reports/NAME.md (headings, what was found), books/NAME.csv (its lines), reports/NAME.toml and .sql (yours to finish; checked by `engine prove NAME`).\n"
+    }
+    /// Writes the pages and drafts. `before`: the drafts of the first round; one that somebody has
+    /// changed since stays, and so does one that was there already (empty in the answer).
+    fn write(
+        &self,
+        found: Option<&[Finding]>,
+        before: Option<&[String]>,
+        searching: bool,
+        m: &mut Mask,
+    ) -> Res<Vec<String>> {
+        let mut drafts = vec![];
+        for (i, (raw, r)) in self.seen.iter().zip(&self.w.p.reports).enumerate() {
+            let f = found.map(|f| &f[i]);
+            let all = Reg::new(&self.raws[i]).n();
+            let reg = Reg::new(raw);
+            self.w
+                .write(&format!("books/{}.csv", r.name), &csv(raw, &reg, m))?;
+            self.w.write(
+                &format!("reports/{}.md", r.name),
+                &about(raw, &reg, r, f, self.values, m, all),
+            )?;
+            let (toml, select) = (
+                format!("reports/{}.toml", r.name),
+                format!("reports/{}.sql", r.name),
+            );
+            let now = std::fs::read_to_string(self.w.dir.join(&toml)).ok();
+            let ours = match (&now, before) {
+                (None, _) => true,
+                (Some(n), Some(b)) => *n == b[i] && !self.w.dir.join(&select).exists(),
+                _ => false,
+            };
+            drafts.push(String::new());
+            if ours {
+                let (t, sql) = draft(&reg, r, f, self.data, self.dialect);
+                let t = m.text_in_quotes(&t);
+                self.w.write(&toml, &t)?;
+                if let Some(q) = sql {
+                    self.w.write(&select, &m.sql(&q))?;
+                }
+                drafts[i] = t;
+            }
+        }
+        self.w.write("index.md", &self.index(searching))?;
+        Ok(drafts)
+    }
 }

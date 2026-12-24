@@ -8,6 +8,8 @@ struct Lit {
     quoted: bool,
     /// Compared with something: after `=`, `<>`, `LIKE`, or in an `IN (...)`.
     compared: bool,
+    /// What a `CASE` gives: after `THEN` or `ELSE`.
+    given: bool,
 }
 #[derive(Debug, Default)]
 pub struct Shape {
@@ -105,6 +107,7 @@ pub fn shape(sql: &str) -> Shape {
                 text,
                 quoted,
                 compared,
+                given: matches!(prev.as_str(), "THEN" | "ELSE"),
             });
         }
         before = std::mem::replace(&mut prev, word);
@@ -112,9 +115,19 @@ pub fn shape(sql: &str) -> Shape {
     s
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The SELECT names single lines of the workbook.
+    Lines,
+    /// It holds a list where a rule should be.
+    List,
+    /// Worth a look.
+    Note,
+}
+
 /// `few`: values that stand on at most a few lines of the workbook, in headings that tell lines apart.
-/// Returns (names single lines, the alarm in words).
-pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(bool, String)> {
+/// Returns each alarm in words.
+pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(Kind, String)> {
     let s = shape(sql);
     let mut out = vec![];
     let mut named: Vec<&str> = s
@@ -135,7 +148,7 @@ pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(bool, Str
     named.dedup();
     if !named.is_empty() {
         out.push((
-            true,
+            Kind::Lines,
             format!(
                 "the SELECT names single lines of the workbook ({}{}): that is a list of exceptions, no rule",
                 named.iter().take(5).copied().collect::<Vec<_>>().join(", "),
@@ -143,15 +156,20 @@ pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(bool, Str
             ),
         ));
     }
-    if let Some(n) = s.lists.iter().max().filter(|n| **n > 12) {
-        out.push((
-            false,
-            format!("a list of {n} fixed values: is there no flag, type or group in the database that says the same?"),
-        ));
+    match s.lists.iter().max().copied().unwrap_or(0) {
+        n if n > 12 => out.push((
+            Kind::List,
+            format!("a list of {n} fixed values where a rule should be: look for a flag, a type or a group in the database; if there is none, ask the client"),
+        )),
+        n if n >= 4 => out.push((
+            Kind::Note,
+            format!("a list of {n} fixed values: fine for types or codes, wrong for customers, items or people. Ask the client whether it is complete"),
+        )),
+        _ => {}
     }
     if s.whens > 10 {
         out.push((
-            false,
+            Kind::Note,
             format!(
                 "a CASE with {} branches: look for the table that holds this list",
                 s.whens
@@ -168,7 +186,7 @@ pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(bool, Str
     dates.dedup();
     if dates.len() > 3 {
         out.push((
-            false,
+            Kind::Note,
             format!(
                 "{} fixed dates: a rule changes once or twice, not {} times",
                 dates.len(),
@@ -177,6 +195,33 @@ pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(bool, Str
         ));
     }
     out
+}
+
+/// A heading's own values written into the SELECT: a list copied from the workbook, whatever form it has
+/// (`IN`, a chain of `OR`, `VALUES`). `headings`: name and distinct values. Returns the alarm in words.
+pub fn copied(sql: &str, headings: &[(String, std::collections::HashSet<Key>)]) -> Vec<String> {
+    let s = shape(sql);
+    let mut l: Vec<&str> = s
+        .lits
+        .iter()
+        .filter(|l| l.quoted && !l.given && l.text.trim().chars().count() >= 3)
+        .filter(|l| text_date(&l.text, false).is_none())
+        .map(|l| l.text.trim())
+        .collect();
+    l.sort();
+    l.dedup();
+    headings
+        .iter()
+        .filter_map(|(h, v)| {
+            let n = l.iter().filter(|x| v.contains(&key(&Value::text(x)))).count();
+            (n >= 4 && n * 2 >= v.len()).then(|| {
+                format!(
+                    "the SELECT lists {n} of the {} values under {h}: copied from the workbook, no rule. What do these have in common in the database (a flag, a group, a salesman, a branch)? If nothing, ask the client",
+                    v.len()
+                )
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -190,12 +235,14 @@ mod tests {
         assert!(s.lits.contains(&Lit {
             text: "it's".into(),
             quoted: true,
-            compared: true
+            compared: true,
+            given: false
         }));
         assert!(s.lits.contains(&Lit {
             text: "0".into(),
             quoted: false,
-            compared: false
+            compared: false,
+            given: true
         }));
     }
     #[test]
@@ -203,9 +250,30 @@ mod tests {
         let few = [key(&Value::text("A-1041")), key(&Value::Int(1000))]
             .into_iter()
             .collect();
-        let hard = |q: &str| alarms(q, &few).iter().any(|a| a.0);
+        let hard = |q: &str| alarms(q, &few).iter().any(|a| a.0 == Kind::Lines);
         assert!(hard("SELECT x FROM t WHERE no NOT IN ('A-1041')"));
         assert!(hard("SELECT x FROM t WHERE no <> 1000"));
         assert!(!hard("SELECT x / 1000 FROM t WHERE k = 'A'"));
+    }
+    #[test]
+    fn a_heading_written_into_the_select() {
+        let v: std::collections::HashSet<Key> = (0..6)
+            .map(|i| key(&Value::text(format!("Firm {i}"))))
+            .collect();
+        let h = [("FIRM".to_string(), v)];
+        let list = "'Firm 1', 'Firm 2', 'FIRM 3', 'Firm 4'";
+        assert_eq!(
+            copied(&format!("SELECT x FROM t WHERE nm IN ({list})"), &h).len(),
+            1
+        );
+        assert_eq!(copied("SELECT x FROM t WHERE nm = 'Firm 1' OR nm = 'Firm 2' OR nm = 'Firm 3' OR nm = 'Firm 5'", &h).len(), 1);
+        // a code turned into a word gives values of the workbook too
+        assert!(copied("SELECT CASE c WHEN 1 THEN 'Firm 1' WHEN 2 THEN 'Firm 2' WHEN 3 THEN 'Firm 3' ELSE 'Firm 4' END FROM t", &h).is_empty());
+        assert!(alarms(
+            &format!("SELECT x FROM t WHERE id IN ({})", vec!["7"; 13].join(",")),
+            &Default::default()
+        )
+        .iter()
+        .any(|a| a.0 == Kind::List));
     }
 }

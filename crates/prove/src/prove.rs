@@ -309,7 +309,7 @@ pub fn check(
     let inside = |i: usize| reg.d[i].is_none_or(|d| d >= from && d <= to);
 
     let mut out = String::new();
-    let mut alarms: Vec<(bool, String)> = vec![];
+    let mut alarms: Vec<(alarm::Kind, String)> = vec![];
     let mut made = Made {
         names: vec![],
         rows: vec![],
@@ -367,7 +367,7 @@ pub fn check(
         .count();
     if outside > 0 {
         alarms.push((
-            true,
+            alarm::Kind::Note,
             format!("{outside} rows have a report date outside the days asked for: :from and :to must limit the report date itself"),
         ));
     }
@@ -474,7 +474,7 @@ pub fn check(
                 .map(|d| d.to_string())
                 .collect();
             alarms.push((
-                true,
+                alarm::Kind::Note,
                 format!("asked for one {} alone, the SELECT gives other rows or values than within the whole period{}. The app asks for single days: work every value out from the row's own report date, not from :from or :to",
                     if monthly { "month" } else { "day" },
                     if shown.is_empty() { String::new() } else { format!(" (try {})", shown.join(", ")) }),
@@ -502,11 +502,27 @@ pub fn check(
         }
     }
     let listed = alarm::alarms(&d.sql, &few);
-    let single = listed.iter().any(|a| a.0);
+    let single = listed.iter().any(|a| a.0 == alarm::Kind::Lines);
+    let own: Vec<(String, HashSet<Key>)> = reg
+        .f
+        .iter()
+        .filter(|f| f.is == Is::Text && f.distinct >= 4)
+        .map(|f| {
+            let v = (0..n).filter(|l| !kept[*l]).map(|l| f.keys[l]);
+            (f.heading.clone(), v.filter(|k| *k != BLANK).collect())
+        })
+        .collect();
+    let copied = alarm::copied(&d.sql, &own);
+    if selects && (single || !copied.is_empty() || listed.iter().any(|a| a.0 == alarm::Kind::List))
+    {
+        rows.ok = false;
+        rows.why = "a list stands where a rule should be".into();
+    }
     alarms.extend(listed);
+    alarms.extend(copied.into_iter().map(|t| (alarm::Kind::List, t)));
     if twice * 50 > lines.len() {
         alarms.push((
-            false,
+            alarm::Kind::Note,
             format!(
                 "{twice} lines of the workbook have the same key as another; add a heading to key"
             ),
@@ -788,9 +804,9 @@ fn judge(c: &mut ColumnResult, first: bool, single: bool) {
         if o.rate() >= 0.97 && k.holds(0.97) {
             c.say = Say::Accepted;
             "hardly ever changed: \"sql\" fits too".into()
-        } else if o.rate() >= 0.7 && k.rate() >= 0.65 && c.beyond >= 0.6 {
+        } else if o.rate() >= 0.8 && k.rate() >= 0.75 && c.beyond >= 0.75 {
             c.say = Say::Accepted;
-            String::new()
+            "ask the client whether people start from this value".into()
         } else {
             "too often something else: typed".into()
         }
