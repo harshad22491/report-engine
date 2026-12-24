@@ -146,6 +146,9 @@ impl Sheet {
     }
     fn takes_typing(&self, line: &Line, f: usize) -> bool {
         let u = &self.use_.columns[f];
+        if self.places(f) && self.use_.columns[f].expr().is_none() {
+            return true;
+        }
         if self.report.fields[f].derived {
             // On a row added by hand nobody but the person knows the name in a derived column.
             return line.by_hand && Some(f) != self.report.day_field;
@@ -160,6 +163,10 @@ impl Sheet {
             Some(s) => s.value.clone(),
             None => line.base[f].clone(),
         }
+    }
+    /// Without this name the workbook has no place for the row.
+    fn places(&self, f: usize) -> bool {
+        Some(f) != self.report.day_field && self.report.places.get(f) == Some(&true)
     }
     /// Is a blank here something staff would notice? Yes when the column was nearly always filled.
     fn wanted(&self, f: usize) -> bool {
@@ -785,6 +792,16 @@ impl<S: Store> Desk<S> {
         }
         if !s.rows.iter().any(Line::counts) {
             return Err(Refusal::Conflict("There are no rows on this date.".into()));
+        }
+        let homeless = (0..s.report.fields.len()).find(|f| {
+            let blank = |l: &Line| l.counts() && s.value(l, *f).is_blank();
+            s.places(*f) && s.rows.iter().any(blank)
+        });
+        if let Some(f) = homeless {
+            return Err(Refusal::Conflict(format!(
+                "Fill in “{}” on every row first. It says where in the workbook the row belongs.",
+                s.report.fields[f].heading
+            )));
         }
         let missing = s.missing();
         if missing > 0 && !q.anyway {

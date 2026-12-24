@@ -34,6 +34,11 @@ pub struct Job {
     pub finished: bool,
     pub error: Option<String>,
     pub steps: Vec<Step>,
+    /// How far the step at work is, 0 to 1, when that is known.
+    pub part: Option<f32>,
+    pub seconds: u64,
+    #[serde(skip)]
+    since: Option<Instant>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Step {
@@ -43,6 +48,7 @@ pub struct Step {
 }
 impl Job {
     fn next(&mut self, detail: Option<String>) {
+        self.part = None;
         if let Some(s) = self.steps.iter_mut().find(|s| s.state == "run") {
             s.state = "done";
             if detail.is_some() {
@@ -388,6 +394,19 @@ fn load(
         got.database,
         left.map(|(t, why)| format!("{t} ({why})")).collect(),
     ))
+}
+/// Every table of a file, packed for the search as it comes.
+fn pack(s: &mut dyn source::Source, say: &dyn Fn(String)) -> Result<find::Store, String> {
+    let wrong = |e: source::Error| sentence(&e.to_string());
+    *s.limits() = source::Limits::default();
+    let cat = s.catalog().map_err(wrong)?;
+    let mut store = find::Store::new(cat.links.clone());
+    let tables: Vec<_> = cat.tables.iter().filter(|t| !t.view).collect();
+    for (i, t) in tables.iter().enumerate() {
+        say(format!("{} of {} tables: {}", i, tables.len(), t.name));
+        store.add(s.read(&source::Read::all(&t.name)).map_err(wrong)?.table);
+    }
+    Ok(store)
 }
 /// The same rows, in any order.
 fn same_rows(a: &[Made], b: &[Made]) -> bool {
@@ -781,6 +800,7 @@ impl Office {
                 return Ok(json!(*j));
             }
             *j = Job {
+                since: Some(Instant::now()),
                 running: true,
                 steps: labels
                     .iter()
@@ -806,6 +826,7 @@ impl Office {
             });
             let mut j = held(&office.job);
             j.running = false;
+            j.part = None;
             match r {
                 Ok(()) => {
                     j.next(None);
@@ -844,19 +865,35 @@ impl Office {
         held(&self.job).next(Some(about.trim().to_string()));
         let server = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
         let wanted = if server { &regions[..] } else { &[] };
-        let (db, left) = load(s.as_mut(), wanted, &mut |t| held(&self.job).say(t))?;
-        let db = Arc::new(db);
-        drop(s);
-        let rows: usize = db.tables.iter().map(|t| t.rows).sum();
-        let mut about = format!("{} tables, {rows} rows", db.tables.len());
+        // The search packs the tables. A file is read table by table for that and once more afterwards, so
+        // that it is never in memory twice; a server is asked only once.
+        let (store, raw, left) = match server {
+            true => {
+                let (db, left) = load(s.as_mut(), wanted, &mut |t| held(&self.job).say(t))?;
+                (find::Store::of(&db), Some(db), left)
+            }
+            false => (pack(s.as_mut(), &|t| held(&self.job).say(t))?, None, vec![]),
+        };
+        let rows: usize = store.tables.iter().map(|t| t.rows).sum();
+        let mut about = format!("{} tables, {rows} rows", store.tables.len());
         if !left.is_empty() {
             about += &format!(". Not read: {}", left.join("; "));
         }
         held(&self.job).next(Some(about));
-        let findings = find::find(&db, &regions, &find::Opts::default(), &|what, part| {
-            held(&self.job).say(format!("{}% {what}", (part * 100.0) as u32));
+        let findings = find::find_in(&store, &regions, &find::Opts::default(), &|_, part| {
+            let (part, say) = progress(&regions, part);
+            let mut j = held(&self.job);
+            j.say(say);
+            j.part = Some(part);
         });
+        drop(store);
         held(&self.job).next(Some(format!("{} reports", findings.len())));
+        let db = match raw {
+            Some(db) => db,
+            None => load(s.as_mut(), &[], &mut |_| {})?.0,
+        };
+        let db = Arc::new(db);
+        drop(s);
         let mut tool = DataSide {
             data: self.data.clone(),
             id: self.id.clone(),
@@ -883,7 +920,11 @@ impl Office {
         Ok(())
     }
     pub fn progress(&self) -> Json {
-        json!(*held(&self.job))
+        let mut j = held(&self.job);
+        if j.running {
+            j.seconds = j.since.map_or(0, |t| t.elapsed().as_secs());
+        }
+        json!(*j)
     }
     pub fn clear(&self) -> Json {
         let mut j = held(&self.job);

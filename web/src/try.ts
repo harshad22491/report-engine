@@ -33,6 +33,7 @@ class Inside implements Backend {
   private waiting = new Map<number, (m: any) => void>();
   private next = 0;
   private today = localDay();
+  private since = 0;
   private state: Progress = { running: false, steps: [] };
   constructor(wasm: ArrayBuffer, companies: Sample[], code: string) {
     this.wasm = wasm;
@@ -70,18 +71,24 @@ class Inside implements Backend {
     const m = await this.ask({ op: 'call', method, args });
     return { name: m.answer.file, blob: new Blob([m.bytes]), notes: m.answer.notes ?? [] };
   }
-  async progress() { return this.state; }
+  async progress() {
+    if (this.state.running) this.state.seconds = Math.round((Date.now() - this.since) / 1000);
+    return this.state;
+  }
   async clear() { this.state = { running: false, steps: [] }; }
   setToday(iso: string) { this.today = iso; }
   private tell(step: number, detail: string) {
     const s = this.state.steps;
     const now = s.findIndex((x) => x.state === 'run');
+    if (step === 10) { this.state.part = Number(detail); return; }
     if (step === 9) { if (s[now]) s[now]!.detail = detail; return; }
+    this.state.part = null;
     if (step > 0 && s[step - 1]) { s[step - 1]!.state = 'done'; s[step - 1]!.detail = detail; }
     if (s[step]) s[step]!.state = 'run';
   }
   private begin(company: string, today: string | null, data: [string, Uint8Array][], books: [string, Uint8Array][]) {
     this.today = today ?? localDay();
+    this.since = Date.now();
     this.state = { running: true, steps: ['Reading the data', 'Reading the Excel files', 'Finding the rule behind every column', 'Testing the rules and looking for mistakes'].map((label, i) => ({ label, state: i ? 'wait' : 'run' })) };
     const list = (l: [string, Uint8Array][]) => l.map(([name, b]) => ({ name, len: b.length }));
     // Not awaited: the screen watches the progress.

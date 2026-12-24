@@ -145,9 +145,16 @@ try {
     await page.waitForTimeout(700);
   }
   await look('6-daily', true);
-  const boxes = page.locator('input.cell');
+  const boxes = page.locator('td.typing:not(:has-text("In the database:")) input.cell');
   const n = await boxes.count();
   console.log(`${await page.locator('table.grid tbody tr').count()} rows, ${n} cells to type`);
+  // Blocks of columns with a name above them: each row needs its name.
+  const homes = page.locator('td.typing', { hasText: 'In the database:' }).locator('input.cell');
+  for (let i = 0; i < (await homes.count()); i++) {
+    const id = await homes.nth(i).getAttribute('list');
+    await homes.nth(i).fill(await page.locator(`#${id} option`).nth(i).getAttribute('value'));
+  }
+  if (await homes.count()) await look('6-names');
   if (n) {
     const kind = await boxes.first().getAttribute('inputmode');
     const date = (await boxes.first().getAttribute('placeholder')) === 'dd/mm/yyyy';

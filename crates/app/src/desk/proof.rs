@@ -200,6 +200,22 @@ pub fn filled_days(region: &Region, days: &[Option<NaiveDate>]) -> BTreeSet<Naiv
         .collect()
 }
 
+/// Which columns read from the layout tell rows of one date apart, so that a new row cannot do without.
+pub fn places(region: &Region, days: &[Option<NaiveDate>]) -> Vec<bool> {
+    let several = |c: usize| {
+        let mut first: HashMap<NaiveDate, &Value> = HashMap::new();
+        region.rows.iter().zip(days).any(|(r, d)| {
+            let (Some(cell), Some(d)) = (r.cells.get(c), d) else {
+                return false;
+            };
+            *first.entry(*d).or_insert(&cell.value) != &cell.value
+        })
+    };
+    (0..region.fields.len())
+        .map(|c| region.fields[c].derived && several(c))
+        .collect()
+}
+
 /// The report date of each record: a date the reader derived, else the column the rule says is the date,
 /// else the first column that holds dates.
 pub fn record_days(region: &Region, finding: Option<&Finding>) -> Vec<Option<NaiveDate>> {

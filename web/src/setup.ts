@@ -18,10 +18,13 @@ function running(root: HTMLElement, p: Progress) {
   const list = h('ol', { class: 'steps', 'aria-live': 'polite' });
   const head = h('h1', null, '');
   const foot = h('div', { class: 'row' });
+  const clock = h('p', { class: 'faint clock' });
   const draw = (p: Progress) => {
     head.textContent = p.error ? 'The work stopped' : 'Working on the rules';
     fill(list, p.steps.map((s) => h('li', { class: s.state }, h('span', { class: 'mark' }, s.state === 'done' ? icon('check', 15) : s.state === 'fail' ? icon('alert', 15) : ''),
-      h('div', null, h('b', null, s.label), s.detail ? h('div', { class: 'faint' }, s.detail) : null))));
+      h('div', null, h('b', null, s.label), s.detail ? h('div', { class: 'faint' }, s.detail) : null,
+        s.state === 'run' && p.part != null ? h('div', { class: 'part' }, h('progress', { max: 1, value: p.part, 'aria-label': s.label }), h('span', null, `${Math.floor(p.part * 100)}%`)) : null))));
+    clock.textContent = p.seconds != null ? `${p.running ? 'At work for' : 'Took'} ${Math.floor(p.seconds / 60)}:${String(p.seconds % 60).padStart(2, '0')}` : '';
     fill(foot, p.error ? [h('p', { class: 'problem', role: 'alert' }, p.error), button('Back', async () => { await app.back.clear().catch(() => {}); location.hash = link('setup'); app.redraw(); })] : null);
   };
   fill(root, h('header', { class: 'page-head' }, head, h('p', { class: 'faint' }, 'This can take some minutes on a big database. You can leave this screen; the work goes on.')), h('section', { class: 'card' }, list, foot));
@@ -84,7 +87,7 @@ function tryStart(root: HTMLElement) {
       h('p', null, 'This page shows the automatic search, which finds the simpler rules by itself. For a real company an AI proposes one database query per report, and the engine proves or refuses it on months the AI has not seen.'),
       h('p', null, 'The daily work after that needs no AI, and everything stays on the company’s own PC.')),
     h('h2', null, 'Made-up companies'),
-    h('p', { class: 'faint' }, 'These companies, their people and their figures are invented for practice. How well the engine does on them says little about how it will do on yours.'),
+    h('p', { class: 'faint' }, 'These companies, their people and their figures are invented for practice. How well the engine does on them says little about how it will do on yours. A search in the browser takes one to several minutes; keep this page open meanwhile.'),
     h('ul', { class: 'companies' }, cards),
     h('h2', null, 'Your own files'),
     h('p', { class: 'faint' }, 'They are read inside this page and stay on your computer. The page is not allowed to connect to anything, and forgets everything when you close it.'),

@@ -345,7 +345,18 @@ fn shape(table: &str, sql: &str) -> Option<Shape> {
 }
 
 /// Every table, up to `most` rows in all. The second answer names tables that could not be read.
+#[cfg(test)]
 pub fn read(b: &[u8], most: usize) -> Res<(Database, Vec<String>)> {
+    let mut tables = vec![];
+    let (links, left_out) = each(b, most, &mut |t| tables.push(t))?;
+    let db = Database {
+        tables,
+        declared_links: links,
+    };
+    Ok((db, left_out))
+}
+/// One table after another; the links and the tables that cannot be read come at the end.
+pub fn each(b: &[u8], most: usize, take: &mut dyn FnMut(Table)) -> Res<(Vec<Link>, Vec<String>)> {
     let f = File::open(b)?;
     let mut found = vec![];
     f.rows(1, &mut |_, r| {
@@ -357,7 +368,8 @@ pub fn read(b: &[u8], most: usize) -> Res<(Database, Vec<String>)> {
         }
         Ok(())
     })?;
-    let mut db = Database::default();
+    let mut links: Vec<Link> = vec![];
+    let mut keys: Vec<(String, Vec<String>)> = vec![];
     let mut left_out = vec![];
     let mut rows = 0;
     for (name, root, sql) in found {
@@ -391,34 +403,23 @@ pub fn read(b: &[u8], most: usize) -> Res<(Database, Vec<String>)> {
             Ok(())
         })
         .map_err(|e| format!("{name}: {e}"))?;
-        db.tables.push(Table {
+        let t = Table {
             name,
             columns: columns.into_iter().map(Filler::done).collect(),
             rows: n,
-        });
-        db.declared_links.extend(shape.links);
+        };
+        let key = t.columns.iter().filter(|c| c.primary_key);
+        keys.push((t.name.clone(), key.map(|c| c.name.clone()).collect()));
+        links.extend(shape.links);
+        take(t);
     }
     // `REFERENCES party` without columns means its primary key.
-    let tables = &db.tables;
-    for l in &mut db.declared_links {
-        if l.to_columns.is_empty() {
-            let t = tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&l.to_table));
-            l.to_columns = t
-                .map(|t| {
-                    t.columns
-                        .iter()
-                        .filter(|c| c.primary_key)
-                        .map(|c| c.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
+    for l in links.iter_mut().filter(|l| l.to_columns.is_empty()) {
+        let t = keys.iter().find(|t| t.0.eq_ignore_ascii_case(&l.to_table));
+        l.to_columns = t.map(|t| t.1.clone()).unwrap_or_default();
     }
-    db.declared_links
-        .retain(|l| l.to_columns.len() == l.from_columns.len());
-    Ok((db, left_out))
+    links.retain(|l| l.to_columns.len() == l.from_columns.len());
+    Ok((links, left_out))
 }
 
 #[cfg(test)]

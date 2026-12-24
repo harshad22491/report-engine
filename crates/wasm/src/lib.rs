@@ -9,7 +9,7 @@ mod tables;
 
 use app::desk::{local::Local, store::Memory, Actor, Come, Desk, Now, Reply};
 use chrono::{DateTime, NaiveDate, Utc};
-use model::{Database, Kind};
+use model::{Database, Kind, Link, Table};
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -56,46 +56,54 @@ type Files<'a> = Vec<(String, &'a [u8])>;
 /// step number, then what is being done
 type Tell<'t> = &'t (dyn Fn(usize, &str) + Sync);
 
-fn read_data(files: &Files) -> Result<(Database, Vec<String>), String> {
-    let mut db = Database::default();
+/// Every table, one after another; gives the links and what could not be read.
+fn each_table(
+    files: &Files,
+    take: &mut dyn FnMut(Table),
+) -> Result<(Vec<Link>, Vec<String>), String> {
+    let mut links = vec![];
     let mut notes = vec![];
-    for (name, b) in files {
-        if sqlite::is_sqlite(b) {
-            let (d, left) = sqlite::read(b, MOST_ROWS).map_err(|e| format!("{name}: {e}"))?;
-            db.tables.extend(d.tables);
-            db.declared_links.extend(d.declared_links);
-            if !left.is_empty() {
-                notes.push(format!("Not read: {}.", left.join(", ")));
-            }
-        } else if b.starts_with(b"PK") || b.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
-            db.tables.extend(tables::workbook(name, b)?);
-        } else {
-            db.tables.push(tables::csv(name, b)?);
-        }
-    }
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for t in &mut db.tables {
+    let mut give = |mut t: Table| {
         let n = seen.entry(t.name.to_lowercase()).or_default();
         *n += 1;
         if *n > 1 {
             t.name = format!("{}_{n}", t.name);
         }
+        take(t);
+    };
+    for (name, b) in files {
+        if sqlite::is_sqlite(b) {
+            let (l, left) =
+                sqlite::each(b, MOST_ROWS, &mut give).map_err(|e| format!("{name}: {e}"))?;
+            links.extend(l);
+            if !left.is_empty() {
+                notes.push(format!("Not read: {}.", left.join(", ")));
+            }
+        } else if b.starts_with(b"PK") || b.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
+            tables::workbook(name, b)?.into_iter().for_each(&mut give);
+        } else {
+            give(tables::csv(name, b)?);
+        }
     }
-    if db.tables.is_empty() {
+    if seen.is_empty() {
         return Err("No table was found in the data files.".into());
     }
-    Ok((db, notes))
+    Ok((links, notes))
 }
 impl Page {
     fn open(&mut self, a: &Ask, data: Files, books: Files, tell: Tell) -> Result<Json, String> {
         tell(0, "");
-        let (db, notes) = read_data(&data)?;
-        let rows: usize = db.tables.iter().map(|t| t.rows).sum();
+        // Packed table by table for the search and read once more afterwards: memory in a browser is short.
+        let mut store = find::Store::default();
+        let (links, notes) = each_table(&data, &mut |t| store.add(t))?;
+        store.declared_links = links;
+        let rows: usize = store.tables.iter().map(|t| t.rows).sum();
         tell(
             1,
             &format!(
                 "{} tables, {rows} rows. {}",
-                db.tables.len(),
+                store.tables.len(),
                 notes.join(" ")
             ),
         );
@@ -116,9 +124,14 @@ impl Page {
             2,
             &format!("{} lists, {lines} rows. {}", regions.len(), bad.join(" ")),
         );
-        let found = find::find(&db, &regions, &find::Opts::default(), &|_, part| {
-            tell(9, &format!("{}%", (part * 100.0) as u32))
+        let found = find::find_in(&store, &regions, &find::Opts::default(), &|_, part| {
+            let (part, say) = app::desk::progress(&regions, part);
+            tell(9, &say);
+            tell(10, &part.to_string());
         });
+        drop(store);
+        let mut db = Database::default();
+        db.declared_links = each_table(&data, &mut |t| db.tables.push(t))?.0;
         tell(3, &format!("{} reports", found.len()));
         let db = Arc::new(db);
         let mut fresh = Page {

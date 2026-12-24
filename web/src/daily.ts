@@ -7,6 +7,13 @@ import { history } from './history.ts';
 import { nothing, picker } from './proof.ts';
 import type { Day, DayCell, DayColumn, DayRow } from './types.ts';
 
+/** What the database calls a row that has no name in the report itself. */
+function keyWords(r: DayRow): string {
+  if (r.by_hand) return '';
+  try {
+    return (JSON.parse(r.key.replace(/#\d+$/, '')) as unknown[]).filter((x) => typeof x === 'string' || typeof x === 'number').join(' · ');
+  } catch { return ''; }
+}
 export async function dailyScreen(root: HTMLElement, path: string[]) {
   const line = reportFrom(path[0]);
   if (!line) return fill(root, nothing());
@@ -92,7 +99,7 @@ class DayView {
   }
   row(r: DayRow, n: number, cols: (readonly [DayColumn, number])[]) {
     const { d } = this;
-    const name = cols.map(([c, i]) => (c.kind === 'Text' && !c.derived ? show(r.cells[i]!.v) : '')).find(Boolean) || `row ${n + 1}`;
+    const name = cols.map(([c, i]) => (c.kind === 'Text' && !c.derived ? show(r.cells[i]!.v) : '')).find(Boolean) || keyWords(r) || `row ${n + 1}`;
     const tools = r.gone ? h('span', { class: 'faint small' }, 'No longer in the database')
       : r.left_out ? (d.may_type ? button('Put back', (e) => this.leaveOut(r, name, true, e.currentTarget as HTMLButtonElement), { class: 'quiet small' }) : 'left out')
       : d.may_type ? button(icon('close', 14), (e) => this.leaveOut(r, name, false, e.currentTarget as HTMLButtonElement), { class: 'quiet', title: r.by_hand ? 'Remove this row' : 'Leave this row out', 'aria-label': `${r.by_hand ? 'Remove' : 'Leave out'} ${name}` }) : null;
@@ -121,7 +128,9 @@ class DayView {
         },
       });
       box.classList.toggle('changed', this.drafts.has(id));
-      return [box, said];
+      // The name of a block of columns is typed; what the database calls the row tells which one it is.
+      const about = c.derived && keyWords(r);
+      return [box, about ? h('span', { class: 'faint small' }, `In the database: ${about}`) : null, said];
     }
     if (v.by) {
       const about = `${c.heading}, ${name}: saved by ${v.by}, ${moment(v.at!)}` + (v.db !== undefined ? `. The database says ${show(v.db, look)}` : '');

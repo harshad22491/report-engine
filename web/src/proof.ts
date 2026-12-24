@@ -93,6 +93,7 @@ function rowsCard(p: Proof) {
     : chips[r.verdict] ?? chips.check!;
   const body = h('section', { class: 'card rows-card' }, h('div', { class: 'card-head' }, h('h2', null, 'Which rows are in this report'), state),
     h('p', null, r.explain ?? 'The engine found no rule for this. People decide which rows are there and add them by hand.'));
+  if (r.exact) body.append(h('details', null, h('summary', null, 'In the words of the database'), h('p', { class: 'exact' }, r.exact)));
   if (r.sql) body.append(h('details', null, h('summary', null, 'The SELECT'), h('pre', { class: 'rule', tabindex: '0' }, r.sql)));
   if (r.explain && s.rows) {
     body.append(h('p', { class: 'fact' }, h('b', null, `${s.rows_found.toLocaleString('en')} of ${s.rows.toLocaleString('en')}`), ' rows of the workbook found this way. ',
@@ -196,7 +197,8 @@ async function detail(side: HTMLElement, p: Proof, heading: string) {
         h('dt', null, 'Dates kept aside'), h('dd', null, s.held_cells ? [h('b', null, share(s.held_matched, s.held_cells)), ` ${s.held_matched} of ${s.held_cells} cells right`] : 'not tested'),
         h('dt', null, 'Dates it learnt from'), h('dd', null, s.cells ? [h('b', null, share(s.matched, s.cells)), ` ${s.matched} of ${s.cells} cells right`] : '–'),
         h('dt', null, 'How sure'), h('dd', null, `${Math.floor((c.confidence ?? 0) * 100)}%`)) : null,
-      c.rule && ruleKind ? [h('h3', null, c.verdict === 'unsure' && !c.decision ? 'Best guess, not used' : 'The rule'), h('pre', { class: 'rule', tabindex: '0' }, c.rule), lookups(c)] : null,
+      c.rule && ruleKind ? h('details', null, h('summary', null, c.verdict === 'unsure' && !c.decision ? 'Best guess, not used: the exact rule' : 'The exact rule, in the words of the database'),
+        c.exact ? h('p', { class: 'exact' }, c.exact) : null, h('pre', { class: 'rule', tabindex: '0' }, c.rule), lookups(c)) : null,
       c.formula ? [h('h3', null, 'Formula in the workbook'), h('pre', { class: 'rule' }, '=' + c.formula.replace(/^=/, ''))] : null,
       c.checked && ruleKind ? compared(c, c.checked) : null,
       !ruleKind && c.samples.length ? [h('h3', null, 'Lately in the workbook'), table(c.samples, c, false)] : null,

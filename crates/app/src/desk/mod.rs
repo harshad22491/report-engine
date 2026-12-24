@@ -3,6 +3,7 @@
 pub mod day;
 pub mod decide;
 pub mod local;
+pub mod plain;
 pub mod proof;
 pub mod store;
 pub mod text;
@@ -196,6 +197,9 @@ pub struct Report {
     /// The dates that already have entries in the old workbook.
     #[serde(default)]
     pub old_days: BTreeSet<NaiveDate>,
+    /// Columns read from the layout (a name above a block of columns) that say where a row belongs.
+    #[serde(default)]
+    pub places: Vec<bool>,
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
     pub rows: usize,
@@ -480,7 +484,10 @@ impl<S: Store> Desk<S> {
             .finding
             .rowset
             .as_ref()
-            .map(|rule| sql::explain_rows(e.rule().unwrap_or(rule)))
+            .map(|rule| e.rule().unwrap_or(rule));
+        let exact = rows_said.map(sql::explain_rows);
+        let rows_said = rows_said
+            .map(plain::rows)
             .or(r.finding.sql.as_ref().map(written::explain));
         let columns: Vec<_> = (0..r.fields.len())
             .map(|i| self.column_json(&r, &e, &decisions, i, false))
@@ -489,7 +496,7 @@ impl<S: Store> Desk<S> {
             "id": r.id, "title": r.title, "workbook": r.workbook, "layout": layout_words(&r.layout),
             "from": r.from, "to": r.to, "rows": r.rows,
             "rowset": {
-                "verdict": proof::rows_verdict(&r.finding), "explain": rows_said,
+                "verdict": proof::rows_verdict(&r.finding), "explain": rows_said, "exact": exact,
                 "score": r.finding.score, "used": e.basis.is_some(), "by_people": e.by_people(),
                 "sql": r.finding.sql.as_ref().map(|w| &w.text),
                 "filter": e.rule().or(r.finding.rowset.as_ref()).map(|x| text::pred(&x.filter)),
@@ -512,10 +519,16 @@ impl<S: Store> Desk<S> {
         let d = decisions.get(&f.heading);
         let verdict = r.verdict(i);
         // The rule itself in words; the finder's own words where there is no rule.
-        let said = ff.map(|x| match (&r.finding.rowset, &x.source) {
-            (Some(rule), Source::Rule(e) | Source::RuleThenTyped(e)) => sql::explain(rule, e),
-            _ => x.explain.clone(),
-        });
+        let source = d.and_then(|d| d.source.as_ref()).or(ff.map(|x| &x.source));
+        let rows = e.rule().or(r.finding.rowset.as_ref());
+        let said = match (rows, source) {
+            (Some(rows), Some(Source::Rule(x) | Source::RuleThenTyped(x)))
+                if r.finding.sql.is_none() =>
+            {
+                Some(plain::column(rows, x))
+            }
+            _ => ff.map(|x| x.explain.clone()),
+        };
         let mut j = json!({
             "heading": f.heading, "letter": f.letter, "derived": f.derived,
             "kind": r.habits[i].kind, "percent": f.percent, "decimals": f.decimals,
@@ -525,13 +538,12 @@ impl<S: Store> Desk<S> {
             "used": e.columns[i].word(), "decision": d.map(|d| d.json()),
         });
         if full {
-            let source = d.and_then(|d| d.source.as_ref()).or(ff.map(|x| &x.source));
             let rule = source.and_then(decide::expr_of);
             let mut checked = r.checked[i].clone();
             if let Some(c) = d.and_then(|d| d.checked.clone()) {
                 checked = Some(c);
             }
-            let joins = e.rule().or(r.finding.rowset.as_ref()).map(|x| &x.joins);
+            let joins = rows.map(|x| &x.joins);
             let extra = json!({
                 "rule": rule.map(|e| match &r.finding.sql {
                     Some(w) => match w.columns.iter().find(|c| c.0 == f.heading) {
@@ -540,6 +552,10 @@ impl<S: Store> Desk<S> {
                     },
                     None => text::expr(e),
                 }),
+                "exact": match (rows, rule) {
+                    (Some(rows), Some(x)) if r.finding.sql.is_none() => Some(sql::explain(rows, x)),
+                    _ => None,
+                },
                 "written": r.finding.sql.is_some(),
                 "lookups": joins.map(|j| j.iter().map(text::join).collect::<Vec<_>>()),
                 "table": r.finding.rowset.as_ref().map(|x| &x.table),
@@ -689,6 +705,24 @@ fn layout_words(l: &Layout) -> String {
         Layout::Cross { .. } => "Names down, days across".into(),
     }
 }
+/// How far the search is, 0 to 1, when `find` says it is at `part` of the lists: a long list counts for more.
+pub fn progress(regions: &[Region], part: f32) -> (f32, String) {
+    let weight = |r: &Region| (r.rows.len() * r.fields.len()).max(1) as f32;
+    let at = part.clamp(0.0, 1.0) * regions.len() as f32;
+    let i = (at + 1e-3) as usize;
+    let Some(now) = regions.get(i) else {
+        return (1.0, String::new());
+    };
+    let before: f32 = regions[..i].iter().map(weight).sum();
+    let all: f32 = regions.iter().map(weight).sum();
+    let done = (before + weight(now) * (at - i as f32).max(0.0)) / all;
+    let ids: Vec<&str> = regions.iter().map(|r| r.id.as_str()).collect();
+    let title = titles(&ids).swap_remove(i);
+    (
+        done,
+        format!("Report {} of {}: {title}", i + 1, regions.len()),
+    )
+}
 /// `Workbook` when it holds one list, else `Workbook: sheet`.
 fn titles(regions: &[&str]) -> Vec<String> {
     let parts: Vec<Vec<&str>> = regions.iter().map(|r| r.split(" / ").collect()).collect();
@@ -799,6 +833,7 @@ fn build(
         key: vec![],
         day_field: proof::day_column(region, Some(&finding)),
         old_days: proof::filled_days(region, &days),
+        places: proof::places(region, &days),
         from: known.iter().min().copied(),
         to: known.iter().max().copied(),
         rows: region.rows.len(),

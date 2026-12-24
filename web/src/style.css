@@ -74,6 +74,9 @@ main.waiting { opacity: .55; }
 .row.end { justify-content: flex-end; }
 .row.tight { gap: .35rem; }
 .bar { align-items: flex-end; }
+.part { display: flex; align-items: center; gap: .6rem; margin-top: .35rem; font-variant-numeric: tabular-nums; } .part progress { flex: 1; max-width: 22rem; height: .55rem; accent-color: var(--accent, #0f5c48); }
+.clock { font-variant-numeric: tabular-nums; }
+.exact { overflow-wrap: anywhere; }
 .note-card { margin-top: 0; } .note-card p { max-width: 72ch; }
 .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 1.1rem; align-items: start; }
 button, .btn { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-height: 38px; padding: .4rem .9rem; font: inherit; font-weight: 550; color: var(--ink); background: var(--panel); border: 1px solid light-dark(#b9c4bf, #46544d); border-radius: 6px; cursor: pointer; text-decoration: none; }

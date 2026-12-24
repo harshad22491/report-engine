@@ -1,9 +1,11 @@
 #!/bin/bash
 # Builds the try-it page: web/dist/try/index.html, one file with the engine and a few made-up companies inside.
 #   crates/wasm/build.sh <folder of practice companies> <company> [<company> ...]
+# `company=Book one,Book two` takes only the workbooks whose names start so. Each search runs in one browser thread:
+# choose lists that are done within about a minute and a half.
 # Only db.sqlite, books/ and company.toml of each company are read, never exam/. Nothing built is kept in git.
 set -euo pipefail
-[ $# -ge 2 ] || { sed -n 2,4p "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,6p "$0"; exit 2; }
 here=$(cd "$(dirname "$0")/../.." && pwd)
 from=$(cd "$1" && pwd); shift
 target=${CARGO_TARGET_DIR:-$here/target}

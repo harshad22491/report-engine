@@ -42,9 +42,11 @@ fn proof_shows_examples_exceptions_and_never_calls_a_weak_rule_proved() {
     assert_eq!(p["rowset"]["used"], true);
     let said = p["rowset"]["explain"].as_str().unwrap();
     assert!(
-        said.contains("made_on") && said.contains("status"),
+        said.contains("made on") && said.contains("status"),
         "{said}"
     );
+    let exact = p["rowset"]["exact"].as_str().unwrap();
+    assert!(exact.contains("made_on is the report date"), "{exact}");
 
     let a = o
         .ask(
