@@ -9,7 +9,7 @@ mod quick;
 mod sqlite;
 mod tables;
 
-use app::desk::{local::Local, store::Memory, Actor, Come, Desk, Now, Reply};
+use app::desk::{local::Local, store::Memory, text::count, Actor, Come, Desk, Now, Reply};
 use chrono::{DateTime, NaiveDate, Utc};
 use model::{Database, Kind, Link, Table};
 use serde::Deserialize;
@@ -108,8 +108,9 @@ impl Page {
         tell(
             1,
             &format!(
-                "{} tables, {rows} rows. {}",
-                store.tables.len(),
+                "{}, {}. {}",
+                count(store.tables.len(), "table"),
+                count(rows, "row"),
                 notes.join(" ")
             ),
         );
@@ -128,7 +129,12 @@ impl Page {
         let lines: usize = regions.iter().map(|r| r.rows.len()).sum();
         tell(
             2,
-            &format!("{} lists, {lines} rows. {}", regions.len(), bad.join(" ")),
+            &format!(
+                "{}, {}. {}",
+                count(regions.len(), "list"),
+                count(lines, "row"),
+                bad.join(" ")
+            ),
         );
         let found = find::find_in(&store, &regions, &find::Opts::default(), &|_, part| {
             let (part, next, say) = app::desk::progress(&regions, part);

@@ -39,7 +39,7 @@ function running(root: HTMLElement, p: Progress) {
     clock.textContent = p.seconds != null ? `${p.running ? 'At work for' : 'Took'} ${Math.floor(p.seconds / 60)}:${String(p.seconds % 60).padStart(2, '0')}` : '';
     fill(foot, p.error ? [h('p', { class: 'problem', role: 'alert' }, p.error), button('Back', async () => { await app.back.clear().catch(() => {}); location.hash = link('setup'); app.redraw(); })] : null);
   };
-  fill(root, h('header', { class: 'page-head' }, head, h('p', { class: 'faint' }, 'This can take some minutes on a big database. You can leave this screen; the work goes on.')), h('section', { class: 'card' }, list, foot));
+  fill(root, h('header', { class: 'page-head' }, head, h('p', { class: 'faint' }, 'This can take some minutes on a big database. You can leave this screen; the work goes on.')), h('section', { class: 'card' }, list, clock, foot));
   draw(p);
   if (p.running && !watching) void watch(draw);
 }
@@ -99,7 +99,7 @@ function tryStart(root: HTMLElement) {
       h('p', null, 'This page shows the automatic search, which finds the simpler rules by itself. For a real company an AI proposes one database query per report, and the engine proves or refuses it on months the AI has not seen.'),
       h('p', null, 'The daily work after that needs no AI, and everything stays on the company’s own PC.')),
     h('h2', null, 'Made-up companies'),
-    h('p', { class: 'faint' }, 'These companies, their people and their figures are invented for practice. How well the engine does on them says little about how it will do on yours. A search in the browser takes one to several minutes; keep this page open meanwhile.'),
+    h('p', { class: 'faint' }, 'These companies, their people and their figures are invented for practice. How well the engine does on them says little about how it will do on yours. The search takes about a minute or two in the browser; keep this page open meanwhile.'),
     h('ul', { class: 'companies' }, cards),
     h('h2', null, 'Your own files'),
     h('p', { class: 'faint' }, 'They are read inside this page and stay on your computer. The page is not allowed to connect to anything, and forgets everything when you close it.'),

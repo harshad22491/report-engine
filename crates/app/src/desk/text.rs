@@ -88,6 +88,10 @@ fn name(s: &str) -> String {
         format!("[{}]", s.replace(']', "]]"))
     }
 }
+/// "1 list", "12 lists"
+pub fn count(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
 pub fn value(v: &Value) -> String {
     match v {
         Value::Null => "blank".into(),

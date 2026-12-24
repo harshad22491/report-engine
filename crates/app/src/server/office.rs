@@ -774,7 +774,7 @@ impl Office {
             return Err(format!("The list “{}” is not in the Excel files here. Were the definitions proven with other files?", f.region));
         }
         let n: usize = lists.len();
-        held(&self.job).next(Some(format!("{n} lists")));
+        held(&self.job).next(Some(text::count(n, "list")));
         // The tables themselves are only needed for rules of the finder.
         let db = match findings.iter().all(|f| f.rowset.is_none()) {
             true => Arc::default(),
@@ -863,7 +863,12 @@ impl Office {
             ));
         }
         let lines: usize = regions.iter().map(|r| r.rows.len()).sum();
-        let about = format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" "));
+        let about = format!(
+            "{}, {}. {}",
+            text::count(regions.len(), "list"),
+            text::count(lines, "row"),
+            notes.join(" ")
+        );
         held(&self.job).next(Some(about.trim().to_string()));
         let server = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
         let wanted = if server { &regions[..] } else { &[] };
@@ -877,7 +882,11 @@ impl Office {
             false => (pack(s.as_mut(), &|t| held(&self.job).say(t))?, None, vec![]),
         };
         let rows: usize = store.tables.iter().map(|t| t.rows).sum();
-        let mut about = format!("{} tables, {rows} rows", store.tables.len());
+        let mut about = format!(
+            "{}, {}",
+            text::count(store.tables.len(), "table"),
+            text::count(rows, "row")
+        );
         if !left.is_empty() {
             about += &format!(". Not read: {}", left.join("; "));
         }

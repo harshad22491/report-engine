@@ -275,6 +275,23 @@ impl<'r> Names<'r> {
             Expr::ReportDate => "the report date".into(),
             Expr::Const(v) => constant(v),
             Expr::Call { f, args } => self.call(*f, args),
+            // A sum over the lines of each paper, then over the papers: one sum to a reader.
+            Expr::Agg {
+                f: AggFunc::Sum,
+                of,
+                filter: Pred::True,
+                over: None,
+            } if matches!(
+                **of,
+                Expr::Agg {
+                    f: AggFunc::Sum,
+                    over: Some(_),
+                    ..
+                }
+            ) =>
+            {
+                self.expr(of)
+            }
             Expr::Agg {
                 f,
                 of,
