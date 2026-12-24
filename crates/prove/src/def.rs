@@ -43,6 +43,8 @@ pub struct Def {
     pub day: Option<String>,
     /// People decide which lines there are; the SELECT only fills them.
     pub rows_by_people: bool,
+    /// Why this list is no report to set up.
+    pub skip: Option<String>,
     pub columns: Vec<(String, Verdict, String)>,
     /// As it goes to the database (made-up words turned back).
     pub sql: String,
@@ -60,9 +62,46 @@ pub fn load(w: &Work, name: &str, m: &Mask) -> Res<Def> {
     // a report whose columns are all typed needs no SELECT
     let shown = read("sql").unwrap_or_default();
     let mut d = parse(&source, m).map_err(|e| format!("reports/{name}.toml: {e}"))?;
-    d.sql = m.undo_sql(shown.trim());
-    d.shown = shown.trim().to_string();
+    let shown = plain(&shown);
+    d.sql = m.undo_sql(&shown);
+    d.shown = shown;
     Ok(d)
+}
+/// The statement without its comments, which the guard does not let through.
+pub fn plain(sql: &str) -> String {
+    let c: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut end: Option<char> = None;
+    while i < c.len() {
+        if let Some(e) = end {
+            if c[i] == e {
+                end = None;
+            }
+        } else if c[i] == '-' && c.get(i + 1) == Some(&'-') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            out.push(' ');
+            continue;
+        } else {
+            end = match c[i] {
+                '[' => Some(']'),
+                q @ ('\'' | '"' | '`') => Some(q),
+                _ => None,
+            };
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out.trim().to_string()
 }
 fn value(v: &toml::Value, m: &Mask) -> Value {
     match v {
@@ -77,10 +116,10 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
     let t: toml::Table = toml::from_str(s).map_err(|e| e.to_string())?;
     if let Some(k) = t
         .keys()
-        .find(|k| !["key", "day", "rows", "columns", "note"].contains(&k.as_str()))
+        .find(|k| !["key", "day", "rows", "columns", "note", "skip"].contains(&k.as_str()))
     {
         return Err(format!(
-            "{k} is not known; there are key, day, rows, note and [columns]"
+            "{k} is not known; there are key, day, rows, skip, note and [columns]"
         ));
     }
     let list = |n: &str| -> Res<Vec<String>> {
@@ -103,10 +142,13 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
         Some("people") => true,
         _ => return Err("rows is \"sql\" or \"people\"".into()),
     };
+    let skip = t.get("skip").and_then(|s| s.as_str()).map(String::from);
     let mut columns = vec![];
+    let none = toml::Table::new();
     let cols = t
         .get("columns")
         .and_then(|c| c.as_table())
+        .or(skip.as_ref().map(|_| &none))
         .ok_or("[columns] is missing")?;
     for (h, v) in cols {
         let (word, more) = match v {
@@ -147,6 +189,7 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
         key: list("key")?,
         day: list("day")?.pop(),
         rows_by_people,
+        skip,
         columns,
         sql: String::new(),
         shown: String::new(),
@@ -196,6 +239,11 @@ mod tests {
             .any(|c| c.1 == Verdict::Running(Some("sheet".into()))));
         assert!(parse("[columns]\nA = \"guess\"", &Mask::off()).is_err());
         assert!(parse("sort = 1\n[columns]", &Mask::off()).is_err());
+    }
+    #[test]
+    fn comments_go() {
+        let q = "-- what it is\nSELECT '--x' a, \"/*\" /* no */ FROM t -- end";
+        assert_eq!(plain(q), "SELECT '--x' a, \"/*\"   FROM t");
     }
     #[test]
     fn names() {

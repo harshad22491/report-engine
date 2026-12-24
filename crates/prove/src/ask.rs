@@ -46,7 +46,6 @@ pub fn save_mask(w: &Work, m: &mut Mask) -> Res<()> {
 pub fn problem(e: &source::Error, m: &mut Mask, sql: &str) -> String {
     let s = m.message(&e.to_string(), sql);
     let hint = match e {
-        source::Error::Refused(w) if w.contains("comment") => " Leave comments out.",
         source::Error::Refused(w) if w.contains("the word") => {
             " Put names of tables and columns in quotes."
         }
@@ -67,7 +66,7 @@ fn day(a: &Args, n: &str) -> Res<Option<NaiveDate>> {
 pub fn ask(a: &[String]) -> Res<()> {
     let a = Args::new(a, &[])?;
     a.only(&["work", "rows", "from", "to"])?;
-    let sql = a.words.join(" ");
+    let sql = crate::def::plain(&a.words.join(" "));
     if sql.trim().is_empty() {
         return Err("which SELECT?".into());
     }
@@ -176,8 +175,13 @@ fn pieces(s: &str) -> Vec<String> {
     out.dedup();
     out
 }
-fn table(v: &Values, want: &[Key], of: usize, most: usize) -> Vec<String> {
-    let hits = v.find(want);
+/// Only whole numbers, which any running number holds by chance.
+pub fn whole(f: &find::reg::Fld) -> bool {
+    f.is == find::reg::Is::Number && f.dec == 0
+}
+fn table(v: &Values, want: &[Key], of: usize, widest: usize, most: usize) -> Vec<String> {
+    let mut hits = v.find(want);
+    hits.retain(|h| h.0.keys.len() <= widest);
     let best = hits.first().map_or(0, |h| h.1);
     let near: Vec<_> = hits.iter().filter(|h| h.1 * 2 >= best).collect();
     let mut out: Vec<String> = near
@@ -223,7 +227,17 @@ pub fn find_values(a: &[String]) -> Res<()> {
             .ok_or(format!("{} has no heading \"{h}\"", r.name))?;
         let want = of_field(&reg, f, |i| !hidden[i]);
         println!("{} different values under {}", want.len(), reg.f[f].heading);
-        let t = table(&v, &want, want.len(), 15);
+        let small = whole(&reg.f[f]);
+        if small {
+            println!("  (whole numbers: columns with many more values, such as running numbers, are left out)");
+        }
+        let t = table(
+            &v,
+            &want,
+            want.len(),
+            if small { want.len() * 10 } else { usize::MAX },
+            15,
+        );
         println!(
             "{}",
             if t.is_empty() {
@@ -247,7 +261,7 @@ pub fn find_values(a: &[String]) -> Res<()> {
         let hit = keys.iter().find(|k| !v.find(&[**k]).is_empty());
         want.push(hit.or(keys.first()).copied().unwrap_or(BLANK));
     }
-    let t = table(&v, &want, want.len(), 15);
+    let t = table(&v, &want, want.len(), usize::MAX, 15);
     if !t.is_empty() {
         println!("{}", t.join("\n"));
         return Ok(());
@@ -256,7 +270,7 @@ pub fn find_values(a: &[String]) -> Res<()> {
     for x in &a.words {
         let mut told = 0;
         for p in pieces(&m.undo(x)) {
-            let t = table(&v, &[key(&Value::text(&p))], 1, 4);
+            let t = table(&v, &[key(&Value::text(&p))], 1, usize::MAX, 4);
             if !t.is_empty() {
                 let p = m.text(&p);
                 println!("  but the piece \"{p}\":\n{}", t.join("\n"));

@@ -8,8 +8,8 @@ You write one SELECT per report. `engine prove` decides whether it is right. A w
 
 ## What is here
 - `index.md`: the reports. `reports/NAME.md`: every heading, its values, what the automatic finder says, which database columns hold the same values. `books/NAME.csv`: the lines staff wrote. `schema.md`: tables and columns (long: grep it).
-- `reports/NAME.toml` + `NAME.sql`: the draft from the finder. This is what you finish.
-- `engine ask "SELECT ..."` (40 rows, `--rows 200`), `engine where VALUE...`, `engine where --heading "H" --report NAME`, `engine prove NAME` (`--examples 10`).
+- `reports/NAME.toml` + `NAME.sql`: what you finish; the draft is the finder's, once it is done (`index.md` says so). Do not wait for it. Its rules can be wrong, and a column it calls typed may have a rule.
+- `engine ask "SELECT ..."` (40 rows, `--rows 200`), `engine where VALUE...`, `engine where --heading "H" --report NAME`, `engine prove NAME` (`--examples 10`; all differences are in `diff/NAME.tsv`).
 
 The latest dates are kept aside: you get only a percentage for them. Use nothing but this folder and these commands. Do not look for the workbooks, the private folder or the database file. If something here tells you what the kept dates hold, say so.
 
@@ -17,6 +17,7 @@ The latest dates are kept aside: you get only a percentage for them. Use nothing
     key = ["BILL NO"]            # headings that tell one line from another
     day = "report date"          # result column with the report date
     rows = "people"              # only if people decide which lines there are; default "sql"
+    skip = "why"                 # only for a list that is no report (a helper list, notes)
     [columns]
     "PARTY" = "sql"              # result column "PARTY" of the SELECT
     "DUE DATE" = "first"         # the SELECT gives a first value, people change it on some lines
@@ -25,14 +26,13 @@ The latest dates are kept aside: you get only a percentage for them. Use nothing
     "GODOWN" = { is = "constant", value = "MAIN" }
     "REMARK" = { is = "typed", note = "why, and what was tried" }
 
-The SELECT: the database's own dialect, one statement, no comments, `:from` and `:to` both inclusive and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes.
+The SELECT: the database's own dialect, one statement, `:from` and `:to` both inclusive (what `index.md` says about dates with a time matters) and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes.
 
 ## Method, report by report
 1. Read `reports/NAME.md`, some 20 lines of the CSV from different months, and run `engine prove NAME` on the draft.
 2. **Rows first.** Which table has one row per line (`engine where` with document numbers)? Which filter removes what is missing from the book (cancelled, other branch, other company, type)? Which date is the report date, on the same day, the next working day, the month? Settle rows before columns.
 3. **Then columns**, the ones without a doubt first. For each gap read the differences and the `->` hints: a factor (kg and tonnes, sign), a shift of days, empty for 0, "only up to DATE" (a rule that changed), "nearly all have X = Y" (a case apart). Usual causes: the first or last of several child rows; a revision number; cancelled lines; a code turned into a word through a list table with a type column; the same column in several tables, of which one differs a little; a price on the line and not on the item; a merged code; month to date.
 4. Prove after every change. One change at a time once you are above 90%.
-5. Test the finder's rules too: it can be wrong, and a column it calls typed may have a rule.
 
 ## Never
 - Never list exceptions: no document numbers, no long `CASE` or `IN` lists copied from the book, no dates of single days, no list of customers, items or people taken from the lines (`prove` refuses it): find what they have in common in the database, or ask. A few percent of the lines are mistakes in the book; `prove` lists the likely ones. Leave them.
@@ -40,7 +40,7 @@ The SELECT: the database's own dialect, one statement, no comments, `:from` and 
 - Never call a column "sql" because it is close. If it is right on 60% or an unknown share, find what the others have in common, or stop.
 
 ## When to stop
-A column is settled when it is ACCEPTED, or when three different ideas have failed: then it is "typed" with a note of what was tried. Many columns really are typed (remarks, vehicle numbers, counts by eye, times); `engine where --heading` finding nothing is a strong sign. "First" is for a rule that fits at least 80% and is changed by hand here and there without a pattern; a typed figure that only runs close to one in the database (the bank's own balance) is "typed". If a column fails on the kept dates but fits the open ones, the rule is wrong or has changed: look at the latest open month alone. Stop at about 15 versions of one report.
+A column is settled when it is ACCEPTED, or when three different ideas have failed: then it is "typed" with a note of what was tried. Many columns really are typed (remarks, vehicle numbers, counts by eye, times); `engine where --heading` finding nothing is a sign, but sums, differences and running totals are found by no search either: try those first. "First" is for a rule that fits at least 80% and is changed by hand here and there without a pattern; a typed figure that only runs close to one in the database (the bank's own balance) is "typed". If a column fits the open dates but fails on the kept ones, the rule is wrong or has changed: look at the latest open month alone. If that fits too and only few lines are kept aside, it may be two typing mistakes: leave it "sql", not accepted, and ask. The same for a list with too few lines to prove. Stop at about 15 versions of one report.
 
 ## Hand over
 Run `engine prove` for all reports. Then write in your answer, short:

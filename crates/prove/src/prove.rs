@@ -38,9 +38,10 @@ impl Tally {
         let p = (self.rate() * 100.0).round() as usize;
         format!("{}%", if self.right < self.all { p.min(99) } else { p })
     }
-    /// At least `share` right; one slip is allowed among eight or more.
+    /// At least `share` right; one slip is allowed among eight or more, two among twenty.
     fn holds(&self, share: f64) -> bool {
-        self.rate() >= share || self.all >= 8 && self.all - self.right <= 1
+        let slips = [8, 20].iter().filter(|n| self.all >= **n).count();
+        self.rate() >= share || self.all - self.right <= slips && slips > 0
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,8 @@ pub struct Proof {
     pub rows: RowsResult,
     pub columns: Vec<ColumnResult>,
     pub finding: Finding,
+    /// Every difference on open dates, one per line, for `diff/NAME.tsv`.
+    pub differences: String,
     /// For the analyst; masked, and never about the dates kept aside.
     pub text: String,
     pub done: bool,
@@ -118,6 +121,12 @@ pub fn prove(a: &[String]) -> Res<()> {
                 continue;
             }
         };
+        if let Some(why) = &d.skip {
+            println!("== {}: left out: {why}\n", r.name);
+            short_list.push(format!("{}: left out", r.name));
+            findings.remove(&r.region);
+            continue;
+        }
         log(&w, "prove", &format!("{} {}", r.name, d.shown));
         let seen = tries.entry(r.name.clone()).or_default();
         let h = seal(&format!("{}{}", d.source, d.shown));
@@ -134,16 +143,25 @@ pub fn prove(a: &[String]) -> Res<()> {
             if brief { 0 } else { examples },
         ) {
             Ok(p) => {
+                w.write(&format!("diff/{}.tsv", r.name), &p.differences)?;
                 print!("{}", p.text);
                 if n > 15 {
                     println!("CAUTION this is version {n}. The dates kept aside have been asked so often that they prove less; settle what is left as typed or ask the client.");
                 }
                 println!();
-                let ok = p.columns.iter().filter(|c| c.say == Say::Accepted).count();
+                let count =
+                    |t: &dyn Fn(&ColumnResult) -> bool| p.columns.iter().filter(|c| t(c)).count();
+                let sure = |c: &ColumnResult| c.say == Say::Accepted;
+                let typed = |c: &ColumnResult| c.verdict == Some(Verdict::Typed);
+                let selected = |c: &ColumnResult| c.verdict.as_ref().is_some_and(|v| v.selects());
                 short_list.push(format!(
-                    "{}: {ok} of {} columns accepted, rows {}{}",
+                    "{}: {} columns: {} from the database, {} formula or fixed, {} typed, {} NOT SURE; rows {}{}",
                     r.name,
                     p.columns.len(),
+                    count(&|c| sure(c) && selected(c)),
+                    count(&|c| sure(c) && !selected(c) && !typed(c)),
+                    count(&typed),
+                    count(&|c| !sure(c)),
                     if p.rows.ok {
                         "accepted"
                     } else {
@@ -442,6 +460,7 @@ pub fn check(
         uniq.retain(|d| *d >= from && *d <= to);
         uniq.dedup();
         let mut bad = vec![];
+        let mut nothing = 0;
         for q in [uniq.len() / 3, uniq.len() / 2, uniq.len() - 1] {
             let a = uniq[q];
             let z = if monthly {
@@ -462,6 +481,7 @@ pub fn check(
                 .map(|i| &made.rows[i]));
             if whole != sum(&mut one.rows.iter()) && !bad.contains(&a) {
                 bad.push(a);
+                nothing += one.rows.is_empty() as usize;
             }
         }
         if !bad.is_empty() {
@@ -475,9 +495,10 @@ pub fn check(
                 .collect();
             alarms.push((
                 alarm::Kind::Note,
-                format!("asked for one {} alone, the SELECT gives other rows or values than within the whole period{}. The app asks for single days: work every value out from the row's own report date, not from :from or :to",
+                format!("asked for one {} alone, the SELECT gives other rows or values than within the whole period{}. The app asks for single days. {}",
                     if monthly { "month" } else { "day" },
-                    if shown.is_empty() { String::new() } else { format!(" (try {})", shown.join(", ")) }),
+                    if shown.is_empty() { String::new() } else { format!(" (try {})", shown.join(", ")) },
+                    if nothing > 0 { "It gives nothing at all then: the date has a time in it, compare the day only" } else { "Work every value out from the row's own report date, not from :from or :to" }),
             ));
         }
     }
@@ -532,6 +553,7 @@ pub fn check(
     // columns
     let mut columns = vec![];
     let mut notes: Vec<String> = vec![];
+    let mut all_differences = String::from("heading\tat\tdate\tkey\tworkbook\tselect\n");
     for (i, f) in reg.f.iter().enumerate() {
         let mut c = ColumnResult {
             heading: f.heading.clone(),
@@ -558,17 +580,35 @@ pub fn check(
                 }
                 c.beyond = beyond(f, &pairs, &made, x, (c.open.right + c.kept.right) as f64);
                 judge(&mut c, v == &Verdict::First, single);
-                if (v == &Verdict::First || c.say == Say::NotSure) && examples > 0 {
-                    let bad: Vec<Pair> = pairs
-                        .iter()
-                        .copied()
-                        .filter(|(l, q)| !kept[*l] && !same(f, &f.y[*l], &made.rows[*q][x]))
-                        .collect();
-                    if !bad.is_empty() {
-                        notes.push(differences(
-                            &reg, i, &pairs, &bad, &made, x, &kept, &keys, m, examples,
-                        ));
-                    }
+                let bad: Vec<Pair> = pairs
+                    .iter()
+                    .copied()
+                    .filter(|(l, q)| !kept[*l] && !same(f, &f.y[*l], &made.rows[*q][x]))
+                    .collect();
+                let am = m.factor.is_some()
+                    && (amounts(&f.y) || amounts(made.rows.iter().map(|r| &r[x])));
+                let one = |s: String| s.replace(['\t', '\n', '\r'], " ");
+                for (l, q) in &bad {
+                    all_differences += &format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\n",
+                        f.heading,
+                        reg.at(i, *l),
+                        reg.d[*l].map_or(String::new(), |d| d.to_string()),
+                        keys.iter()
+                            .map(|k| m.value(&reg.f[*k].y[*l], false))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                        one(m.value(&f.y[*l], am)),
+                        one(m.value(&made.rows[*q][x], am))
+                    );
+                }
+                if (v == &Verdict::First || c.say == Say::NotSure)
+                    && examples > 0
+                    && !bad.is_empty()
+                {
+                    notes.push(differences(
+                        &reg, i, &pairs, &bad, &made, x, &kept, &keys, m, examples,
+                    ));
                 }
             }
             Verdict::Formula => {
@@ -734,6 +774,9 @@ pub fn check(
         for t in &notes {
             out += t;
         }
+        if !notes.is_empty() {
+            out += &format!("All differences on open dates: diff/{}.tsv\n", r.name);
+        }
     }
 
     let finding = report(
@@ -784,6 +827,7 @@ pub fn check(
         out += "All settled.\n";
     }
     Ok(Proof {
+        differences: all_differences,
         rows,
         columns,
         finding,
@@ -819,7 +863,7 @@ fn judge(c: &mut ColumnResult, first: bool, single: bool) {
         .into()
     } else if !k.holds(0.95) {
         if o.holds(0.95) {
-            "fails on the dates kept aside"
+            "fits the open dates, fails on the dates kept aside: a rule that changed, or a wrong one"
         } else {
             "not right often enough"
         }
@@ -922,36 +966,65 @@ fn pair(
     let mut used = vec![false; made.rows.len()];
     let mut left: Vec<usize> = vec![];
     // best first within a group of candidates
-    let mut greedy =
-        |ls: &[usize], xs: &[usize], least: f32, used: &mut Vec<bool>, left: &mut Vec<usize>| {
-            let mut all: Vec<(f32, usize, usize)> = ls
-                .iter()
-                .flat_map(|l| xs.iter().map(move |x| (*l, *x)))
-                .map(|(l, x)| (likeness(l, x), l, x))
-                .filter(|c| c.0 >= least)
-                .collect();
-            all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut done: HashSet<usize> = HashSet::new();
-            for (_, l, x) in all {
-                if !used[x] && !done.contains(&l) {
-                    used[x] = true;
-                    done.insert(l);
-                    out.push((l, x));
-                }
+    let greedy = |ls: &[usize],
+                  xs: &[usize],
+                  least: f32,
+                  used: &mut Vec<bool>,
+                  left: &mut Vec<usize>,
+                  out: &mut Vec<Pair>| {
+        let mut all: Vec<(f32, usize, usize)> = ls
+            .iter()
+            .flat_map(|l| xs.iter().map(move |x| (*l, *x)))
+            .map(|(l, x)| (likeness(l, x), l, x))
+            .filter(|c| c.0 >= least)
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut done: HashSet<usize> = HashSet::new();
+        for (_, l, x) in all {
+            if !used[x] && !done.contains(&l) {
+                used[x] = true;
+                done.insert(l);
+                out.push((l, x));
             }
-            left.extend(ls.iter().filter(|l| !done.contains(l)));
-        };
+        }
+        left.extend(ls.iter().filter(|l| !done.contains(l)));
+    };
     for (k, ls) in &group {
         match by.get(k) {
-            Some(xs) if ls.len() * xs.len() <= 250_000 => greedy(ls, xs, 0.0, &mut used, &mut left),
+            Some(xs) if ls.len() * xs.len() <= 250_000 => {
+                greedy(ls, xs, 0.0, &mut used, &mut left, &mut out)
+            }
             _ => left.extend(ls),
         }
+    }
+    // two mistyped keys can point at each other's rows: let go of pairs that share far less than the rest
+    if cols.len() > keys.len() + 2 {
+        let mut like: Vec<f32> = out.iter().map(|p| likeness(p.0, p.1)).collect();
+        like.sort_by(f32::total_cmp);
+        let usual = like.get(like.len() / 2).copied().unwrap_or(0.0);
+        out.retain(|p| {
+            let ok = likeness(p.0, p.1) >= usual * 0.4;
+            if !ok {
+                used[p.1] = false;
+                left.push(p.0);
+            }
+            ok
+        });
     }
     // a mistyped key: the other columns say which row it is
     let free: Vec<usize> = (0..made.rows.len()).filter(|x| !used[*x]).collect();
     let rest = std::mem::take(&mut left);
     if cols.len() > keys.len() + 1 && free.len().saturating_mul(rest.len()) <= 4_000_000 {
-        greedy(&rest, &free, 0.6, &mut used, &mut left);
+        greedy(&rest, &free, 0.6, &mut used, &mut left, &mut out);
+    } else {
+        left = rest;
+    }
+    // what no other row fits better goes by its key after all
+    for l in std::mem::take(&mut left) {
+        let xs: Vec<usize> = by.get(&k_line(l)).map_or(vec![], |x| {
+            x.iter().copied().filter(|x| !used[*x]).collect()
+        });
+        greedy(&[l], &xs, 0.0, &mut used, &mut left, &mut out);
     }
     out.sort();
     (out, twice)
@@ -1008,11 +1081,11 @@ fn common(reg: &Reg, bad: &[usize], all: &[usize], own: usize, m: &mut Mask) -> 
         let (lo, hi) = (d[d.len() / 20], d[d.len() - 1 - d.len() / 20]);
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x <= hi));
         if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 {
-            out += &format!("  -> only up to {hi}: did the rule change then?\n");
+            out += &format!("  -> only up to {hi}: did the rule change soon after? Look at the lines around it\n");
         }
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x >= lo));
         if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 {
-            out += &format!("  -> only from {lo} on: did the rule change then?\n");
+            out += &format!("  -> only from {lo} on: did the rule change then or shortly before? Look at the lines around it\n");
         }
     }
     let mut told = 0;

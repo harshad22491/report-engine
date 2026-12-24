@@ -211,3 +211,27 @@ fn a_typed_column_called_a_rule() {
     .unwrap();
     assert_eq!(say(&p, "NOTE"), Say::NotSure, "{}", p.text);
 }
+
+/// Two lines whose numbers were typed so that each points at the other's row, and one comment.
+#[test]
+fn crossed_keys() {
+    let mut w = world("crossed");
+    let no = |w: &World, i: usize| w.region.rows[i].cells[1].value.clone();
+    let (a, b) = (no(&w, 12), no(&w, 40));
+    w.region.rows[12].cells[1].value = b;
+    w.region.rows[40].cells[1].value = a;
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+    let wrong: Vec<&str> = p
+        .finding
+        .mistakes
+        .iter()
+        .map(|m| m.heading.as_str())
+        .collect();
+    assert_eq!(
+        wrong.iter().filter(|h| **h == "PAPER").count(),
+        2,
+        "{wrong:?}"
+    );
+    assert_eq!(wrong.len(), 3, "{wrong:?}");
+}

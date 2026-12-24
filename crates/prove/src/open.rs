@@ -463,6 +463,7 @@ fn about(
                 .find(&want)
                 .into_iter()
                 .filter(|x| x.1 * 10 >= want.len() * 3)
+                .filter(|x| !crate::ask::whole(h) || x.0.keys.len() <= want.len() * 10)
                 .take(4)
                 .map(|(c, n, _)| format!("{}.{} {}%", c.table, c.column, n * 100 / want.len()))
                 .collect();
@@ -539,7 +540,21 @@ fn draft(
     let select = f
         .and_then(|f| sql::select_finding(db, f, to, &sql::Opts::default()))
         .and_then(|r| r.ok())
-        .map(|q| q.sql);
+        .map(|q| {
+            // one spelling of the two dates in every dialect
+            let mut s = crate::def::plain(&q.sql);
+            for (a, b) in [
+                ("?1", ":from"),
+                ("?2", ":to"),
+                ("@P1", ":from"),
+                ("@P2", ":to"),
+                ("$1", ":from"),
+                ("$2", ":to"),
+            ] {
+                s = s.replace(a, b);
+            }
+            s + "\n"
+        });
     let key: Vec<String> = key_of(reg, f.filter(|_| select.is_some()))
         .iter()
         .map(|i| q(&reg.f[*i].heading))
@@ -662,6 +677,10 @@ impl Pages<'_> {
                 source::Dialect::MySql => "MySQL",
             }
         );
+        out += match self.dialect {
+            source::Dialect::Sqlite => "Dates are texts here, often with a time (`2026-06-01 00:00:00`), and :from and :to are `2026-06-01`: compare `date(x) BETWEEN :from AND :to`, or the last day is lost. `engine ask` shows a date without its time when that is 00:00.\n",
+            _ => "Dates may carry a time: write `x >= :from AND x < :to + one day`, or the last day is lost.\n",
+        };
         if p.mask {
             out += "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n";
         }
