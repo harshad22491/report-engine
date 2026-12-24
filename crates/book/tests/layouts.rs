@@ -1,0 +1,76 @@
+//! Makes workbooks with the Python generator in `tests/make` and measures reader and writer on them.
+//! Nothing is kept: the books go to the build folder. Without python3 and openpyxl the tests do nothing.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn programs() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors().nth(2).unwrap().join("examples")
+}
+fn python(script: &str, args: &[&str]) -> Option<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/make");
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg(dir.join(script))
+        .args(args)
+        .current_dir(&dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let bad = String::from_utf8_lossy(&out.stderr);
+    if bad.contains("No module named 'openpyxl'") {
+        return None;
+    }
+    assert!(out.status.success(), "{script}: {text}{bad}");
+    Some(text)
+}
+fn books(set: &str, args: &[&str]) -> Option<String> {
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(set);
+    let _ = std::fs::remove_dir_all(&to);
+    let to = to.to_string_lossy().into_owned();
+    let mut all = vec![to.as_str()];
+    all.extend(args);
+    python(if set == "made" { "make.py" } else { "nasty.py" }, &all)?;
+    Some(to)
+}
+fn check(set: &str, args: &[&str]) {
+    let Some(folder) = books(set, args) else {
+        return eprintln!("skipped: python3 with openpyxl is needed");
+    };
+    let programs = programs();
+    let regions = programs.join("regions").to_string_lossy().into_owned();
+    let read = python("score.py", &[&folder, &regions, "-v"]).unwrap();
+    assert!(
+        read.contains("regions") && read.matches("100.0%").count() == 2,
+        "{read}"
+    );
+    let to = format!("{folder}-filled");
+    let filled = python(
+        "fill.py",
+        &[&folder, &programs.to_string_lossy(), &to, "--nocalc", "-v"],
+    )
+    .unwrap();
+    assert!(
+        filled.contains("right") && !filled.lines().any(|l| l.starts_with("wrong")),
+        "{filled}"
+    );
+}
+#[test]
+fn common_layouts() {
+    check("made", &[]);
+}
+#[test]
+fn nasty_layouts() {
+    check("nasty", &["20", "1"]);
+}
+/// Everything on one workbook: charts, pictures, rules, names, tables. Needs LibreOffice as well.
+#[test]
+#[ignore = "starts LibreOffice"]
+fn everything_else_survives() {
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join("keep");
+    let text = python(
+        "keep.py",
+        &[&programs().to_string_lossy(), &to.to_string_lossy()],
+    );
+    assert!(text.is_none_or(|t| !t.contains("WRONG")));
+}

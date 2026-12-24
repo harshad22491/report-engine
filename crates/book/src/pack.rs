@@ -13,7 +13,7 @@ pub(crate) struct Pack<'a> {
 impl<'a> Pack<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
         let zip = zip::ZipArchive::new(Cursor::new(bytes))
-            .map_err(|_| "This is not an Excel workbook, or it is damaged.".to_string())?;
+            .map_err(|_| if bytes.starts_with(b"\xD0\xCF\x11\xE0") { "An old .xls workbook (or one with a password) can be read but not filled. Save it as .xlsx first." } else { "This is not an Excel workbook, or it is damaged." }.to_string())?;
         if zip.index_for_name("xl/workbook.bin").is_some() {
             return Err(
                 "A .xlsb workbook can be read but not filled. Save it as .xlsx first.".into(),
