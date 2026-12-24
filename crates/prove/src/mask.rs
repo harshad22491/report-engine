@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 /// Words nobody is recognised by. Shown even when they stand in a personal column.
 #[rustfmt::skip]
 const PLAIN: &[&str] = &[
-    "mr", "mrs", "miss", "smt", "shri", "sri", "prof", "and", "the", "for", "ltd", "pvt", "llp", "inc", "company",
+    "mr", "mrs", "miss", "master", "baby", "smt", "shri", "sri", "prof", "and", "the", "for", "ltd", "pvt", "llp", "inc", "company",
     "limited", "private", "yes", "not", "nil", "none", "null", "total", "cash", "credit", "debit", "card", "bank",
     "open", "close", "closed", "paid", "pending", "cancel", "cancelled", "return", "returned", "sale", "sales",
     "purchase", "issue", "receipt", "payment", "journal", "contra", "opening", "closing", "self", "direct", "own",
@@ -400,6 +400,10 @@ impl Mask {
         }
         out
     }
+}
+/// A column of the database or of an answer: decimal by its type, or by what is in it.
+pub fn amount_column(c: &model::Column) -> bool {
+    c.kind == Kind::Num || amounts(&c.cells)
 }
 /// Amounts are the number columns that have decimals somewhere.
 pub fn amounts<'a>(cells: impl IntoIterator<Item = &'a Value>) -> bool {

@@ -1,5 +1,5 @@
 //! Questions of the analyst: one guarded SELECT, and which columns hold a value. Short answers.
-use crate::mask::{amounts, Mask};
+use crate::mask::{amount_column, Mask};
 use crate::values::{of_field, Values};
 use crate::work::{aside, Work};
 use crate::{bare, text, Args, Res};
@@ -102,7 +102,7 @@ pub fn ask(a: &[String]) -> Res<()> {
         .table
         .columns
         .iter()
-        .map(|c| m.factor.is_some() && amounts(&c.cells))
+        .map(|c| m.factor.is_some() && amount_column(c))
         .collect();
     let head: Vec<String> = r
         .table

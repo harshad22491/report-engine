@@ -315,7 +315,7 @@ fn schema(db: &Database, left: &[String], m: &mut Mask) -> String {
                 .filter(|k| *k != BLANK)
                 .collect::<HashSet<_>>()
                 .len();
-            let am = m.factor.is_some() && amounts(&c.cells);
+            let am = m.factor.is_some() && crate::mask::amount_column(c);
             let what = if full == 0 {
                 "always empty".into()
             } else if distinct > 8 {
@@ -553,6 +553,10 @@ fn draft(
             ] {
                 s = s.replace(a, b);
             }
+            if dialect == source::Dialect::Sqlite {
+                // dates are texts there: one with a time comes after the bare day
+                s = s.replace("<= :to\n", "<= :to || ' 24'\n");
+            }
             s + "\n"
         });
     let key: Vec<String> = key_of(reg, f.filter(|_| select.is_some()))
@@ -570,7 +574,7 @@ fn draft(
     }
     t += "\n[columns]\n";
     for (i, h) in reg.f.iter().enumerate() {
-        let v = f.map_or("typed", |f| verdict_of(&f.fields[i].source));
+        let v = f.map_or("open", |f| verdict_of(&f.fields[i].source));
         let sure = f.is_some_and(|f| {
             !matches!(
                 f.fields[i].source,
@@ -578,7 +582,7 @@ fn draft(
             )
         });
         let v = if select.is_none() && matches!(v, "sql" | "first") {
-            "typed"
+            "open"
         } else {
             v
         };
@@ -597,9 +601,9 @@ fn draft(
             _ => q(v),
         };
         t += &format!(
-            "{} = {what}{}\n",
+            "{} = {}\n",
             q(&h.heading),
-            if sure { "" } else { "  # not settled" }
+            if sure { what } else { q("open") }
         );
     }
     (t, select)
@@ -685,7 +689,7 @@ impl Pages<'_> {
             out += "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n";
         }
         if p.scale {
-            out += "Columns marked * are amounts multiplied by one hidden number: sums and ratios hold, rounding does not show, and a fixed amount in a SELECT must not be copied from here.\n";
+            out += "Columns marked * are amounts multiplied by one hidden number: ratios between two such columns hold, rounding does not show, and a fixed amount in a SELECT must not be copied from here. A column of whole numbers is not changed, so it does not add up with a marked one. `engine prove` compares the real amounts.\n";
         }
         out + "Each report: reports/NAME.md (headings, what was found), books/NAME.csv (its lines), reports/NAME.toml and .sql (yours to finish; checked by `engine prove NAME`).\n"
     }

@@ -14,7 +14,7 @@ With `open --mask`, words of personal columns (chosen by name, and by holding ma
 - Table and column names, headings, sheet names and workbook names, among them headings that are names (a ledger, a branch).
 - Words of one or two letters, initials, titles (`Mr`, `Ltd`), common words, and short codes such as `SK` for a person.
 - Text columns the choice took for harmless: short lists of up to 30 values under a name that says nothing. `open` lists them; a person must look, and use `--hide TABLE.COLUMN`.
-- Dates, ages, document numbers, quantities and all whole numbers. A person can be recognised by a date and an amount. With `--scale`, whoever knows one real amount knows them all; columns of whole numbers are not changed.
+- Dates, ages, document numbers, quantities and all whole numbers. A person can be recognised by a date and an amount. `--scale` is a light veil: columns of whole numbers are not changed, and whoever knows one real amount, or finds a scaled column beside a plain one, can work out the hidden number.
 - How often a value occurs: the biggest customer is still the biggest.
 - What a SELECT works out: single letters of a name, its length, comparisons. An analyst who wants to get at a name can.
 - The statements themselves are kept in `queries.log`, with the made-up words as typed.

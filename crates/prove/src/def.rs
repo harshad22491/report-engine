@@ -14,6 +14,8 @@ pub enum Verdict {
     /// The workbook works it out; its formula stays.
     Formula,
     Typed,
+    /// Not looked at yet: how a draft starts.
+    Open,
     Constant(Value),
     /// 1, 2, 3 ...; starts again when this heading changes (`sheet`: on every sheet).
     Running(Option<String>),
@@ -26,6 +28,7 @@ impl Verdict {
             Verdict::First => "first",
             Verdict::Formula => "formula",
             Verdict::Typed => "typed",
+            Verdict::Open => "open",
             Verdict::Constant(_) => "constant",
             Verdict::Running(_) => "running",
             Verdict::Blank => "blank",
@@ -167,6 +170,7 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
             "first" => Verdict::First,
             "formula" => Verdict::Formula,
             "typed" => Verdict::Typed,
+            "open" => Verdict::Open,
             "blank" => Verdict::Blank,
             "constant" => Verdict::Constant(value(
                 more("value").ok_or(format!("\"{h}\": {{ is = \"constant\", value = ... }}"))?,

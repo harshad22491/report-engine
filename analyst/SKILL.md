@@ -25,6 +25,7 @@ The latest dates are kept aside: you get only a percentage for them. Use nothing
     "SERIAL" = { is = "running", restart = "sheet" }
     "GODOWN" = { is = "constant", value = "MAIN" }
     "REMARK" = { is = "typed", note = "why, and what was tried" }
+    "RATE" = "open"              # no verdict yet (how the drafts start)
 
 The SELECT: the database's own dialect, one statement, `:from` and `:to` both inclusive (what `index.md` says about dates with a time matters) and used only to limit the report date. The app asks for single days, so a running total, a balance or a state on a day is worked out from the row's own date, never from `:from` or `:to`. A report with a line per day and entity needs a calendar (`WITH RECURSIVE`) or a table that has the days. Result columns carry the headings, in quotes.
 

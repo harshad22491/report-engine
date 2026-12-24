@@ -333,6 +333,12 @@ pub fn check(
         rows: vec![],
         seconds: 0.0,
     };
+    if d.sql.is_empty() && verdicts.contains(&Some(Verdict::Open)) {
+        return Err(format!(
+            "nothing to check yet: write reports/{}.sql and give the headings their verdicts",
+            r.name
+        ));
+    }
     if selects {
         if d.sql.is_empty() {
             return Err("columns are said to come from the database, but there is no .sql".into());
@@ -626,6 +632,7 @@ pub fn check(
                 c.say = Say::Accepted;
                 c.beyond = 0.0;
             }
+            Verdict::Open => c.why = "no verdict yet".into(),
             Verdict::Blank => {
                 for l in 0..n {
                     count(&mut c, l, f.y[l].is_blank());
