@@ -7,10 +7,28 @@ description = "The local app: set up, proof, mistakes, daily work. `desk` is the
 
 [features]
 default = ["server"]
-server = []
+server = ["dep:axum", "dep:tokio", "dep:rusqlite", "dep:argon2", "dep:getrandom", "dep:sha2", "dep:source", "dep:keyring", "chrono/clock"]
+
+[[bin]]
+name = "report-engine-app"
+path = "src/main.rs"
+required-features = ["server"]
 
 [dependencies]
 model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+eval = { path = "../eval" }
+book = { path = "../book" }
+
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "net", "signal", "time"] }
+rusqlite = { version = "0.44", optional = true, features = ["bundled"] }
+argon2 = { version = "0.6", optional = true }
+getrandom = { version = "0.4", optional = true }
+sha2 = { version = "0.11", optional = true }
+source = { path = "../source", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", optional = true, features = ["windows-native"] }

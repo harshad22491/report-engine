@@ -1,0 +1,15 @@
+{
+  "name": "report-engine-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "build": "tsc --noEmit && node build.mjs app",
+    "build:try": "tsc --noEmit && node build.mjs try"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

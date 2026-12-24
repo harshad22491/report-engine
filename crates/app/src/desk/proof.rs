@@ -344,25 +344,21 @@ pub fn align(
 /// `exprs` are (field of the region, rule).
 pub fn compare(
     engine: &mut dyn Engine,
+    company: &super::Company,
     region: &Region,
     finding: &Finding,
     rule: &RowRule,
     exprs: &[(usize, Expr)],
 ) -> Result<(Vec<Checked>, Aligned, Vec<super::Made>), String> {
     let days = record_days(region, Some(finding));
-    let known: Vec<NaiveDate> = days.iter().flatten().copied().collect();
-    let (Some(from), Some(to)) = (known.iter().min(), known.iter().max()) else {
+    let mut known: Vec<NaiveDate> = days.iter().flatten().copied().collect();
+    known.sort_unstable();
+    known.dedup();
+    if known.is_empty() {
         return Err("the old file has no dates to test on".into());
-    };
+    }
     let only: Vec<Expr> = exprs.iter().map(|e| e.1.clone()).collect();
-    let made = engine.rows(
-        rule,
-        &only,
-        Period {
-            from: *from,
-            to: *to,
-        },
-    )?;
+    let made = engine.rows(rule, &only, &company.when(known))?;
     let columns: Vec<_> = exprs.iter().enumerate().map(|(i, e)| (e.0, i)).collect();
     let aligned = align(region, &days, &made, &columns);
     let checked = columns

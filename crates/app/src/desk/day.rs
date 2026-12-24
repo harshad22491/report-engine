@@ -164,7 +164,7 @@ impl<S: Store> Desk<S> {
             }
         }
         let made = engine
-            .rows(rule, &exprs, Period { from: day, to: day })
+            .rows(rule, &exprs, &self.company()?.when(vec![day]))
             .map_err(Refusal::Broken)?;
         let mut seen: HashMap<String, usize> = HashMap::new();
         Ok(made
@@ -355,10 +355,12 @@ impl<S: Store> Desk<S> {
         let reason = q.reason.trim();
         match s.door {
             Door::Future => return Err(Refusal::Conflict("This date has not come yet.".into())),
-            Door::Closed if !who.admin => return Err(Refusal::Conflict(format!(
+            Door::Closed if !who.admin => {
+                return Err(Refusal::Conflict(format!(
                 "This date closed after {}. An administrator can still add a value, with a reason.",
                 dates.show(s.until)
-            ))),
+            )))
+            }
             Door::Closed if reason.is_empty() => {
                 return Err(Refusal::wrong(
                     "This date is closed. Say why the value is added now.",

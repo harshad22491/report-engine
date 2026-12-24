@@ -2,6 +2,7 @@
 //! browser both call `Desk::call`. Who asks and what time it is come from outside.
 pub mod day;
 pub mod decide;
+pub mod local;
 pub mod proof;
 pub mod say;
 pub mod store;
@@ -21,12 +22,18 @@ use wire::DateStyle;
 /// The data side: the company's database and its workbooks.
 pub trait Engine {
     /// Rows for these dates (both included), with these expressions as columns.
-    fn rows(&mut self, rule: &RowRule, exprs: &[Expr], period: Period)
-        -> Result<Vec<Made>, String>;
+    fn rows(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<Vec<Made>, String>;
     /// The list as it stands in the old workbook, with all its rows.
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String>;
     /// The company's own workbook with these days filled in: its file name and its bytes.
     fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String>;
+}
+/// Which report dates, and which days of the week nobody works.
+#[derive(Clone, Debug)]
+pub struct When {
+    /// Sorted, never empty.
+    pub dates: Vec<NaiveDate>,
+    pub days_off: Vec<chrono::Weekday>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Made {
@@ -131,6 +138,17 @@ pub struct Company {
     pub dates: DateStyle,
     /// Typed values of a date may be entered for this many days after it.
     pub late_days: u32,
+    /// Monday is 0.
+    pub days_off: Vec<u8>,
+}
+impl Company {
+    pub fn when(&self, dates: Vec<NaiveDate>) -> When {
+        let day = |d: &u8| chrono::Weekday::try_from(*d).ok();
+        When {
+            dates,
+            days_off: self.days_off.iter().filter_map(day).collect(),
+        }
+    }
 }
 impl Default for Company {
     fn default() -> Self {
@@ -138,6 +156,7 @@ impl Default for Company {
             name: String::new(),
             dates: DateStyle::DayFirst,
             late_days: 3,
+            days_off: vec![6],
         }
     }
 }
@@ -177,6 +196,7 @@ struct Ask {
     before: Option<i64>,
     dates: Option<DateStyle>,
     late_days: Option<u32>,
+    days_off: Option<Vec<u8>>,
     name: Option<String>,
 }
 pub(crate) fn args<T: serde::de::DeserializeOwned>(j: &Json) -> Answer<T> {
@@ -236,6 +256,14 @@ impl<S: Store> Desk<S> {
                     }
                     c.late_days = d;
                 }
+                if let Some(d) = q.days_off {
+                    if d.iter().any(|x| *x > 6) || d.len() > 6 {
+                        return Err(Refusal::wrong(
+                            "At least one day of the week must be a working day.",
+                        ));
+                    }
+                    c.days_off = d;
+                }
                 self.store.write(vec![
                     Op::Doc("company".into(), json!(c)),
                     log(
@@ -289,6 +317,7 @@ impl<S: Store> Desk<S> {
         findings: Vec<Finding>,
         mut progress: impl FnMut(&str),
     ) -> Answer<()> {
+        let company = self.company()?;
         let mut ops = vec![];
         let mut ids = vec![];
         let titles = titles(&findings);
@@ -298,7 +327,8 @@ impl<S: Store> Desk<S> {
             if region.fields.iter().all(|x| x.derived) || region.rows.is_empty() {
                 continue;
             }
-            let r = build(engine, &region, f, title, db);
+            let (region, f) = distinct(&region, f);
+            let r = build(engine, &region, f, title, db, &company);
             ids.push(r.id.clone());
             ops.push(Op::Doc(format!("report/{}", r.id), json!(r)));
         }
@@ -577,12 +607,38 @@ fn titles(findings: &[Finding]) -> Vec<String> {
     out
 }
 
+/// Two columns with the same heading get a number, so that every word people say about one is about one.
+fn distinct(region: &Region, mut f: Finding) -> (Region, Finding) {
+    let mut region = region.clone();
+    let same_order = f.fields.len() == region.fields.len()
+        && f.fields
+            .iter()
+            .zip(&region.fields)
+            .all(|(a, b)| a.heading == b.heading);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..region.fields.len() {
+        let field = &mut region.fields[i];
+        if field.heading.trim().is_empty() {
+            field.heading = format!("Column {}", field.letter);
+        }
+        let n = seen.entry(field.heading.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            field.heading = format!("{} ({n})", field.heading);
+        }
+        if same_order {
+            f.fields[i].heading = field.heading.clone();
+        }
+    }
+    (region, f)
+}
 fn build(
     engine: &mut dyn Engine,
     region: &Region,
     finding: Finding,
     title: String,
     db: &Database,
+    company: &Company,
 ) -> Report {
     let days = proof::record_days(region, Some(&finding));
     let known: Vec<_> = days.iter().flatten().copied().collect();
@@ -609,7 +665,7 @@ fn build(
         return r;
     };
     r.key = proof::row_key(&rule, db);
-    match proof::compare(engine, region, &r.finding, &rule, &exprs) {
+    match proof::compare(engine, company, region, &r.finding, &rule, &exprs) {
         Err(e) => r.trouble = Some(e),
         Ok((checked, aligned, made)) => {
             for ((i, _), c) in exprs.iter().zip(checked) {

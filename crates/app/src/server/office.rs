@@ -1,0 +1,555 @@
+//! One company: its folder, its store, its database, its workbooks, and the search for the rules.
+use super::logs::{tidy, Log};
+use super::sqlite::Sqlite;
+use super::{auth, secret};
+use crate::desk::local::fill_book;
+use crate::desk::store::{Op, Store};
+use crate::desk::*;
+use chrono::{Local as Clock, NaiveDate, Utc};
+use model::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const BACKUPS: usize = 30;
+const BIGGEST_BOOK: usize = 100 << 20;
+
+pub struct Office {
+    pub data: PathBuf,
+    pub id: String,
+    pub desk: Mutex<Desk<Sqlite>>,
+    pub side: Mutex<DataSide>,
+    pub guard: Mutex<auth::Guard>,
+    pub job: Mutex<Job>,
+    pub log: Log,
+    /// Held as long as the app runs: one app per company folder.
+    _lock: std::fs::File,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Job {
+    pub running: bool,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub steps: Vec<Step>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Step {
+    pub label: String,
+    pub state: &'static str,
+    pub detail: Option<String>,
+}
+impl Job {
+    fn next(&mut self, detail: Option<String>) {
+        if let Some(s) = self.steps.iter_mut().find(|s| s.state == "run") {
+            s.state = "done";
+            if detail.is_some() {
+                s.detail = detail;
+            }
+        }
+        if let Some(s) = self.steps.iter_mut().find(|s| s.state == "wait") {
+            s.state = "run";
+        }
+    }
+    fn say(&mut self, detail: String) {
+        if let Some(s) = self.steps.iter_mut().find(|s| s.state == "run") {
+            s.detail = Some(detail);
+        }
+    }
+}
+/// Where the data is. The password is not here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceDoc {
+    pub kind: String,
+    pub place: String,
+    pub server: String,
+    pub port: String,
+    pub database: String,
+    pub user: String,
+    /// Accept the server's own certificate.
+    pub trust: bool,
+    /// Sign in as the Windows user.
+    pub windows: bool,
+    pub has_password: bool,
+    pub about: Option<String>,
+    pub warning: Option<String>,
+    pub ready: bool,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SourceForm {
+    #[serde(flatten)]
+    doc: SourceDoc,
+    password: String,
+}
+
+/// The data side of the desk. The daily rows come from one SELECT; the search and tried-out rules
+/// work on a copy in memory.
+#[derive(Default)]
+pub struct DataSide {
+    pub data: PathBuf,
+    pub id: String,
+    pub source: SourceDoc,
+    open: Option<Box<dyn source::Source>>,
+    copy: Option<(Arc<Database>, Instant)>,
+    regions: Option<BTreeMap<String, Arc<Region>>>,
+}
+impl DataSide {
+    fn connect(&self, doc: &SourceDoc, password: Option<String>) -> Result<Box<dyn source::Source>, String> {
+        let net = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
+        if !net {
+            if doc.place.trim().is_empty() {
+                return Err("Say where the file or folder is.".into());
+            }
+            if doc.place.contains("://") || doc.place.starts_with("odbc:") {
+                return Err("Give a file or a folder on this computer.".into());
+            }
+            return source::open(&doc.place).map_err(|e| sentence(&e.to_string()));
+        }
+        if doc.server.trim().is_empty() || doc.database.trim().is_empty() {
+            return Err("The server and the database are needed.".into());
+        }
+        let password = match password {
+            Some(p) => p,
+            None => secret::get(&self.id, &self.data)?.unwrap_or_default(),
+        };
+        let (host, instance) = match doc.server.trim().split_once('\\') {
+            Some((h, i)) => (h.to_string(), Some(i.to_string())),
+            None => (doc.server.trim().to_string(), None),
+        };
+        let port = match doc.port.trim() {
+            "" => None,
+            p => Some(p.parse().map_err(|_| "The port is a number such as 1433.")?),
+        };
+        let mut options = BTreeMap::new();
+        if doc.trust {
+            options.insert("trust".to_string(), "yes".to_string());
+        }
+        if doc.windows {
+            options.insert("auth".to_string(), "windows".to_string());
+        }
+        let a = source::Address {
+            scheme: doc.kind.clone(),
+            user: doc.user.trim().into(),
+            password,
+            host,
+            instance,
+            port,
+            database: doc.database.trim().into(),
+            options,
+        };
+        source::open_address(&a).map_err(|e| sentence(&e.to_string()))
+    }
+    fn source(&mut self) -> Result<&mut Box<dyn source::Source>, String> {
+        if self.open.is_none() {
+            if !self.source.ready {
+                return Err("No database is set up yet.".into());
+            }
+            self.open = Some(self.connect(&self.source.clone(), None)?);
+        }
+        self.open.as_mut().ok_or_else(|| "No database.".into())
+    }
+    fn database(&mut self) -> Result<Arc<Database>, String> {
+        if let Some((db, used)) = &mut self.copy {
+            *used = Instant::now();
+            return Ok(db.clone());
+        }
+        let s = self.source()?;
+        let db = Arc::new(s.load_all(&source::Limits::default()).map_err(|e| sentence(&e.to_string()))?);
+        self.copy = Some((db.clone(), Instant::now()));
+        Ok(db)
+    }
+    /// The copy in memory goes after a while without use.
+    pub fn rest(&mut self) {
+        if self.copy.as_ref().is_some_and(|c| c.1.elapsed().as_secs() > 900) {
+            self.copy = None;
+        }
+    }
+    fn books_dir(&self) -> PathBuf {
+        self.data.join("books")
+    }
+    fn regions(&mut self) -> Result<&BTreeMap<String, Arc<Region>>, String> {
+        if self.regions.is_none() {
+            let (r, _) = read_books(&self.books_dir())?;
+            self.regions = Some(r.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect());
+        }
+        Ok(self.regions.as_ref().unwrap_or(const { &BTreeMap::new() }))
+    }
+}
+fn read_books(dir: &Path) -> Result<(Vec<Region>, Vec<String>), String> {
+    let mut books = vec![];
+    let mut notes = vec![];
+    for name in book_names(dir) {
+        let bytes = std::fs::read(dir.join(&name)).map_err(|e| format!("{name}: {}", e.kind()))?;
+        let b = book::read(&name, &bytes);
+        if let Some(p) = &b.problem {
+            notes.push(format!("{name}: {p}"));
+        }
+        books.push(b);
+    }
+    Ok((book::regions(&books), notes))
+}
+fn book_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_book(n))
+        .collect();
+    names.sort();
+    names
+}
+fn is_book(n: &str) -> bool {
+    let n = n.to_lowercase();
+    [".xlsx", ".xlsm", ".xls", ".xlsb"].iter().any(|e| n.ends_with(e))
+}
+/// `could not open: x` -> `Could not open: x.`
+fn sentence(s: &str) -> String {
+    let mut c = s.trim().trim_end_matches('.').chars();
+    let first = c.next().map(|x| x.to_uppercase().to_string()).unwrap_or_default();
+    format!("{first}{}.", c.as_str())
+}
+
+impl Engine for DataSide {
+    fn rows(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<Vec<Made>, String> {
+        let db = self.database()?;
+        crate::desk::local::rows_in_memory(&db, rule, exprs, when)
+    }
+    fn region(&mut self, id: &str) -> Result<Arc<Region>, String> {
+        self.regions()?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "The workbook of this report is no longer here.".into())
+    }
+    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String> {
+        let region = self.region(id)?;
+        let path = self.books_dir().join(&region.workbook);
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("The workbook {} cannot be read: {}", region.workbook, e.kind()))?;
+        fill_book(&region, &bytes, days)
+    }
+}
+
+pub fn now() -> Now {
+    Now {
+        at: Utc::now(),
+        today: Clock::now().date_naive(),
+    }
+}
+impl Office {
+    pub fn open(data: &Path) -> Result<Self, String> {
+        let say = |e: std::io::Error| format!("The folder {} cannot be used: {e}", data.display());
+        std::fs::create_dir_all(data.join("books")).map_err(say)?;
+        std::fs::create_dir_all(data.join("backups")).map_err(say)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock = std::fs::File::create(data.join("in-use")).map_err(say)?;
+        if lock.try_lock().is_err() {
+            return Err(format!("The app is already running for {}.", data.display()));
+        }
+        let words = |e| Refusal::from(e).json()["error"].as_str().unwrap_or("").to_string();
+        let store = Sqlite::open(&data.join("company.db")).map_err(words)?;
+        let id = match store.meta("id").map_err(words)? {
+            Some(id) => id,
+            None => {
+                let id = auth::hex(&auth::random::<8>().map_err(|_| "no random numbers")?);
+                store.set_meta("id", &id).map_err(words)?;
+                id
+            }
+        };
+        let source: SourceDoc = store
+            .doc("source")
+            .map_err(words)?
+            .and_then(|j| serde_json::from_value(j).ok())
+            .unwrap_or_default();
+        Ok(Office {
+            data: data.into(),
+            side: Mutex::new(DataSide {
+                data: data.into(),
+                id: id.clone(),
+                source,
+                ..DataSide::default()
+            }),
+            id,
+            desk: Mutex::new(Desk::new(store)),
+            guard: Mutex::default(),
+            job: Mutex::default(),
+            log: Log::new(data.join("logs")),
+            _lock: lock,
+        })
+    }
+
+    // ------------------------------------------------------------ set up
+    pub fn info(&self) -> Answer<Json> {
+        let source = held(&self.side).source.clone();
+        Ok(json!({"source": source, "books": self.books()}))
+    }
+    fn books(&self) -> Json {
+        let dir = self.data.join("books");
+        let all: Vec<_> = book_names(&dir)
+            .into_iter()
+            .map(|n| {
+                let size = std::fs::metadata(dir.join(&n)).map_or(0, |m| m.len());
+                json!({"name": n, "size": size})
+            })
+            .collect();
+        json!(all)
+    }
+    pub fn set_database(&self, who: &Actor, a: &Json) -> Answer<Json> {
+        admin(who)?;
+        self.idle()?;
+        let f: SourceForm = args(a)?;
+        let mut side = held(&self.side);
+        let mut doc = f.doc;
+        let same_login = doc.kind == side.source.kind
+            && doc.server == side.source.server
+            && doc.user == side.source.user;
+        // The saved password goes only to the server it was given for.
+        let password = match f.password.is_empty() {
+            false => Some(f.password),
+            true if same_login && side.source.has_password => None,
+            true => Some(String::new()),
+        };
+        let mut s = side
+            .connect(&doc, password.clone())
+            .map_err(Refusal::wrong)?;
+        let cat = s.catalog().map_err(|e| Refusal::wrong(sentence(&e.to_string())))?;
+        let tables = cat.tables.iter().filter(|t| !t.view).count();
+        if tables == 0 {
+            return Err(Refusal::wrong("Connected, but this login sees no tables."));
+        }
+        doc.about = Some(format!("Connected to {}. {tables} tables can be read.", s.describe()));
+        doc.warning = matches!(s.access(), Ok(source::Access::CanWrite)).then(|| {
+            "This login could also change data. The app only reads, but a login that can only read is safer. Ask whoever looks after the database for one.".into()
+        });
+        doc.ready = true;
+        doc.has_password = match &password {
+            Some(p) => !p.is_empty(),
+            None => true,
+        };
+        match password {
+            Some(p) if !p.is_empty() => secret::put(&self.id, &self.data, &p).map_err(Refusal::Broken)?,
+            Some(_) => secret::drop(&self.id, &self.data).map_err(Refusal::Broken)?,
+            None => {}
+        }
+        let to = s.describe();
+        held(&self.desk).store.write(vec![
+            Op::Doc("source".into(), json!(doc)),
+            log(who, now(), "database", None, None, json!({ "to": to })),
+        ])?;
+        side.open = Some(s);
+        side.copy = None;
+        side.source = doc.clone();
+        Ok(json!(doc))
+    }
+    pub fn upload(&self, who: &Actor, name: &str, bytes: &[u8]) -> Answer<Json> {
+        admin(who)?;
+        self.idle()?;
+        let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        let odd = |c: char| c.is_control() || "<>:\"|?*".contains(c);
+        if !is_book(name) || name.starts_with('.') || name.contains(odd) || name.chars().count() > 150 {
+            return Err(Refusal::wrong("This is not the name of an Excel file."));
+        }
+        if bytes.len() > BIGGEST_BOOK {
+            return Err(Refusal::wrong("This file is larger than 100 MB."));
+        }
+        let b = book::read(name, bytes);
+        if let Some(p) = &b.problem {
+            if b.sheets.is_empty() {
+                return Err(Refusal::wrong(format!("{name} cannot be read: {p}")));
+            }
+        }
+        let path = self.data.join("books").join(name);
+        let half = self.data.join("books").join(format!("{name}.part"));
+        std::fs::write(&half, bytes)
+            .and_then(|_| std::fs::rename(&half, &path))
+            .map_err(|e| Refusal::Broken(format!("The file could not be kept: {}", e.kind())))?;
+        held(&self.side).regions = None;
+        self.log_books(who, format!("{name} added"))?;
+        Ok(self.books())
+    }
+    pub fn remove(&self, who: &Actor, a: &Json) -> Answer<Json> {
+        admin(who)?;
+        self.idle()?;
+        let name = a["name"].as_str().unwrap_or("");
+        let dir = self.data.join("books");
+        if !book_names(&dir).iter().any(|n| n == name) {
+            return Err(Refusal::NotFound("This file is not here.".into()));
+        }
+        std::fs::remove_file(dir.join(name))
+            .map_err(|e| Refusal::Broken(format!("The file could not be removed: {}", e.kind())))?;
+        held(&self.side).regions = None;
+        self.log_books(who, format!("{name} taken away"))?;
+        Ok(self.books())
+    }
+    fn log_books(&self, who: &Actor, did: String) -> Answer<()> {
+        let op = log(who, now(), "books", None, None, json!({ "did": did }));
+        Ok(held(&self.desk).store.write(vec![op])?)
+    }
+    fn idle(&self) -> Answer<()> {
+        if held(&self.job).running {
+            return Err(Refusal::Conflict("The search is still running. Wait until it is done.".into()));
+        }
+        Ok(())
+    }
+    pub fn start(self: &Arc<Self>, who: &Actor) -> Answer<Json> {
+        admin(who)?;
+        {
+            let mut j = held(&self.job);
+            if j.running {
+                return Ok(json!(*j));
+            }
+            let labels = [
+                "Reading the database",
+                "Reading the Excel files",
+                "Finding the rule behind every column",
+                "Testing the rules and looking for mistakes",
+            ];
+            *j = Job {
+                running: true,
+                steps: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| Step {
+                        label: l.to_string(),
+                        state: if i == 0 { "run" } else { "wait" },
+                        detail: None,
+                    })
+                    .collect(),
+                ..Job::default()
+            };
+        }
+        let (office, who) = (self.clone(), who.clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let work = std::panic::AssertUnwindSafe(|| office.search(&who));
+            let r = std::panic::catch_unwind(work).unwrap_or_else(|_| {
+                Err("The search broke off because of a fault in the engine. Nothing was changed.".into())
+            });
+            let mut j = held(&office.job);
+            j.running = false;
+            match r {
+                Ok(()) => {
+                    j.next(None);
+                    j.finished = true;
+                }
+                Err(e) => {
+                    if let Some(s) = j.steps.iter_mut().find(|s| s.state == "run") {
+                        s.state = "fail";
+                    }
+                    j.error = Some(e);
+                }
+            }
+            let status = if j.error.is_none() { 200 } else { 500 };
+            office.log.line("search", status, t.elapsed().as_millis());
+        });
+        Ok(json!(*held(&self.job)))
+    }
+    fn search(&self, who: &Actor) -> Result<(), String> {
+        // Its own connection, so that the daily work goes on meanwhile.
+        let (doc, mut s) = {
+            let side = held(&self.side);
+            (side.source.clone(), side.connect(&side.source, None)?)
+        };
+        if !doc.ready {
+            return Err("No database is set up yet.".into());
+        }
+        let db = Arc::new(
+            s.load_all(&source::Limits::default())
+                .map_err(|e| sentence(&e.to_string()))?,
+        );
+        drop(s);
+        let rows: usize = db.tables.iter().map(|t| t.rows).sum();
+        held(&self.job).next(Some(format!("{} tables, {rows} rows", db.tables.len())));
+        let (regions, notes) = read_books(&self.data.join("books"))?;
+        if regions.is_empty() {
+            return Err(format!(
+                "No list was found in the Excel files. {}",
+                notes.join(" ")
+            ));
+        }
+        let lines: usize = regions.iter().map(|r| r.rows.len()).sum();
+        held(&self.job).next(Some(
+            format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" ")).trim().to_string(),
+        ));
+        let findings = search_rules(&db, &regions, |s| held(&self.job).say(s));
+        held(&self.job).next(Some(format!("{} reports", findings.len())));
+        let mut tool = DataSide {
+            data: self.data.clone(),
+            id: self.id.clone(),
+            source: doc,
+            copy: Some((db.clone(), Instant::now())),
+            regions: Some(regions.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect()),
+            open: None,
+        };
+        // Worked out aside, then kept in one go.
+        let mut desk = held(&self.desk);
+        desk.install(&mut tool, who, now(), &db, findings, |t| {
+            held(&self.job).say(t.to_string())
+        })
+        .map_err(|e| e.json()["error"].as_str().unwrap_or("").to_string())?;
+        std::mem::drop(desk);
+        let mut side = held(&self.side);
+        side.copy = tool.copy;
+        side.regions = tool.regions;
+        Ok(())
+    }
+    pub fn progress(&self) -> Json {
+        json!(*held(&self.job))
+    }
+    pub fn clear(&self) -> Json {
+        let mut j = held(&self.job);
+        if !j.running {
+            *j = Job::default();
+        }
+        json!(*j)
+    }
+
+    // ------------------------------------------------------------ backups
+    pub fn backup(&self, day: NaiveDate, again: bool) -> Answer<()> {
+        let dir = self.data.join("backups");
+        let mut path = dir.join(format!("company-{day}.db"));
+        if path.exists() {
+            if !again {
+                return Ok(());
+            }
+            path = dir.join(format!("company-{day}-{}.db", Clock::now().format("%H%M%S")));
+        }
+        held(&self.desk).store.copy_to(&path)?;
+        tidy(&dir, ".db", BACKUPS);
+        Ok(())
+    }
+    pub fn backups(&self) -> Json {
+        let mut all: Vec<_> = std::fs::read_dir(self.data.join("backups"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                let at: chrono::DateTime<Utc> = m.modified().ok()?.into();
+                let name = e.file_name().into_string().ok()?;
+                name.ends_with(".db").then_some((at, name, m.len()))
+            })
+            .collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        json!(all
+            .into_iter()
+            .map(|(at, name, size)| json!({"at": at, "name": name, "size": size}))
+            .collect::<Vec<_>>())
+    }
+}
+/// A fault in one request must not lock everybody else out.
+pub fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn search_rules(_db: &Database, _regions: &[Region], _say: impl FnMut(String)) -> Vec<Finding> {
+    vec![]
+}

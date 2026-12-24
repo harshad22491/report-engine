@@ -378,8 +378,9 @@ impl<S: Store> Desk<S> {
                 };
                 let region = engine.region(&r.id).map_err(Refusal::Broken)?;
                 let exprs = ruled_fields(&r.fields, &r.finding);
-                let (_, al, _) = proof::compare(engine, &region, &r.finding, &rule, &exprs)
-                    .map_err(Refusal::wrong)?;
+                let (_, al, _) =
+                    proof::compare(engine, &self.company()?, &region, &r.finding, &rule, &exprs)
+                        .map_err(Refusal::wrong)?;
                 // For the rows: cells = rows of the old file, matched = found, exceptions = extra ones.
                 d.checked = Some(Checked {
                     cells: region.rows.len(),
@@ -434,10 +435,12 @@ impl<S: Store> Desk<S> {
                 for l in extra {
                     match rule.joins.iter_mut().find(|j| j.alias == l.alias) {
                         Some(j) if *j == l => {}
-                        Some(_) => return Err(Refusal::wrong(format!(
+                        Some(_) => {
+                            return Err(Refusal::wrong(format!(
                             "The name {} is already used for another lookup. Choose another name.",
                             l.alias
-                        ))),
+                        )))
+                        }
                         None => rule.joins.push(l),
                     }
                 }
@@ -462,7 +465,7 @@ impl<S: Store> Desk<S> {
                     .collect();
                 exprs.push((i, e.clone()));
                 let (mut checked, _, _) =
-                    proof::compare(engine, &region, &r.finding, &rule, &exprs)
+                    proof::compare(engine, &self.company()?, &region, &r.finding, &rule, &exprs)
                         .map_err(Refusal::wrong)?;
                 d.checked = checked.pop();
                 d.lookups = needed(&e, &rule.joins);
