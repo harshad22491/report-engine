@@ -165,9 +165,9 @@ impl<S: Store> Desk<S> {
                 exprs.push(x.clone());
             }
         }
-        let made = engine
-            .rows(rule, &exprs, &self.company()?.when(vec![day]))
-            .map_err(Refusal::Broken)?;
+        let mut when = self.company()?.when(vec![day]);
+        when.known = r.old_days.last().copied().or(r.to);
+        let made = engine.rows(rule, &exprs, &when).map_err(Refusal::Broken)?;
         let mut seen: HashMap<String, usize> = HashMap::new();
         Ok(made
             .into_iter()

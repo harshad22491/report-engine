@@ -33,6 +33,8 @@ pub struct When {
     /// Sorted, never empty.
     pub dates: Vec<NaiveDate>,
     pub days_off: Vec<chrono::Weekday>,
+    /// A date with rows in the old file, to try a new SELECT on.
+    pub known: Option<NaiveDate>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Made {
@@ -146,6 +148,7 @@ impl Company {
         When {
             dates,
             days_off: self.days_off.iter().filter_map(day).collect(),
+            known: None,
         }
     }
 }
@@ -406,11 +409,16 @@ impl<S: Store> Desk<S> {
         let ff = r.finding.fields.iter().find(|x| x.heading == f.heading);
         let d = decisions.get(&f.heading);
         let verdict = ff.map_or(Verdict::Typed, proof::verdict);
+        // The rule itself in words; the finder's own words where there is no rule.
+        let said = ff.map(|x| match (&r.finding.rowset, &x.source) {
+            (Some(rule), Source::Rule(e) | Source::RuleThenTyped(e)) => sql::explain(rule, e),
+            _ => x.explain.clone(),
+        });
         let mut j = json!({
             "heading": f.heading, "letter": f.letter, "derived": f.derived,
             "kind": r.habits[i].kind, "percent": f.percent, "decimals": f.decimals,
             "filled": r.habits[i].filled,
-            "verdict": verdict, "explain": ff.map(|x| x.explain.clone()).unwrap_or_default(),
+            "verdict": verdict, "explain": said.unwrap_or_default(),
             "confidence": ff.map(|x| x.confidence), "score": ff.map(|x| x.score),
             "used": e.columns[i].word(), "decision": d.map(|d| d.json()),
         });

@@ -74,7 +74,7 @@ function head(p: Proof) {
   const settled = (c: ProofColumn) => c.used === 'db' || c.used === 'db_typed';
   const parts: [number, string, string][] = [
     [n(settled), 'filled from the database', 'good'],
-    [n((c) => c.used === 'waiting'), 'need a look first', 'warn'],
+    [n((c) => c.used === 'waiting'), 'to check first', 'warn'],
     [n((c) => c.used === 'typed'), 'typed by people', 'hand'],
     [n((c) => ['formula', 'constant', 'running', 'blank'].includes(c.used)), 'done by the workbook', 'plain'],
   ];
@@ -151,7 +151,7 @@ function columnsCard(p: Proof, open?: string) {
       h('td', { class: 'state' }, badge(c.verdict, c.decision)));
   });
   return h('section', { class: 'card flush' }, h('table', { class: 'proof-table' },
-    h('thead', null, h('tr', null, h('th', null, 'Column'), h('th', null, 'Where it comes from'), h('th', null, 'Right on dates kept aside'), h('th', null, 'So'))),
+    h('thead', null, h('tr', null, h('th', null, 'Column'), h('th', { class: 'explain' }, 'Where it comes from'), h('th', null, 'Right on dates kept aside'), h('th', null, 'So'))),
     h('tbody', null, rows)),
     h('p', { class: 'foot faint small' }, 'The engine keeps the latest quarter of the dates for itself, finds the rule on the others, and then tests it on the ones it had not seen.'));
 }

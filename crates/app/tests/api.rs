@@ -355,6 +355,19 @@ async fn daily_rows_come_from_one_select_and_nothing_private_is_logged() {
     assert_eq!(day["rows"][0]["cells"][2]["v"], "Bharat");
     let sql = std::fs::read_to_string(dir.0.join("company/queries.json")).unwrap();
     assert!(sql.contains("SELECT"));
+    // A SELECT that does not give what the rule gives on a date of the old file is not used.
+    c.office.side.lock().unwrap().rest_now();
+    let con = rusqlite::Connection::open(&place).unwrap();
+    con.execute("UPDATE bills SET made_on = made_on || ' 00:00:00'", [])
+        .unwrap();
+    std::fs::remove_file(dir.0.join("company/queries.json")).unwrap();
+    let day = c
+        .ok(
+            "/api/desk/day",
+            json!({"report": common::REPORT, "day": "2026-08-10"}),
+        )
+        .await;
+    assert_eq!(day["rows"].as_array().unwrap().len(), 2, "{day}");
 
     // The secret: not in the store, not in a backup, readable by this user only.
     c.ok("/api/backup", json!({})).await;

@@ -124,7 +124,7 @@ legend { padding: 0 0 .25rem; font-weight: 550; font-size: .92rem; }
 .empty h2 { color: var(--ink); }
 .empty p { max-width: 46ch; }
 .empty.small { padding: 2.5rem 1rem; border: 1px dashed var(--line); border-radius: var(--r); font-size: 1rem; }
-.plain-list { padding-left: 1.1rem; display: grid; gap: .2rem; }
+.plain-list { padding-left: 1.1rem; display: grid; gap: .2rem; align-content: start; }
 .notes { position: fixed; right: 1rem; bottom: 1rem; z-index: 60; display: grid; gap: .5rem; max-width: min(420px, calc(100vw - 2rem)); }
 .note { display: flex; align-items: start; gap: .6rem; padding: .65rem .5rem .65rem .9rem; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--faint); border-radius: 6px; box-shadow: 0 6px 20px #0003; }
 .note span { flex: 1; padding-top: .2rem; }
@@ -141,6 +141,7 @@ dialog form { display: grid; gap: .9rem; }
 .counts .good b { color: var(--good); } .counts .warn b { color: var(--warn); } .counts .hand b { color: var(--hand); }
 .split { display: grid; gap: 1.1rem; align-items: start; }
 .main-col { display: grid; gap: 1.1rem; }
+.main-col > .picker { justify-items: start; }
 .split.open { grid-template-columns: minmax(0, 1fr) minmax(380px, 460px); }
 .screen.proof:has(.split.open) { max-width: 1480px; }
 .side { position: sticky; top: 72px; max-height: calc(100vh - 88px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }

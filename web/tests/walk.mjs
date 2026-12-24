@@ -1,9 +1,10 @@
 // Walks through all four screens as a person would, at phone and laptop width, and keeps a picture of each step.
 //   node tests/walk.mjs app <report-engine-app> <practice company folder> [yyyy-mm-dd]
 //   node tests/walk.mjs try <index.html> [company number]
+// DATA=<folder> keeps the company's folder and goes on from there the next time; PAGE=<app.html> shows a newer page.
 // Pictures and the workbook that Generate made go to tests/shots/ (never into git). Without the files it is skipped.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -19,7 +20,7 @@ const check = (ok, what) => { if (!ok) throw new Error('failed: ' + what); conso
 
 let server, folder, address;
 if (mode === 'app') {
-  folder = mkdtempSync(join(tmpdir(), 'report-engine-walk-'));
+  folder = process.env.DATA ?? mkdtempSync(join(tmpdir(), 'report-engine-walk-'));
   const port = 4900 + (process.pid % 90);
   server = spawn(target, ['--data', join(folder, 'company'), '--port', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
   address = `http://127.0.0.1:${port}/`;
@@ -50,8 +51,16 @@ try {
     }
     await page.setViewportSize({ width: 1366, height: 860 });
   };
+  if (process.env.PAGE) await page.route(address, (r) => r.fulfill({ contentType: 'text/html', body: readFileSync(process.env.PAGE, 'utf8') }));
   await page.goto(address);
-  if (mode === 'app') {
+  const later = mode === 'app' && !(await page.getByLabel('Company').waitFor({ timeout: 2000 }).then(() => true, () => false));
+  if (later) {
+    await page.getByLabel('Your name').fill('Asha');
+    await page.locator('input[type=password]').fill('correct horse');
+    await page.keyboard.press('Enter');
+    await page.locator('nav a').first().waitFor();
+    await page.goto(address + '#/proof');
+  } else   if (mode === 'app') {
     await page.getByLabel('Company').fill('Practice Company');
     await page.getByLabel('Your name').fill('Asha');
     await page.locator('input[type=password]').first().fill('correct horse');
@@ -75,16 +84,19 @@ try {
     await look('1-setup', true);
     await page.locator('.company button').nth(Number(third ?? 0)).click();
   }
+  if (!later) {
   await page.locator('.steps').waitFor();
   await look('2-working');
   const from = Date.now();
   await page.waitForFunction(() => location.hash.startsWith('#/proof') || document.querySelector('.problem'), null, { timeout: 900000 });
   check(!(await page.locator('.problem').count()), `the search ends well, after ${Math.round((Date.now() - from) / 1000)} s`);
+  }
   await page.locator('main h1').waitFor();
   await look('3-proof', true);
-  const columns = page.locator('main [data-column], main .columns button, main table button');
+  const columns = page.locator('main table a');
   check((await columns.count()) > 0, 'the proof lists columns');
-  await columns.first().click();
+  const doubt = page.locator('main table tr', { hasText: 'Check this' }).locator('a');
+  await ((await doubt.count()) ? doubt : columns).first().click();
   await page.waitForTimeout(400);
   await look('4-column', true);
   await page.keyboard.press('Escape');
@@ -98,6 +110,11 @@ try {
     await page.locator('#date').fill(`${d}/${m}/${y}`);
     await page.keyboard.press('Enter');
     await page.waitForTimeout(1500);
+  }
+  // Some lists have no rows on some days: go back to one that has.
+  for (let i = 0; i < 12 && !(await page.getByRole('button', { name: 'Generate workbook' }).count()); i++) {
+    await page.getByRole('link', { name: 'Day before' }).click();
+    await page.waitForTimeout(700);
   }
   await look('6-daily', true);
   const boxes = page.locator('input.cell');
@@ -133,7 +150,7 @@ try {
 } finally {
   await browser.close();
   server?.kill();
-  if (folder) rmSync(folder, { recursive: true, force: true });
+  if (folder && !process.env.DATA) rmSync(folder, { recursive: true, force: true });
 }
 for (const w of wrong) console.log('WRONG', w);
 process.exit(wrong.length ? 1 : 0);

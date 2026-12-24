@@ -6,7 +6,12 @@ const post = (m: any, move: Transferable[] = []) => (self as any).postMessage(m,
 const read = (p: number, n: number) => new TextDecoder().decode(new Uint8Array(engine!.memory.buffer, p, n));
 
 async function start(wasm: ArrayBuffer) {
-  const { instance } = await WebAssembly.instantiate(wasm, {
+  const module = await WebAssembly.compile(wasm);
+  // Two libraries bring imports for random numbers and the clock, which reading and filling workbooks never call.
+  const imports: Record<string, Record<string, unknown>> = {};
+  for (const i of WebAssembly.Module.imports(module)) (imports[i.module] ??= {})[i.name] = () => { throw new Error('not available here: ' + i.name); };
+  const instance = await WebAssembly.instantiate(module, {
+    ...(imports as WebAssembly.Imports),
     env: { tell: (step: number, p: number, n: number) => { const text = read(p, n); if (step === 99) fault = text; else post({ step, text }); } },
   });
   engine = instance.exports as unknown as Engine;
@@ -39,6 +44,6 @@ self.onmessage = async (ev: MessageEvent) => {
     const full = e instanceof RangeError || /memory|allocat/i.test(fault + String(e));
     post({ id: m.id, dead: true, answer: { status: 500, body: { error: full
       ? 'These files are too large for a page in the browser. The installed app has no such limit.'
-      : 'The engine met a fault with these files and stopped. Nothing left your computer.' }, fault } });
+      : 'The engine met a fault with these files and stopped. Nothing left your computer.' }, fault: fault || String(e) } });
   }
 };

@@ -34,12 +34,13 @@ async function watch(draw: (p: Progress) => void) {
     for (;;) {
       await new Promise((r) => setTimeout(r, 400));
       const p = await app.back.progress();
-      if (location.hash.startsWith('#/setup') || location.hash === '' || location.hash === '#/') draw(p);
+      const here = /^(#\/?)?$|^#\/setup/.test(location.hash);
+      if (here) draw(p);
       if (!p.running) {
         if (!p.error) {
           await reload();
           note(`Done. ${plural(app.status!.reports.length, 'report')} found.`, 'good');
-          if (location.hash.startsWith('#/setup')) location.hash = link('proof'); else app.redraw();
+          if (here) location.hash = link('proof'); else app.redraw();
         }
         return;
       }
@@ -183,7 +184,7 @@ async function appStart(root: HTMLElement, http: Http) {
     }
   });
   const start = button('Find the rules', (e) => busy(e.currentTarget as HTMLButtonElement, async () => { await http.post('setup/start'); app.redraw(); }), { class: 'main' });
-  const ready = () => { start.disabled = !info.source.ready || !info.books.length; };
+  const ready = () => { connect.classList.toggle('main', !info.source.ready); start.disabled = !info.source.ready || !info.books.length; };
   drawBooks();
   fill(root, h('header', { class: 'page-head' }, h('h1', null, 'Set up'), h('p', { class: 'faint' }, 'Everything stays on this computer. The database is only read, never changed.')),
     results(app.status!.reports),

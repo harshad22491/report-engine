@@ -105,7 +105,8 @@ pub struct DataSide {
     pub id: String,
     pub source: SourceDoc,
     open: Option<Box<dyn source::Source>>,
-    copy: Option<(Arc<Database>, Instant)>,
+    /// The copy in memory, when it was used last, and when it was read.
+    copy: Option<(Arc<Database>, Instant, Instant)>,
     regions: Option<BTreeMap<String, Arc<Region>>>,
     queries: BTreeMap<String, String>,
 }
@@ -172,20 +173,56 @@ impl DataSide {
         self.open.as_mut().ok_or_else(|| "No database.".into())
     }
     fn database(&mut self) -> Result<Arc<Database>, String> {
-        if let Some((db, used)) = &mut self.copy {
+        if let Some((db, used, _)) = &mut self.copy {
             *used = Instant::now();
             return Ok(db.clone());
         }
-        let s = self.source()?;
-        let db = Arc::new(
-            s.load_all(&source::Limits::default())
-                .map_err(|e| sentence(&e.to_string()))?,
-        );
-        self.copy = Some((db.clone(), Instant::now()));
+        let regions: Vec<Region> = match self.on_server() {
+            true => self
+                .regions()?
+                .values()
+                .map(|r| r.as_ref().clone())
+                .collect(),
+            false => vec![],
+        };
+        let (db, _) = load(self.source()?.as_mut(), &regions, &mut |_| {})?;
+        let db = Arc::new(db);
+        self.copy = Some((db.clone(), Instant::now(), Instant::now()));
         Ok(db)
     }
-    /// The SELECT for this rule: written once, when the tables are at hand, then kept in the company's folder.
-    fn query(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<String, String> {
+    fn on_server(&self) -> bool {
+        matches!(self.source.kind.as_str(), "mssql" | "mysql" | "postgres")
+    }
+    /// One date from the database as it is now.
+    fn one_day(
+        &mut self,
+        rule: &RowRule,
+        exprs: &[Expr],
+        day: NaiveDate,
+        when: &When,
+    ) -> Result<Vec<Made>, String> {
+        if let Some(sql) = self.query(rule, exprs, when)? {
+            return self.select(&sql, exprs.len(), day);
+        }
+        // Files on this computer can be read again as a whole.
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|c| c.2.elapsed().as_secs() > 60)
+        {
+            self.copy = None;
+        }
+        let db = self.database()?;
+        crate::desk::local::rows_in_memory(&db, rule, exprs, when)
+    }
+    /// The SELECT for this rule. Written once, when the tables are at hand, tried on a date of the old
+    /// file, and kept in the company's folder. None: it gave other rows than the rule does.
+    fn query(
+        &mut self,
+        rule: &RowRule,
+        exprs: &[Expr],
+        when: &When,
+    ) -> Result<Option<String>, String> {
         let path = self.data.join("queries.json");
         if self.queries.is_empty() {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -196,7 +233,7 @@ impl DataSide {
         let about = json!([format!("{dialect:?}"), rule, exprs, off]).to_string();
         let key = auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(about.as_bytes()));
         if let Some(q) = self.queries.get(&key) {
-            return Ok(q.clone());
+            return self.usable(q.clone());
         }
         let db = self.database()?;
         let fields: Vec<(String, Expr)> = exprs
@@ -227,33 +264,46 @@ impl DataSide {
             .skip_while(|l| l.starts_with("--"))
             .collect::<Vec<_>>()
             .join("\n");
+        let mut right = true;
+        if let Some(day) = when.known {
+            let one = When {
+                dates: vec![day],
+                ..when.clone()
+            };
+            let rule_says = crate::desk::local::rows_in_memory(&db, rule, exprs, &one)?;
+            right = match self.select(&q, exprs.len(), day) {
+                Ok(got) => same_rows(&got, &rule_says),
+                Err(e) => return Err(e),
+            };
+        }
+        let q = if right { q } else { String::new() };
         self.queries.insert(key, q.clone());
         let _ = std::fs::write(&path, json!(self.queries).to_string());
-        Ok(q)
+        self.usable(q)
     }
-    fn select(
-        &mut self,
-        rule: &RowRule,
-        exprs: &[Expr],
-        day: NaiveDate,
-        when: &When,
-    ) -> Result<Vec<Made>, String> {
-        let query = self.query(rule, exprs, when)?;
-        let mut got = self.source()?.select(&query, day, day);
+    fn usable(&self, q: String) -> Result<Option<String>, String> {
+        match q.is_empty() {
+            false => Ok(Some(q)),
+            true if self.on_server() => Err("The question to the database gave other rows than the rule on a date of the old file, so it is not used. Please tell the maker of this app.".into()),
+            true => Ok(None),
+        }
+    }
+    fn select(&mut self, query: &str, width: usize, day: NaiveDate) -> Result<Vec<Made>, String> {
+        let mut got = self.source()?.select(query, day, day);
         if matches!(
             got,
             Err(source::Error::Database(_) | source::Error::Open(_))
         ) {
             // A connection left open overnight may be gone: try once with a new one.
             self.open = None;
-            got = self.source()?.select(&query, day, day);
+            got = self.source()?.select(query, day, day);
         }
         let got = got.map_err(|e| sentence(&e.to_string()))?;
         if let Some(cap) = got.cut {
             return Err(format!("The database gave too much for one date ({cap}). Nothing is shown rather than a part."));
         }
         let t = got.table;
-        if t.columns.len() != exprs.len() + 1 {
+        if t.columns.len() != width + 1 {
             return Err("The database answered with other columns than asked.".into());
         }
         let mut columns: Vec<_> = t.columns.into_iter().map(|c| c.cells.into_iter()).collect();
@@ -267,6 +317,10 @@ impl DataSide {
                 }
             })
             .collect())
+    }
+    /// Forget everything that can be read again.
+    pub fn rest_now(&mut self) {
+        (self.open, self.copy, self.queries) = Default::default();
     }
     /// The copy in memory goes after a while without use.
     pub fn rest(&mut self) {
@@ -287,6 +341,61 @@ impl DataSide {
             self.regions = Some(r.into_iter().map(|r| (r.id.clone(), Arc::new(r))).collect());
         }
         Ok(self.regions.as_ref().unwrap_or(const { &BTreeMap::new() }))
+    }
+}
+/// The rows a search needs. A small file comes whole; of a server only the part the workbooks are about.
+fn load(
+    s: &mut dyn source::Source,
+    regions: &[Region],
+    say: &mut dyn FnMut(String),
+) -> Result<(Database, Vec<String>), String> {
+    let wrong = |e: source::Error| sentence(&e.to_string());
+    if regions.is_empty() {
+        return Ok((
+            s.load_all(&source::Limits::default()).map_err(wrong)?,
+            vec![],
+        ));
+    }
+    let mut tell = |p: &source::plan::Progress| {
+        let left = p
+            .left
+            .filter(|x| *x > 5.0)
+            .map_or(String::new(), |x| format!(", about {x:.0} s to go"));
+        say(format!("{} of {} tables: {}{left}", p.done, p.of, p.doing));
+        true
+    };
+    let cat = s.catalog().map_err(wrong)?;
+    let hints = source::plan::Hints::from_regions(regions);
+    let plan = source::plan::plan_copy(s, &cat, &hints, &mut tell).map_err(wrong)?;
+    let got = source::plan::copy(s, &cat, &plan, &[], &mut tell).map_err(wrong)?;
+    let left = plan.skipped.into_iter().chain(got.left);
+    Ok((
+        got.database,
+        left.map(|(t, why)| format!("{t} ({why})")).collect(),
+    ))
+}
+/// The same rows, in any order.
+fn same_rows(a: &[Made], b: &[Made]) -> bool {
+    let list = |x: &[Made]| {
+        let mut v: Vec<String> = x
+            .iter()
+            .map(|m| m.cells.iter().map(plain).collect::<Vec<_>>().join("\u{1}"))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    list(a) == list(b)
+}
+fn plain(v: &Value) -> String {
+    match v {
+        _ if v.is_blank() => String::new(),
+        Value::Bool(b) => format!("{:.4}", *b as u8 as f64),
+        Value::Int(_) | Value::Num(_) => format!("{:.4}", v.as_f64().unwrap_or_default() + 0.0),
+        Value::DateTime(t) if t.time() == chrono::NaiveTime::MIN => t.date().to_string(),
+        Value::DateTime(t) => t.to_string(),
+        Value::Date(d) => d.to_string(),
+        Value::Text(t) => t.trim_end().to_string(),
+        Value::Null => String::new(),
     }
 }
 fn read_books(dir: &Path) -> Result<(Vec<Region>, Vec<String>), String> {
@@ -334,7 +443,7 @@ impl Engine for DataSide {
     fn rows(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<Vec<Made>, String> {
         // Daily work: one date, one SELECT. Trying a rule on the old file: the copy in memory.
         if let [day] = when.dates[..] {
-            return self.select(rule, exprs, day, when);
+            return self.one_day(rule, exprs, day, when);
         }
         let db = self.database()?;
         crate::desk::local::rows_in_memory(&db, rule, exprs, when)
@@ -553,8 +662,8 @@ impl Office {
                 return Ok(json!(*j));
             }
             let labels = [
-                "Reading the database",
                 "Reading the Excel files",
+                "Reading the database",
                 "Finding the rule behind every column",
                 "Testing the rules and looking for mistakes",
             ];
@@ -610,13 +719,6 @@ impl Office {
         if !doc.ready {
             return Err("No database is set up yet.".into());
         }
-        let db = Arc::new(
-            s.load_all(&source::Limits::default())
-                .map_err(|e| sentence(&e.to_string()))?,
-        );
-        drop(s);
-        let rows: usize = db.tables.iter().map(|t| t.rows).sum();
-        held(&self.job).next(Some(format!("{} tables, {rows} rows", db.tables.len())));
         let (regions, notes) = read_books(&self.data.join("books"))?;
         if regions.is_empty() {
             return Err(format!(
@@ -625,11 +727,19 @@ impl Office {
             ));
         }
         let lines: usize = regions.iter().map(|r| r.rows.len()).sum();
-        held(&self.job).next(Some(
-            format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" "))
-                .trim()
-                .to_string(),
-        ));
+        let about = format!("{} lists, {lines} rows. {}", regions.len(), notes.join(" "));
+        held(&self.job).next(Some(about.trim().to_string()));
+        let server = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
+        let wanted = if server { &regions[..] } else { &[] };
+        let (db, left) = load(s.as_mut(), wanted, &mut |t| held(&self.job).say(t))?;
+        let db = Arc::new(db);
+        drop(s);
+        let rows: usize = db.tables.iter().map(|t| t.rows).sum();
+        let mut about = format!("{} tables, {rows} rows", db.tables.len());
+        if !left.is_empty() {
+            about += &format!(". Not read: {}", left.join("; "));
+        }
+        held(&self.job).next(Some(about));
         let findings = find::find(&db, &regions, &find::Opts::default(), &|what, part| {
             held(&self.job).say(format!("{}% {what}", (part * 100.0) as u32));
         });
@@ -638,7 +748,7 @@ impl Office {
             data: self.data.clone(),
             id: self.id.clone(),
             source: doc,
-            copy: Some((db.clone(), Instant::now())),
+            copy: Some((db.clone(), Instant::now(), Instant::now())),
             regions: Some(
                 regions
                     .into_iter()
