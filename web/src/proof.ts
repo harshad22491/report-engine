@@ -88,11 +88,12 @@ function rowsCard(p: Proof) {
   const chips: Record<string, HTMLElement> = {
     proved: chip('good', 'check', 'Proved'), check: chip('warn', 'alert', 'Check this first'), typed: chip('hand', 'pen', 'People choose the rows'),
   };
-  const state = r.decision
+  const state = r.decision && !(r.by_people && r.decision.action === 'accept')
     ? r.decision.action === 'reject' ? chip('hand', 'pen', 'People choose the rows') : chip('person', 'check', r.decision.action === 'accept' ? 'Accepted' : 'Corrected')
     : chips[r.verdict] ?? chips.check!;
   const body = h('section', { class: 'card rows-card' }, h('div', { class: 'card-head' }, h('h2', null, 'Which rows are in this report'), state),
     h('p', null, r.explain ?? 'The engine found no rule for this. People decide which rows are there and add them by hand.'));
+  if (r.sql) body.append(h('details', null, h('summary', null, 'The SELECT'), h('pre', { class: 'rule', tabindex: '0' }, r.sql)));
   if (r.explain && s.rows) {
     body.append(h('p', { class: 'fact' }, h('b', null, `${s.rows_found.toLocaleString('en')} of ${s.rows.toLocaleString('en')}`), ' rows of the workbook found this way. ',
       s.rows_extra ? h('span', null, h('b', null, s.rows_extra.toLocaleString('en')), ` more ${s.rows_extra === 1 ? 'row comes' : 'rows come'} from the database but ${s.rows_extra === 1 ? 'is' : 'are'} not in the workbook.`) : 'Nothing extra.'));
@@ -118,9 +119,9 @@ function rowsCard(p: Proof) {
     };
     body.append(h('div', { class: 'row' },
       r.decision ? button('Take the decision back', act('undo')) : [
-        r.verdict !== 'proved' ? button('Accept', act('accept'), { class: 'main' }) : null,
-        button('Reject: people choose the rows', act('reject'))],
-      button('Correct the condition', () => correctRows(p))));
+        r.verdict === 'check' ? button('Accept', act('accept'), { class: 'main' }) : null,
+        button(r.sql && r.verdict === 'typed' ? 'Do not use the SELECT' : 'Reject: people choose the rows', act('reject'))],
+      r.sql ? null : button('Correct the condition', () => correctRows(p))));
   }
   return body;
 }
@@ -153,7 +154,7 @@ function columnsCard(p: Proof, open?: string) {
   return h('section', { class: 'card flush' }, h('table', { class: 'proof-table' },
     h('thead', null, h('tr', null, h('th', null, 'Column'), h('th', { class: 'explain' }, 'Where it comes from'), h('th', null, 'Right on dates kept aside'), h('th', null, 'So'))),
     h('tbody', null, rows)),
-    h('p', { class: 'foot faint small' }, 'The engine keeps the latest quarter of the dates for itself, finds the rule on the others, and then tests it on the ones it had not seen.'));
+    h('p', { class: 'foot faint small' }, 'The latest dates are kept aside: the rule is found without them and then tested on them.'));
 }
 function explain(c: ProofColumn) {
   const d = c.decision;
@@ -208,6 +209,7 @@ async function detail(side: HTMLElement, p: Proof, heading: string) {
   (side.querySelector('h2') as HTMLElement).focus({ preventScroll: true });
 }
 function lookups(c: ColumnDetail) {
+  if (!c.table) return null;
   const used = (c.lookups ?? []).filter((l) => c.rule!.includes(l.split(':')[0]! + '.'));
   return h('p', { class: 'small faint' }, h('code', null, 'row'), ` is the table ${c.table ?? ''}.`,
     used.map((l) => [h('br'), h('code', null, l)]));
@@ -231,6 +233,7 @@ function table(rows: Shown[], c: ProofColumn, both: boolean) {
 function editor(side: HTMLElement, p: Proof, c: ColumnDetail) {
   const kinds: [string, string][] = [['rule', 'It comes from the database'], ['rule_then_typed', 'From the database, but people change some'], ['typed', 'People type it'],
     ['constant', 'It is always the same'], ['running', 'It counts 1, 2, 3'], ['blank', 'It is always blank'], ...(c.formula ? [['formula', 'The workbook’s formula'] as [string, string]] : [])];
+  if (c.written) kinds.splice(0, 2);
   const now = c.decision?.source ?? (c.rule ? 'rule' : 'typed');
   const kind = h('select', { id: 'kind', onchange: () => sync() }, kinds.map(([k, t]) => h('option', { value: k, selected: k === now }, t)));
   const rule = h('textarea', { id: 'rule', rows: 4, spellcheck: false, value: c.rule ?? '', class: 'mono' });

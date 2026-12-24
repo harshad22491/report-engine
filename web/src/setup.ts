@@ -19,7 +19,7 @@ function running(root: HTMLElement, p: Progress) {
   const head = h('h1', null, '');
   const foot = h('div', { class: 'row' });
   const draw = (p: Progress) => {
-    head.textContent = p.error ? 'The search stopped' : 'Finding the rules';
+    head.textContent = p.error ? 'The work stopped' : 'Working on the rules';
     fill(list, p.steps.map((s) => h('li', { class: s.state }, h('span', { class: 'mark' }, s.state === 'done' ? icon('check', 15) : s.state === 'fail' ? icon('alert', 15) : ''),
       h('div', null, h('b', null, s.label), s.detail ? h('div', { class: 'faint' }, s.detail) : null))));
     fill(foot, p.error ? [h('p', { class: 'problem', role: 'alert' }, p.error), button('Back', async () => { await app.back.clear().catch(() => {}); location.hash = link('setup'); app.redraw(); })] : null);
@@ -80,6 +80,9 @@ function tryStart(root: HTMLElement) {
   fill(root, h('header', { class: 'page-head' }, h('h1', null, 'Set up'),
     h('p', { class: 'lead' }, 'Give the engine a copy of a company’s data and the Excel files its staff fill in by hand. It finds the rule behind every column, shows its proof, and fills the files from then on.')),
     results(app.status?.reports ?? []),
+    h('div', { class: 'card note-card' }, h('h3', null, 'How a real company is set up'),
+      h('p', null, 'This page shows the automatic search, which finds the simpler rules by itself. For a real company an AI proposes one database query per report, and the engine proves or refuses it on months the AI has not seen.'),
+      h('p', null, 'The daily work after that needs no AI, and everything stays on the company’s own PC.')),
     h('h2', null, 'Made-up companies'),
     h('p', { class: 'faint' }, 'These companies, their people and their figures are invented for practice. How well the engine does on them says little about how it will do on yours.'),
     h('ul', { class: 'companies' }, cards),
@@ -183,15 +186,25 @@ async function appStart(root: HTMLElement, http: Http) {
       drawBooks();
     }
   });
-  const start = button('Find the rules', (e) => busy(e.currentTarget as HTMLButtonElement, async () => { await http.post('setup/start'); app.redraw(); }), { class: 'main' });
-  const ready = () => { connect.classList.toggle('main', !info.source.ready); start.disabled = !info.source.ready || !info.books.length; };
+  const definitions = h('input', { type: 'file', id: 'file-definitions', accept: '.json', class: 'sr', onchange: () => {
+    const f = definitions.files![0];
+    definitions.value = '';
+    if (f) void busy(null, async () => { await http.definitions(f); app.redraw(); });
+  } });
+  const start = button('Find the rules', (e) => busy(e.currentTarget as HTMLButtonElement, async () => { await http.post('setup/start'); app.redraw(); }));
+  const load = button('Load definitions', () => definitions.click(), { class: 'main' });
+  const ready = () => { connect.classList.toggle('main', !info.source.ready); load.disabled = start.disabled = !info.source.ready || !info.books.length; };
   drawBooks();
   fill(root, h('header', { class: 'page-head' }, h('h1', null, 'Set up'), h('p', { class: 'faint' }, 'Everything stays on this computer. The database is only read, never changed.')),
     results(app.status!.reports),
     h('div', { class: 'two' },
       h('section', { class: 'card' }, h('h2', null, '1. The database'), h('div', { class: 'field' }, h('label', { for: 'db-kind' }, 'Kind'), kind), net, place.field, h('div', { class: 'row' }, connect), said),
       h('section', { class: 'card' }, h('h2', null, '2. The Excel files'), h('p', { class: 'faint' }, 'The files staff fill in by hand, with some months of old entries. The app keeps a copy; your own files are never touched.'), h('div', { class: 'drop-wrap' }, dropZone('books', '.xlsx,.xlsm,.xls,.xlsb', take)), books)),
-    h('section', { class: 'card' }, h('h2', null, '3. Find the rules'), h('p', { class: 'faint' }, 'The engine compares every column of the files with the database and tests what it finds on dates it had kept aside.'), h('div', { class: 'row' }, start)));
+    h('section', { class: 'card' }, h('h2', null, '3. The rules'),
+      h('div', { class: 'two bare' },
+        h('div', null, h('h3', null, 'Load proven definitions'), h('p', { class: 'faint' }, 'The usual way. Whoever sets the company up writes one SELECT per report, by hand or with an AI, and ', h('code', null, 'engine prove --out'), ' checks it against the old files. Load the file it makes. The app tests it again on this database.'),
+          h('div', { class: 'row' }, definitions, load)),
+        h('div', null, h('h3', null, 'Or let the engine search'), h('p', { class: 'faint' }, 'Works without anybody’s help and finds the simpler rules. It leaves loaded definitions as they are.'), h('div', { class: 'row' }, start)))));
 }
 function connected(s: Source) {
   return [h('p', { class: 'good-box' }, s.about), s.warning ? h('p', { class: 'warn-box' }, s.warning) : null];

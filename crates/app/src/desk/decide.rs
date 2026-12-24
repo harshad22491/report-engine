@@ -34,6 +34,10 @@ pub enum Action {
     Undo,
 }
 impl Decision {
+    /// Does it take values from the database?
+    pub fn reads(&self) -> bool {
+        self.rows.is_some() || self.source.as_ref().and_then(expr_of).is_some()
+    }
     pub fn json(&self) -> Json {
         let what = match &self.source {
             None => "typed",
@@ -91,13 +95,20 @@ impl Use {
 }
 #[derive(Clone, Debug)]
 pub struct Effective {
-    /// Set when the rows come from the database.
-    pub rule: Option<RowRule>,
+    /// Set when the database is asked.
+    pub basis: Option<Basis>,
     pub columns: Vec<Use>,
 }
 impl Effective {
     pub fn rows_from_db(&self) -> bool {
-        self.rule.is_some()
+        self.basis.is_some() && !self.by_people()
+    }
+    /// People choose the rows; the database is asked about those.
+    pub fn by_people(&self) -> bool {
+        self.basis.as_ref().is_some_and(Basis::by_people)
+    }
+    pub fn rule(&self) -> Option<&RowRule> {
+        self.basis.as_ref().and_then(Basis::rule)
     }
 }
 pub fn expr_of(s: &Source) -> Option<&Expr> {
@@ -128,7 +139,7 @@ fn used(s: &Source) -> Use {
     }
 }
 
-fn aliases(e: &Expr, out: &mut Vec<String>) {
+pub(super) fn aliases(e: &Expr, out: &mut Vec<String>) {
     match e {
         Expr::Col { alias, .. } => out.push(alias.clone()),
         Expr::Const(_) | Expr::ReportDate => {}
@@ -246,20 +257,31 @@ impl<S: Store> Desk<S> {
     /// only when it is proved.
     pub fn effective(&self, r: &Report) -> Answer<Effective> {
         let decisions = self.decisions(&r.id)?;
-        let mut rule = match decisions.get("") {
+        let ready = match proof::rows_verdict(&r.finding) {
+            Verdict::Proved => true,
+            // Nothing to prove about rows that people choose.
+            Verdict::Typed => r.finding.sql.is_some() && r.trouble.is_none(),
+            _ => false,
+        };
+        let written = r.finding.sql.is_some();
+        let mut basis = match decisions.get("") {
             Some(d) if d.action == Action::Reject => None,
-            Some(d) if d.rows.is_some() => d.rows.clone(),
-            _ if proof::rows_verdict(&r.finding) == Verdict::Proved => r.finding.rowset.clone(),
+            Some(d) if d.rows.is_some() && !written => d.rows.clone().map(Basis::Rule),
+            Some(d) if d.action == Action::Accept && written => r.basis(),
+            _ if ready => r.basis(),
             _ => None,
         };
         let mut columns = vec![];
-        for f in &r.fields {
+        for (i, f) in r.fields.iter().enumerate() {
             let ff = r.finding.fields.iter().find(|x| x.heading == f.heading);
             let u = match decisions.get(&f.heading) {
                 Some(d) => match &d.source {
                     None => Use::Typed,
                     Some(s) => {
-                        let fits = rule.as_mut().is_none_or(|r| merge(r, &d.lookups));
+                        let fits = match &mut basis {
+                            Some(Basis::Rule(r)) => merge(r, &d.lookups),
+                            _ => true,
+                        };
                         if fits {
                             used(s)
                         } else {
@@ -269,18 +291,19 @@ impl<S: Store> Desk<S> {
                 },
                 None => match ff {
                     None => Use::Typed,
-                    Some(x) if proof::verdict(x) == Verdict::Check => Use::Waiting,
+                    Some(_) if r.verdict(i) == Verdict::Check => Use::Waiting,
                     Some(x) => used(&x.source),
                 },
             };
             // Without rows from the database there is nothing to read a rule on.
-            columns.push(if rule.is_none() && u.expr().is_some() {
-                Use::Waiting
-            } else {
+            let fits = |e: &Expr| basis.as_ref().is_some_and(|b| written::fits(b, e));
+            columns.push(if u.expr().is_none_or(fits) {
                 u
+            } else {
+                Use::Waiting
             });
         }
-        Ok(Effective { rule, columns })
+        Ok(Effective { basis, columns })
     }
 
     /// Accept, reject, correct or undo. With `keep` false the rule is only tried out.
@@ -366,6 +389,12 @@ impl<S: Store> Desk<S> {
     ) -> Answer<()> {
         let none =
             || Refusal::wrong("The engine found no rule for the rows. People add them by hand.");
+        if r.finding.sql.is_some() {
+            return match q.action {
+                Action::Correct => Err(rewrite()),
+                _ => Ok(()),
+            };
+        }
         let mut rule = r.finding.rowset.clone().ok_or_else(none)?;
         match q.action {
             Action::Reject | Action::Undo => return Ok(()),
@@ -378,9 +407,15 @@ impl<S: Store> Desk<S> {
                 };
                 let region = engine.region(&r.id).map_err(Refusal::Broken)?;
                 let exprs = ruled_fields(&r.fields, &r.finding);
-                let (_, al, _) =
-                    proof::compare(engine, &self.company()?, &region, &r.finding, &rule, &exprs)
-                        .map_err(Refusal::wrong)?;
+                let (_, al, _) = proof::compare(
+                    engine,
+                    &self.company()?,
+                    &region,
+                    &r.finding,
+                    &Basis::Rule(rule.clone()),
+                    &exprs,
+                )
+                .map_err(Refusal::wrong)?;
                 // For the rows: cells = rows of the old file, matched = found, exceptions = extra ones.
                 d.checked = Some(Checked {
                     cells: region.rows.len(),
@@ -421,10 +456,11 @@ impl<S: Store> Desk<S> {
                     ))
                 }
             },
+            "rule" | "rule_then_typed" if r.finding.sql.is_some() => return Err(rewrite()),
             "rule" | "rule_then_typed" => {
                 let e = text::parse_expr(&q.rule).map_err(Refusal::wrong)?;
                 let extra = text::parse_joins(&q.lookups).map_err(Refusal::wrong)?;
-                let mut rule = match self.effective(r)?.rule.or(r.finding.rowset.clone()) {
+                let mut rule = match self.effective(r)?.rule().cloned().or(r.finding.rowset.clone()) {
                     Some(x) => x,
                     None => {
                         return Err(Refusal::wrong(
@@ -464,9 +500,15 @@ impl<S: Store> Desk<S> {
                     .filter(|x| x.0 != i)
                     .collect();
                 exprs.push((i, e.clone()));
-                let (mut checked, _, _) =
-                    proof::compare(engine, &self.company()?, &region, &r.finding, &rule, &exprs)
-                        .map_err(Refusal::wrong)?;
+                let (mut checked, _, _) = proof::compare(
+                    engine,
+                    &self.company()?,
+                    &region,
+                    &r.finding,
+                    &Basis::Rule(rule.clone()),
+                    &exprs,
+                )
+                .map_err(Refusal::wrong)?;
                 d.checked = checked.pop();
                 d.lookups = needed(&e, &rule.joins);
                 d.source = Some(if q.kind == "rule" {
@@ -480,6 +522,9 @@ impl<S: Store> Desk<S> {
         };
         Ok(String::new())
     }
+}
+fn rewrite() -> Refusal {
+    Refusal::wrong("This report is filled by a written SELECT. Change the SELECT, let `engine prove` check it, and load the definitions again under Set up.")
 }
 /// Names of lookups made inside a fold belong to the rule itself.
 fn in_text(e: &Expr, name: &str) -> bool {

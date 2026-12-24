@@ -5,7 +5,7 @@ use super::{auth, secret};
 use crate::desk::local::fill_book;
 use crate::desk::store::{Op, Store};
 use crate::desk::*;
-use chrono::{Local as Clock, NaiveDate, Utc};
+use chrono::{Datelike, Local as Clock, NaiveDate, Utc};
 use model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
@@ -230,7 +230,14 @@ impl DataSide {
         }
         let off: Vec<String> = when.days_off.iter().map(ToString::to_string).collect();
         let dialect = self.source()?.dialect();
-        let about = json!([env!("CARGO_PKG_VERSION"), format!("{dialect:?}"), rule, exprs, off]).to_string();
+        let about = json!([
+            env!("CARGO_PKG_VERSION"),
+            format!("{dialect:?}"),
+            rule,
+            exprs,
+            off
+        ])
+        .to_string();
         let key = auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(about.as_bytes()));
         if let Some(q) = self.queries.get(&key) {
             return self.usable(q.clone());
@@ -288,21 +295,29 @@ impl DataSide {
             true => Ok(None),
         }
     }
-    fn select(&mut self, query: &str, width: usize, day: NaiveDate) -> Result<Vec<Made>, String> {
-        let mut got = self.source()?.select(query, day, day);
+    fn ask(&mut self, query: &str, from: NaiveDate, to: NaiveDate) -> Result<Table, source::Error> {
+        let gone = |s: String| source::Error::Refused(s);
+        let mut got = self.source().map_err(gone)?.select(query, from, to);
         if matches!(
             got,
             Err(source::Error::Database(_) | source::Error::Open(_))
         ) {
             // A connection left open overnight may be gone: try once with a new one.
             self.open = None;
-            got = self.source()?.select(query, day, day);
+            got = self.source().map_err(gone)?.select(query, from, to);
         }
-        let got = got.map_err(|e| sentence(&e.to_string()))?;
-        if let Some(cap) = got.cut {
-            return Err(format!("The database gave too much for one date ({cap}). Nothing is shown rather than a part."));
+        let got = got?;
+        match got.cut {
+            Some(cap) => Err(gone(format!(
+                "the database gave too much ({cap}), and nothing is shown rather than a part"
+            ))),
+            None => Ok(got.table),
         }
-        let t = got.table;
+    }
+    fn select(&mut self, query: &str, width: usize, day: NaiveDate) -> Result<Vec<Made>, String> {
+        let t = self
+            .ask(query, day, day)
+            .map_err(|e| sentence(&e.to_string()))?;
         if t.columns.len() != width + 1 {
             return Err("The database answered with other columns than asked.".into());
         }
@@ -447,6 +462,40 @@ impl Engine for DataSide {
         }
         let db = self.database()?;
         crate::desk::local::rows_in_memory(&db, rule, exprs, when)
+    }
+    fn written(
+        &mut self,
+        sql: &WrittenSql,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<Made>, String> {
+        let speaks = match self.source()?.dialect() {
+            source::Dialect::Sqlite => "sqlite",
+            source::Dialect::SqlServer => "sqlserver",
+            source::Dialect::Postgres => "postgres",
+            source::Dialect::MySql => "mysql",
+        };
+        if sql.dialect != speaks {
+            return Err(format!("The SELECT was written for another kind of database ({}), and this one is {speaks}.", sql.dialect));
+        }
+        match self.ask(&sql.text, from, to) {
+            Ok(t) => written::made(sql, &t),
+            // Too much for one go: month by month.
+            Err(source::Error::Timeout(_)) if (to - from).num_days() > 31 => {
+                let (mut all, mut a) = (vec![], from);
+                while a <= to {
+                    let next = a.with_day(1).unwrap_or(a) + chrono::Months::new(1);
+                    let z = (next - chrono::Days::new(1)).min(to);
+                    let t = self
+                        .ask(&sql.text, a, z)
+                        .map_err(|e| sentence(&e.to_string()))?;
+                    all.extend(written::made(sql, &t)?);
+                    a = next;
+                }
+                Ok(all)
+            }
+            Err(e) => Err(sentence(&e.to_string())),
+        }
     }
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String> {
         self.regions()?
@@ -655,18 +704,82 @@ impl Office {
         Ok(())
     }
     pub fn start(self: &Arc<Self>, who: &Actor) -> Answer<Json> {
+        let labels = [
+            "Reading the Excel files",
+            "Reading the database",
+            "Finding the rule behind every column",
+            "Testing the rules and looking for mistakes",
+        ];
+        self.work(who, "search", &labels, |o, who| o.search(who))
+    }
+    /// Take over the file that `engine prove --out` wrote.
+    pub fn load_definitions(self: &Arc<Self>, who: &Actor, bytes: &[u8]) -> Answer<Json> {
+        admin(who)?;
+        let findings: Vec<Finding> = serde_json::from_slice(bytes).map_err(|e| {
+            Refusal::wrong(format!(
+                "This is not a file made by `engine prove --out`: {e}"
+            ))
+        })?;
+        if findings.is_empty() {
+            return Err(Refusal::wrong("There is no report in this file."));
+        }
+        if book_names(&self.data.join("books")).is_empty() {
+            return Err(Refusal::wrong("Add the Excel files first."));
+        }
+        if !held(&self.side).source.ready {
+            return Err(Refusal::wrong("Connect the database first."));
+        }
+        let labels = [
+            "Reading the Excel files",
+            "Running the SELECTs over the old dates and setting them beside the files",
+        ];
+        self.work(who, "definitions", &labels, move |o, who| {
+            o.take_over(who, findings)
+        })
+    }
+    fn take_over(&self, who: &Actor, findings: Vec<Finding>) -> Result<(), String> {
+        let mut tool = {
+            let side = held(&self.side);
+            DataSide {
+                data: self.data.clone(),
+                id: self.id.clone(),
+                source: side.source.clone(),
+                copy: side.copy.clone(),
+                ..DataSide::default()
+            }
+        };
+        let lists = tool.regions()?;
+        if let Some(f) = findings.iter().find(|f| !lists.contains_key(&f.region)) {
+            return Err(format!("The list “{}” is not in the Excel files here. Were the definitions proven with other files?", f.region));
+        }
+        let n: usize = lists.len();
+        held(&self.job).next(Some(format!("{n} lists")));
+        // The tables themselves are only needed for rules of the finder.
+        let db = match findings.iter().all(|f| f.rowset.is_none()) {
+            true => Arc::default(),
+            false => tool.database()?,
+        };
+        let from = Come::Definitions;
+        held(&self.desk)
+            .install(&mut tool, who, now(), &db, findings, from, |t| {
+                held(&self.job).say(t.to_string())
+            })
+            .map_err(|e| e.json()["error"].as_str().unwrap_or("").to_string())
+    }
+    /// One long piece of work at a time, with its progress to look at.
+    fn work(
+        self: &Arc<Self>,
+        who: &Actor,
+        name: &'static str,
+        labels: &[&str],
+        f: impl FnOnce(&Office, &Actor) -> Result<(), String> + Send + 'static,
+    ) -> Answer<Json> {
         admin(who)?;
         {
             let mut j = held(&self.job);
             if j.running {
                 return Ok(json!(*j));
             }
-            let labels = [
-                "Reading the Excel files",
-                "Reading the database",
-                "Finding the rule behind every column",
-                "Testing the rules and looking for mistakes",
-            ];
             *j = Job {
                 running: true,
                 steps: labels
@@ -684,10 +797,10 @@ impl Office {
         let (office, who) = (self.clone(), who.clone());
         std::thread::spawn(move || {
             let t = Instant::now();
-            let work = std::panic::AssertUnwindSafe(|| office.search(&who));
+            let work = std::panic::AssertUnwindSafe(|| f(&office, &who));
             let r = std::panic::catch_unwind(work).unwrap_or_else(|_| {
                 Err(
-                    "The search broke off because of a fault in the engine. Nothing was changed."
+                    "The work broke off because of a fault in the engine. Nothing was changed."
                         .into(),
                 )
             });
@@ -706,7 +819,7 @@ impl Office {
                 }
             }
             let status = if j.error.is_none() { 200 } else { 500 };
-            office.log.line("search", status, t.elapsed().as_millis());
+            office.log.line(name, status, t.elapsed().as_millis());
         });
         Ok(json!(*held(&self.job)))
     }
@@ -759,7 +872,7 @@ impl Office {
         };
         // Worked out aside, then kept in one go.
         let mut desk = held(&self.desk);
-        desk.install(&mut tool, who, now(), &db, findings, |t| {
+        desk.install(&mut tool, who, now(), &db, findings, Come::Search, |t| {
             held(&self.job).say(t.to_string())
         })
         .map_err(|e| e.json()["error"].as_str().unwrap_or("").to_string())?;

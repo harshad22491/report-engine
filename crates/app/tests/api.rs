@@ -340,6 +340,7 @@ async fn daily_rows_come_from_one_select_and_nothing_private_is_logged() {
             common::at("2026-08-10"),
             &db,
             vec![common::finding()],
+            app::desk::Come::Search,
             |_| {},
         )
         .unwrap();
@@ -405,6 +406,212 @@ async fn daily_rows_come_from_one_select_and_nothing_private_is_logged() {
             );
         }
     }
+}
+
+/// What `engine prove --out` would write for the made-up company.
+fn written(id: &str, text: &str, by_people: bool) -> Vec<model::Finding> {
+    use model::*;
+    let mut f = common::finding();
+    f.region = id.into();
+    f.rowset = None;
+    f.sql = Some(WrittenSql {
+        text: text.into(),
+        dialect: "sqlite".into(),
+        day: Some("day".into()),
+        key: vec!["BILL NO".into()],
+        columns: [
+            ("BILL NO", "BILL NO"),
+            ("PARTY", "PARTY"),
+            ("AMOUNT", "money"),
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .to_vec(),
+        rows_by_people: by_people,
+    });
+    for x in &mut f.fields {
+        x.source = match x.heading.as_str() {
+            "DATE" => Source::Rule(Expr::Col {
+                alias: "sql".into(),
+                column: "DATE".into(),
+            }),
+            "BILL NO" | "PARTY" | "AMOUNT" => Source::Rule(Expr::Col {
+                alias: WrittenSql::ALIAS.into(),
+                column: x.heading.clone(),
+            }),
+            _ => Source::Typed {
+                why: "no idea fitted".into(),
+            },
+        };
+        x.score = Score {
+            cells: 81,
+            matched: 81,
+            held_cells: 27,
+            held_matched: 27,
+            ..Score::default()
+        };
+        x.confidence = 0.96;
+    }
+    if let Some(w) = &mut f.sql {
+        w.columns.insert(0, ("DATE".into(), "day".into()));
+    }
+    vec![f]
+}
+const BILLS: &str =
+    "SELECT b.made_on AS day, b.bill_no AS \"BILL NO\", p.title AS \"PARTY\", b.amount AS money
+    FROM bills b JOIN parties p ON p.code = b.party
+    WHERE b.status <> 'X' AND b.made_on >= :from AND b.made_on <= :to";
+impl Client {
+    async fn definitions(&mut self, f: &[model::Finding]) -> (u16, Json) {
+        let r = self.request("/api/setup/definitions", serde_json::to_vec(f).unwrap());
+        let (s, b) = self.send(r).await;
+        let j: Json = serde_json::from_slice(&b).unwrap();
+        if s != 200 {
+            return (s.as_u16(), j);
+        }
+        for _ in 0..600 {
+            let p = self.ok("/api/setup/progress", json!({})).await;
+            if p["running"] == false {
+                return (200, p);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the work never ends");
+    }
+    async fn on(&mut self, id: &str, method: &str, mut a: Json) -> Json {
+        a["report"] = json!(id);
+        self.ok(&format!("/api/desk/{method}"), a).await
+    }
+}
+fn verdicts(proof: &Json) -> Vec<(String, String)> {
+    let word = |c: &Json, k: &str| c[k].as_str().unwrap().to_string();
+    let all = proof["columns"].as_array().unwrap();
+    all.iter()
+        .map(|c| (word(c, "verdict"), word(c, "used")))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_written_select_fills_the_report_and_is_proven_again_here() {
+    let dir = Folder::new("written");
+    let mut c = Client::start(&dir).await;
+    let book = common::old_workbook(&common::region(&common::database()));
+    let id = &book::regions(&[book::read("Bills.xlsx", &book)])[0]
+        .id
+        .clone();
+    assert_eq!(
+        c.definitions(&written(id, BILLS, false)).await.0,
+        400,
+        "no workbook yet"
+    );
+    let r = c.request("/api/setup/upload?name=Bills.xlsx", book);
+    assert_eq!(c.send(r).await.0, 200);
+    assert_eq!(
+        c.definitions(&written(id, BILLS, false)).await.0,
+        400,
+        "no database yet"
+    );
+    let place = dir.0.join("shop.sqlite");
+    make_database(&place);
+    let db = json!({"kind": "sqlite", "place": place});
+    c.ok("/api/setup/database", db).await;
+
+    // People choose the rows: the key is typed, the rest is looked up.
+    let (s, p) = c.definitions(&written(id, BILLS, true)).await;
+    assert_eq!((s, &p["error"]), (200, &Json::Null), "{p}");
+    let on = json!({"day": "2026-08-10"});
+    let d = c.on(id, "day", on.clone()).await;
+    assert_eq!(d["rows"].as_array().unwrap().len(), 0, "{d}");
+    assert_eq!(d["looked_up_by"], json!(["BILL NO"]));
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 8, 10).unwrap();
+    let why = json!({"day": day, "reason": "test"});
+    c.on(id, "add_row", why.clone()).await;
+    let mut a = why.clone();
+    a["values"] = json!([{"row": "hand-1", "heading": "BILL NO", "text": "b-0121 "}]);
+    let d = c.on(id, "save", a).await;
+    assert_eq!(d["rows"][0]["cells"][2]["v"], "Bharat", "{d}");
+    assert_eq!(d["rows"][0]["cells"][2]["open"], Json::Null, "{d}");
+    assert_eq!(d["rows"][0]["cells"][3]["v"], 896.25, "{d}");
+    // A key the database does not have: people type the rest themselves.
+    c.on(id, "add_row", why.clone()).await;
+    let mut a = why.clone();
+    a["values"] = json!([{"row": "hand-2", "heading": "BILL NO", "text": "B-7777"}]);
+    let d = c.on(id, "save", a).await;
+    assert_eq!(d["rows"][1]["cells"][2]["v"], Json::Null, "{d}");
+
+    // The SELECT gives the rows.
+    let (s, p) = c.definitions(&written(id, BILLS, false)).await;
+    assert_eq!((s, &p["error"]), (200, &Json::Null), "{p}");
+    let proof = c.on(id, "proof", json!({})).await;
+    assert_eq!(proof["trouble"], Json::Null, "{proof}");
+    assert_eq!(proof["rowset"]["verdict"], "proved");
+    assert_eq!(proof["rowset"]["score"]["rows_found"], 108);
+    let v = verdicts(&proof);
+    assert!(
+        v[..4].iter().all(|x| x == &("proved".into(), "db".into())),
+        "{v:?}"
+    );
+    assert_eq!(v[4], ("typed".into(), "typed".into()));
+    let col = c.on(id, "column", json!({"heading": "AMOUNT"})).await;
+    assert_eq!(col["checked"]["exceptions"].as_array().unwrap().len(), 1);
+    assert_eq!(col["rule"], "Column \"money\" of the SELECT");
+    let d = c.on(id, "day", json!({"day": "2026-08-11"})).await;
+    assert_eq!(d["rows"].as_array().unwrap().len(), 3, "{d}");
+    assert_eq!(d["rows"][0]["cells"][0]["v"], json!({"d": "2026-08-11"}));
+    assert_eq!(d["rows"][0]["cells"][1]["v"], "B-0124");
+    // A rule of the finder cannot be mixed into it.
+    let mix = json!({"heading": "PARTY", "action": "correct", "kind": "rule", "rule": "row.party"});
+    let mut a = mix.clone();
+    a["report"] = json!(id);
+    assert_eq!(c.ask("/api/desk/decide", a).await.0, 400);
+    c.on(
+        id,
+        "decide",
+        json!({"heading": "PARTY", "action": "reject"}),
+    )
+    .await;
+    let v = verdicts(&c.on(id, "proof", json!({})).await);
+    assert_eq!(v[2], ("proved".into(), "typed".into()));
+
+    // The same claims with a SELECT that does worse on this database: nothing may look certain.
+    let wrong = BILLS.replace("b.amount AS", "b.amount + b.id % 2 AS");
+    let (_, p) = c.definitions(&written(id, &wrong, false)).await;
+    assert_eq!(p["error"], Json::Null, "{p}");
+    let v = verdicts(&c.on(id, "proof", json!({})).await);
+    assert_eq!(v[3], ("check".into(), "waiting".into()));
+    assert_eq!(
+        v[2],
+        ("proved".into(), "db".into()),
+        "an old no was about the old SELECT"
+    );
+    for (sql, by) in [
+        ("DELETE FROM bills", false),
+        ("SELECT 1 AS x", true),
+        ("SELECT 1 AS x", false),
+    ] {
+        let (_, p) = c.definitions(&written(id, sql, by)).await;
+        assert_eq!(p["error"], Json::Null, "{p}");
+        let proof = c.on(id, "proof", json!({})).await;
+        assert!(proof["trouble"].is_string(), "{proof}");
+        assert!(
+            verdicts(&proof)[..4]
+                .iter()
+                .all(|x| x.1 == "waiting" && x.0 == "check"),
+            "{proof}"
+        );
+    }
+    let con = rusqlite::Connection::open(&place).unwrap();
+    let n: i64 = con
+        .query_row("SELECT count(*) FROM bills", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 150);
+    let mut other = written(id, BILLS, false);
+    other[0].sql.as_mut().unwrap().dialect = "postgres".into();
+    c.definitions(&other).await;
+    let proof = c.on(id, "proof", json!({})).await;
+    assert!(
+        proof["trouble"].as_str().unwrap().contains("postgres"),
+        "{proof}"
+    );
 }
 
 #[tokio::test]

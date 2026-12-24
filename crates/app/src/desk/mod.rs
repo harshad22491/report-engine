@@ -7,8 +7,10 @@ pub mod proof;
 pub mod store;
 pub mod text;
 pub mod wire;
+pub mod written;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use decide::Action;
 use model::*;
 use proof::{Checked, Habit, Shown, Verdict};
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use store::{Event, Op, Search, Store, StoreError};
 use wire::DateStyle;
+use written::Basis;
 
 /// The data side: the company's database and its workbooks.
 pub trait Engine {
     /// Rows for these dates (both included), with these expressions as columns.
     fn rows(&mut self, rule: &RowRule, exprs: &[Expr], when: &When) -> Result<Vec<Made>, String>;
+    /// The rows a written SELECT gives for these dates, cells in the order of `sql.columns`.
+    fn written(
+        &mut self,
+        _sql: &WrittenSql,
+        _from: NaiveDate,
+        _to: NaiveDate,
+    ) -> Result<Vec<Made>, String> {
+        Err("Written SELECTs run in the installed app, which has the database.".into())
+    }
     /// The list as it stands in the old workbook, with all its rows.
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String>;
     /// The company's own workbook with these days filled in: its file name and its bytes.
@@ -189,6 +201,46 @@ pub struct Report {
     pub rows: usize,
 }
 
+/// Where findings come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Come {
+    /// The automatic finder, over everything.
+    Search,
+    /// `engine prove --out`: SELECTs somebody wrote and the old workbooks proved, for some reports.
+    Definitions,
+}
+impl Report {
+    /// What the finding says about where the rows come from.
+    pub fn basis(&self) -> Option<Basis> {
+        match &self.finding.sql {
+            Some(sql) => Some(Basis::Written {
+                sql: sql.clone(),
+                monthly: written::monthly(self.old_days.iter()),
+            }),
+            None => self.finding.rowset.clone().map(Basis::Rule),
+        }
+    }
+    /// The engine's word on one column. A written SELECT was proven somewhere else: where it does not do
+    /// as well here, it is not called proved.
+    pub fn verdict(&self, i: usize) -> Verdict {
+        let h = &self.fields[i].heading;
+        let Some(ff) = self.finding.fields.iter().find(|x| &x.heading == h) else {
+            return Verdict::Typed;
+        };
+        let v = proof::verdict(ff);
+        if v != Verdict::Proved || self.finding.sql.is_none() {
+            return v;
+        }
+        let share = |right: usize, all: usize| right as f64 / all.max(1) as f64;
+        let s = &ff.score;
+        let said = share(s.matched + s.held_matched, s.cells + s.held_cells);
+        match &self.checked[i] {
+            Some(c) if c.cells > 0 && share(c.matched, c.cells) >= said - 0.03 => v,
+            _ => Verdict::Check,
+        }
+    }
+}
+
 pub struct Desk<S: Store> {
     pub store: S,
 }
@@ -312,21 +364,44 @@ impl<S: Store> Desk<S> {
         })
     }
 
-    /// Keep what the finder said. Decisions people made earlier stay.
+    /// Keep what the finder said (`Search`) or what was written and proven for some reports
+    /// (`Definitions`). A search leaves proven SELECTs alone. Decisions people made earlier stay.
     pub fn install(
         &mut self,
         engine: &mut dyn Engine,
         who: &Actor,
         now: Now,
         db: &Database,
-        findings: Vec<Finding>,
+        mut findings: Vec<Finding>,
+        from: Come,
         mut progress: impl FnMut(&str),
     ) -> Answer<()> {
         let company = self.company()?;
         let mut ops = vec![];
-        let mut ids = vec![];
-        let titles = titles(&findings);
-        for (f, title) in findings.into_iter().zip(titles) {
+        let before = self.report_ids()?;
+        let mut ids = match from {
+            Come::Search => vec![],
+            Come::Definitions => before.clone(),
+        };
+        let mut dropped = 0;
+        if from == Come::Search {
+            for f in findings.iter_mut().filter(|f| before.contains(&f.region)) {
+                let old = self.report(&f.region)?.finding;
+                if old.sql.is_some() {
+                    *f = old;
+                }
+            }
+        }
+        let new = findings.iter().map(|f| f.region.as_str());
+        let known = before.iter().map(String::as_str);
+        let mut regions: Vec<&str> = new.collect();
+        let n = regions.len();
+        if from == Come::Definitions {
+            regions.extend(known.filter(|k| !findings.iter().any(|f| &f.region == k)));
+        }
+        let mut titles = titles(&regions);
+        titles.truncate(n);
+        for (f, title) in findings.into_iter().zip(titles.clone()) {
             progress(&title);
             let region = engine.region(&f.region).map_err(Refusal::Broken)?;
             if region.fields.iter().all(|x| x.derived) || region.rows.is_empty() {
@@ -334,7 +409,25 @@ impl<S: Store> Desk<S> {
             }
             let (region, f) = distinct(&region, f);
             let r = build(engine, &region, f, title, db, &company);
-            ids.push(r.id.clone());
+            if from == Come::Definitions {
+                // What people said about the old rule says nothing about this one.
+                let mut said = self.decisions(&r.id)?;
+                let n = said.len();
+                let old = before
+                    .contains(&r.id)
+                    .then(|| self.report(&r.id))
+                    .transpose()?;
+                if old.is_none_or(|o| o.finding.sql != r.finding.sql) {
+                    said.retain(|h, d| !h.is_empty() && d.action == Action::Correct && !d.reads());
+                }
+                if said.len() < n {
+                    dropped += n - said.len();
+                    ops.push(Op::Doc(format!("decide/{}", r.id), json!(said)));
+                }
+            }
+            if !ids.contains(&r.id) {
+                ids.push(r.id.clone());
+            }
             ops.push(Op::Doc(format!("report/{}", r.id), json!(r)));
         }
         for old in self.store.docs("report/")? {
@@ -344,7 +437,14 @@ impl<S: Store> Desk<S> {
         }
         let n = ids.len();
         ops.push(Op::Doc("reports".into(), json!(ids)));
-        ops.push(log(who, now, "setup", None, None, json!({ "reports": n })));
+        let (kind, detail) = match from {
+            Come::Search => ("setup", json!({ "reports": n })),
+            Come::Definitions => (
+                "definitions",
+                json!({"reports": titles, "decisions_dropped": dropped}),
+            ),
+        };
+        ops.push(log(who, now, kind, None, None, detail));
         Ok(self.store.write(ops)?)
     }
 
@@ -380,7 +480,8 @@ impl<S: Store> Desk<S> {
             .finding
             .rowset
             .as_ref()
-            .map(|rule| sql::explain_rows(e.rule.as_ref().unwrap_or(rule)));
+            .map(|rule| sql::explain_rows(e.rule().unwrap_or(rule)))
+            .or(r.finding.sql.as_ref().map(written::explain));
         let columns: Vec<_> = (0..r.fields.len())
             .map(|i| self.column_json(&r, &e, &decisions, i, false))
             .collect();
@@ -389,8 +490,9 @@ impl<S: Store> Desk<S> {
             "from": r.from, "to": r.to, "rows": r.rows,
             "rowset": {
                 "verdict": proof::rows_verdict(&r.finding), "explain": rows_said,
-                "score": r.finding.score, "used": e.rows_from_db(),
-                "filter": e.rule.as_ref().or(r.finding.rowset.as_ref()).map(|x| text::pred(&x.filter)),
+                "score": r.finding.score, "used": e.basis.is_some(), "by_people": e.by_people(),
+                "sql": r.finding.sql.as_ref().map(|w| &w.text),
+                "filter": e.rule().or(r.finding.rowset.as_ref()).map(|x| text::pred(&x.filter)),
                 "only_in_book": r.only_in_book, "only_in_db": r.only_in_db,
                 "decision": decisions.get("").map(|d| d.json()),
             },
@@ -408,7 +510,7 @@ impl<S: Store> Desk<S> {
         let f = &r.fields[i];
         let ff = r.finding.fields.iter().find(|x| x.heading == f.heading);
         let d = decisions.get(&f.heading);
-        let verdict = ff.map_or(Verdict::Typed, proof::verdict);
+        let verdict = r.verdict(i);
         // The rule itself in words; the finder's own words where there is no rule.
         let said = ff.map(|x| match (&r.finding.rowset, &x.source) {
             (Some(rule), Source::Rule(e) | Source::RuleThenTyped(e)) => sql::explain(rule, e),
@@ -429,13 +531,16 @@ impl<S: Store> Desk<S> {
             if let Some(c) = d.and_then(|d| d.checked.clone()) {
                 checked = Some(c);
             }
-            let joins = e
-                .rule
-                .as_ref()
-                .or(r.finding.rowset.as_ref())
-                .map(|x| &x.joins);
+            let joins = e.rule().or(r.finding.rowset.as_ref()).map(|x| &x.joins);
             let extra = json!({
-                "rule": rule.map(text::expr),
+                "rule": rule.map(|e| match &r.finding.sql {
+                    Some(w) => match w.columns.iter().find(|c| c.0 == f.heading) {
+                        Some(c) => format!("Column \"{}\" of the SELECT", c.1),
+                        None => "-".into(),
+                    },
+                    None => text::expr(e),
+                }),
+                "written": r.finding.sql.is_some(),
                 "lookups": joins.map(|j| j.iter().map(text::join).collect::<Vec<_>>()),
                 "table": r.finding.rowset.as_ref().map(|x| &x.table),
                 "why": match source {
@@ -585,11 +690,8 @@ fn layout_words(l: &Layout) -> String {
     }
 }
 /// `Workbook` when it holds one list, else `Workbook: sheet`.
-fn titles(findings: &[Finding]) -> Vec<String> {
-    let parts: Vec<Vec<&str>> = findings
-        .iter()
-        .map(|f| f.region.split(" / ").collect())
-        .collect();
+fn titles(regions: &[&str]) -> Vec<String> {
+    let parts: Vec<Vec<&str>> = regions.iter().map(|r| r.split(" / ").collect()).collect();
     let stem = |s: &str| {
         let s = s.trim();
         match s.rsplit_once('.') {
@@ -636,6 +738,40 @@ fn distinct(region: &Region, mut f: Finding) -> (Region, Finding) {
             f.fields[i].heading = field.heading.clone();
         }
     }
+    if let Some(w) = f.sql.as_mut().filter(|_| same_order) {
+        // The SELECT names a doubled heading twice; which is which is only sure when all are there.
+        let mut n: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &mut w.columns {
+            let k = n.entry(c.0.clone()).or_default();
+            *k += 1;
+            if *k > 1 {
+                c.0 = format!("{} ({k})", c.0);
+            }
+        }
+        for (h, all) in seen.iter().filter(|x| *x.1 > 1) {
+            let has = n.get(h).copied().unwrap_or(0);
+            let own = |x: &str| x == h || (2..=*all).any(|i| x == format!("{h} ({i})"));
+            if has != *all {
+                w.columns.retain(|c| !own(&c.0));
+            }
+        }
+        for x in &mut f.fields {
+            let h = x.heading.clone();
+            if let Source::Rule(e) | Source::RuleThenTyped(e) = &mut x.source {
+                if w.columns.iter().any(|c| c.0 == h) {
+                    *e = Expr::Col {
+                        alias: WrittenSql::ALIAS.into(),
+                        column: h,
+                    };
+                } else {
+                    x.source = Source::Unsure {
+                        best: None,
+                        why: "Two columns have this heading, and the SELECT does not say which one it fills.".into(),
+                    };
+                }
+            }
+        }
+    }
     (region, f)
 }
 fn build(
@@ -668,13 +804,32 @@ fn build(
         rows: region.rows.len(),
         finding,
     };
-    let Some(rule) = r.finding.rowset.clone() else {
+    let Some(basis) = r.basis() else {
         return r;
     };
-    r.key = proof::row_key(&rule, db);
-    match proof::compare(engine, company, region, &r.finding, &rule, &exprs) {
-        Err(e) => r.trouble = Some(e),
+    let exprs: Vec<_> = exprs
+        .into_iter()
+        .filter(|e| written::fits(&basis, &e.1))
+        .collect();
+    r.key = match &basis {
+        Basis::Rule(rule) => proof::row_key(rule, db),
+        Basis::Written { sql, .. } => written::key(sql),
+    };
+    match proof::compare(engine, company, region, &r.finding, &basis, &exprs) {
+        Err(e) => {
+            r.trouble = Some(e);
+            if basis.written().is_some() {
+                r.finding.score.rows_found = 0;
+            }
+        }
         Ok((checked, aligned, made)) => {
+            if basis.written().is_some() {
+                // Counted here, on this company's own database.
+                let s = &mut r.finding.score;
+                s.rows = region.rows.len();
+                s.rows_found = aligned.pairs.len();
+                s.rows_extra = aligned.only_in_db.len();
+            }
             for ((i, _), c) in exprs.iter().zip(checked) {
                 r.checked[*i] = Some(c);
             }

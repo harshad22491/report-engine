@@ -57,6 +57,15 @@ pub fn verdict(f: &FieldFinding) -> Verdict {
 /// The rule that decides which rows exist.
 pub fn rows_verdict(f: &Finding) -> Verdict {
     let s = &f.score;
+    if let Some(w) = &f.sql {
+        // `prove` accepted the rows; the counts are from this database.
+        let enough = s.rows >= ENOUGH_CELLS && s.rows_found as f64 >= 0.85 * s.rows as f64;
+        return match (w.rows_by_people, enough) {
+            (true, _) => Verdict::Typed,
+            (_, true) => Verdict::Proved,
+            _ => Verdict::Check,
+        };
+    }
     match f.rowset {
         None => Verdict::Typed,
         Some(_)
@@ -214,6 +223,11 @@ pub fn day_column(region: &Region, finding: Option<&Finding>) -> Option<usize> {
     };
     let by_rule = || {
         let f = finding?;
+        if let Some(w) = &f.sql {
+            let day = w.day.as_ref()?;
+            let h = &w.columns.iter().find(|c| &c.1 == day)?.0;
+            return region.fields.iter().position(|x| &x.heading == h);
+        }
         let day = f.rowset.as_ref()?.day.as_ref().map(|d| &d.date);
         let is_day = |e: &Expr| match e {
             Expr::ReportDate => true,
@@ -371,7 +385,7 @@ pub fn compare(
     company: &super::Company,
     region: &Region,
     finding: &Finding,
-    rule: &RowRule,
+    basis: &super::Basis,
     exprs: &[(usize, Expr)],
 ) -> Result<(Vec<Checked>, Aligned, Vec<super::Made>), String> {
     let days = record_days(region, Some(finding));
@@ -382,7 +396,15 @@ pub fn compare(
         return Err("the old file has no dates to test on".into());
     }
     let only: Vec<Expr> = exprs.iter().map(|e| e.1.clone()).collect();
-    let made = engine.rows(rule, &only, &company.when(known))?;
+    let mut made = super::written::rows(engine, basis, &only, &company.when(known))?;
+    if basis.written().is_some() {
+        let kinds = habits(region);
+        for m in &mut made {
+            for ((f, _), v) in exprs.iter().zip(&mut m.cells) {
+                *v = super::written::fit(std::mem::take(v), kinds[*f].kind);
+            }
+        }
+    }
     let columns: Vec<_> = exprs.iter().enumerate().map(|(i, e)| (e.0, i)).collect();
     let aligned = align(region, &days, &made, &columns);
     let checked = columns

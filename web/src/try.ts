@@ -82,7 +82,7 @@ class Inside implements Backend {
   }
   private begin(company: string, today: string | null, data: [string, Uint8Array][], books: [string, Uint8Array][]) {
     this.today = today ?? localDay();
-    this.state = { running: true, steps: ['Reading the data', 'Reading the Excel files', 'Finding the rule behind every column', 'Testing the rules and looking for mistakes'].map((label) => ({ label, state: 'wait' })) };
+    this.state = { running: true, steps: ['Reading the data', 'Reading the Excel files', 'Finding the rule behind every column', 'Testing the rules and looking for mistakes'].map((label, i) => ({ label, state: i ? 'wait' : 'run' })) };
     const list = (l: [string, Uint8Array][]) => l.map(([name, b]) => ({ name, len: b.length }));
     // Not awaited: the screen watches the progress.
     this.ask({ op: 'open', company, data: list(data), books: list(books) }, [...data, ...books].map((x) => x[1])).then((m) => {

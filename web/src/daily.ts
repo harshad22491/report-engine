@@ -74,7 +74,8 @@ class DayView {
       d.generated ? `workbook made ${moment(d.generated.at)} by ${d.generated.by}` : '',
     ].filter(Boolean).join(' · ');
     return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null,
-      !d.rows_from_db ? h('p', { class: 'warn-box' }, 'The rule for the rows of this report is not in use, so nothing comes from the database. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
+      d.looked_up_by ? h('p', { class: 'faint' }, `People choose the rows of this report. Add a row, type ${d.looked_up_by.join(' and ')} and save: the database then fills in the other columns it knows.`)
+        : !d.rows_from_db ? h('p', { class: 'warn-box' }, d.rows_rule ? 'The rule for the rows of this report is not in use, so nothing comes from the database. ' : 'The engine found no rule for which rows belong in this report, so people add them and type the values. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
   }
   none() {
     const { d } = this;

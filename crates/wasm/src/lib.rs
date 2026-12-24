@@ -7,7 +7,7 @@ mod convert;
 mod sqlite;
 mod tables;
 
-use app::desk::{local::Local, store::Memory, Actor, Desk, Now, Reply};
+use app::desk::{local::Local, store::Memory, Actor, Come, Desk, Now, Reply};
 use chrono::{DateTime, NaiveDate, Utc};
 use model::{Database, Kind};
 use serde::Deserialize;
@@ -142,9 +142,15 @@ impl Page {
         };
         fresh
             .desk
-            .install(&mut fresh.engine, &visitor(), when, &db, found, |t| {
-                tell(9, t)
-            })
+            .install(
+                &mut fresh.engine,
+                &visitor(),
+                when,
+                &db,
+                found,
+                Come::Search,
+                |t| tell(9, t),
+            )
             .map_err(&mut say)?;
         let c = json!({ "name": a.company });
         fresh

@@ -1,7 +1,8 @@
 // Walks through all four screens as a person would, at phone and laptop width, and keeps a picture of each step.
 //   node tests/walk.mjs app <report-engine-app> <practice company folder> [yyyy-mm-dd]
-//   node tests/walk.mjs try <index.html> [company number]
+//   node tests/walk.mjs try <index.html> [company number, or folder with data/ and books/ to drop in]
 // DATA=<folder> keeps the company's folder and goes on from there the next time; PAGE=<app.html> shows a newer page.
+// DEFINITIONS=<json of `engine prove --out`> is loaded instead of searching; ROW='HEADING=value|HEADING=value' is a row a person adds.
 // Pictures and the workbook that Generate made go to tests/shots/ (never into git). Without the files it is skipped.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -62,7 +63,7 @@ try {
     await page.keyboard.press('Enter');
     await page.locator('nav a').first().waitFor();
     await page.goto(address + '#/proof');
-  } else   if (mode === 'app') {
+  } else if (mode === 'app') {
     await page.getByLabel('Company').fill('Practice Company');
     await page.getByLabel('Your name').fill('Asha');
     await page.locator('input[type=password]').first().fill('correct horse');
@@ -80,15 +81,24 @@ try {
     await page.locator('#file-books').setInputFiles(readdirSync(books).filter((n) => /\.xls[xm]?$/.test(n)).map((n) => join(books, n)));
     await page.locator('.files li').first().waitFor();
     await look('1-setup', true);
-    await page.getByRole('button', { name: 'Find the rules' }).click();
+    if (process.env.DEFINITIONS) await page.locator('#file-definitions').setInputFiles(process.env.DEFINITIONS);
+    else await page.getByRole('button', { name: 'Find the rules' }).click();
   } else {
     await page.locator('.company').first().waitFor({ timeout: 60000 });
     await look('1-setup', true);
-    await page.locator('.company button').nth(Number(third ?? 0)).click();
+    if (/^\d*$/.test(third ?? '')) await page.locator('.company button').nth(Number(third ?? 0)).click();
+    else {
+      const all = (d) => readdirSync(join(third, d)).map((n) => join(third, d, n));
+      await page.locator('#file-data').setInputFiles(all('data'));
+      await page.locator('#file-books').setInputFiles(all('books'));
+      await page.getByRole('button', { name: 'Find the rules' }).scrollIntoViewIfNeeded();
+      await look('1-own');
+      await page.getByRole('button', { name: 'Find the rules' }).click();
+    }
   }
   if (!later) {
   await page.locator('.steps').waitFor();
-  await look('2-working');
+  if (!process.env.DEFINITIONS) await look('2-working');
   const from = Date.now();
   await page.waitForFunction(() => location.hash.startsWith('#/proof') || document.querySelector('.problem'), null, { timeout: 900000 });
   check(!(await page.locator('.problem').count()), `the search ends well, after ${Math.round((Date.now() - from) / 1000)} s`);
@@ -117,6 +127,17 @@ try {
     await page.locator('#date').fill(`${d}/${m}/${y}`);
     await page.keyboard.press('Enter');
     await page.waitForTimeout(1500);
+  }
+  if (process.env.ROW) {
+    await page.getByRole('button', { name: 'Add a row by hand' }).click();
+    const why = page.locator('dialog input, dialog textarea').first();
+    if (await why.waitFor({ timeout: 1500 }).then(() => true, () => false)) { await why.fill('Came late'); await page.keyboard.press('Enter'); }
+    for (const [h, v] of process.env.ROW.split('|').map((x) => x.split('='))) await page.locator('table.grid tbody tr').last().getByLabel(h, { exact: false }).first().fill(v);
+    await look('6-row');
+    await page.keyboard.press('Control+s');
+    if (await why.waitFor({ timeout: 1500 }).then(() => true, () => false)) { await why.fill('Came late'); await page.keyboard.press('Enter'); }
+    await page.locator('button.saved').first().waitFor();
+    check(true, 'a row people add is looked up by its key');
   }
   // Some lists have no rows on some days: go back to one that has.
   for (let i = 0; i < 12 && !(await page.getByRole('button', { name: 'Generate workbook' }).count()); i++) {

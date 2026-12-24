@@ -30,12 +30,12 @@ export interface ProofColumn {
 }
 export interface ColumnDetail extends ProofColumn {
   rule: string | null; lookups: string[] | null; table: string | null; why: string | null; formula: string | null;
-  checked: Checked | null; samples: Shown[]; usual: string[]; mistakes: number;
+  written: boolean; checked: Checked | null; samples: Shown[]; usual: string[]; mistakes: number;
 }
 export interface Proof {
   id: string; title: string; workbook: string; layout: string; from: string | null; to: string | null; rows: number;
   rowset: {
-    verdict: Verdict; explain: string | null; score: Score; used: boolean; filter: string | null;
+    verdict: Verdict; explain: string | null; score: Score; used: boolean; by_people: boolean; sql: string | null; filter: string | null;
     only_in_book: Shown[]; only_in_db: string[]; decision: Decision | null;
   };
   columns: ProofColumn[]; trouble: string | null;
@@ -56,7 +56,7 @@ export interface Day {
   report: string; title: string; day: string; door: 'open' | 'late' | 'closed' | 'book' | 'future'; until: string;
   may_type: boolean; may_correct: boolean; needs_reason: boolean; columns: DayColumn[]; rows: DayRow[];
   missing: number; rows_from_db: boolean; generated: { by: string; at: string; times: number } | null;
-  workbook: string; saved?: number;
+  workbook: string; rows_rule: boolean; looked_up_by: string[] | null; saved?: number;
 }
 export interface HistoryEvent {
   id: number; at: string; by: string; kind: string; report?: string; day?: string; detail: Record<string, any>;

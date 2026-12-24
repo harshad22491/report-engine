@@ -40,6 +40,10 @@ pub fn router(app: App) -> Router {
             "/api/setup/upload",
             post(upload).layer(DefaultBodyLimit::max(101 << 20)),
         )
+        .route(
+            "/api/setup/definitions",
+            post(definitions).layer(DefaultBodyLimit::max(101 << 20)),
+        )
         .route("/api/desk/{method}", post(desk))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(app.clone(), gate))
@@ -385,6 +389,10 @@ async fn upload(
     let f = move |o: &Arc<Office>, who: &Actor| {
         o.upload(who, q.get("name").map_or("", String::as_str), &bytes)
     };
+    signed(app, h, f, shown).await
+}
+async fn definitions(State(app): State<App>, h: HeaderMap, bytes: Bytes) -> Response {
+    let f = move |o: &Arc<Office>, who: &Actor| o.load_definitions(who, &bytes);
     signed(app, h, f, shown).await
 }
 async fn desk(

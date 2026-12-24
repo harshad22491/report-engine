@@ -72,6 +72,9 @@ export class Http implements Backend {
   async clear() {
     await this.post('setup/clear');
   }
+  async definitions(f: File) {
+    await this.ask('setup/definitions', { body: f, headers: { 'content-type': 'application/octet-stream' } });
+  }
   async upload(f: File): Promise<BookFile[]> {
     const r = await this.ask('setup/upload?name=' + encodeURIComponent(f.name), {
       body: f, headers: { 'content-type': 'application/octet-stream' },

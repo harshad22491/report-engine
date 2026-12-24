@@ -109,6 +109,7 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
       const did: Record<string, string> = { accept: 'rule accepted', reject: 'rule rejected', correct: 'corrected', undo: 'decision taken back' };
       return `${what}: ${did[d.action] ?? d.action}`;
     }
+    case 'definitions': return `Proven definitions loaded for ${(d.reports ?? []).join(', ')}${d.decisions_dropped ? `; ${plural(d.decisions_dropped, 'decision')} about the rules before ${d.decisions_dropped === 1 ? 'is' : 'are'} no longer used` : ''}`;
     case 'setup': return `Rules searched, ${plural(d.reports ?? 0, 'report')} found`;
     case 'settings': return 'Settings changed';
     case 'person': return `${d.who ?? ''}: ${d.did ?? ''}`;

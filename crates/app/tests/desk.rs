@@ -358,7 +358,15 @@ fn a_new_search_keeps_what_people_decided() {
     again.rowset.as_mut().unwrap().joins.clear();
     let db = o.engine.db.clone();
     o.desk
-        .install(&mut o.engine, &boss(), at(on), &db, vec![again], |_| {})
+        .install(
+            &mut o.engine,
+            &boss(),
+            at(on),
+            &db,
+            vec![again],
+            app::desk::Come::Search,
+            |_| {},
+        )
         .unwrap();
     let p = o.ask(&boss(), on, "proof", json!({})).unwrap();
     let used = |h: &str| {
@@ -374,34 +382,6 @@ fn a_new_search_keeps_what_people_decided() {
     assert_eq!(used("PARTY"), "typed");
 }
 
-fn old_workbook(region: &model::Region) -> Vec<u8> {
-    let mut w = rust_xlsxwriter::Workbook::new();
-    let days = rust_xlsxwriter::Format::new().set_num_format("dd/mm/yyyy");
-    let s = w.add_worksheet();
-    s.set_name("Bills").unwrap();
-    for (c, f) in region.fields.iter().enumerate() {
-        s.write(0, c as u16, &f.heading).unwrap();
-    }
-    for (r, x) in region.rows.iter().enumerate() {
-        for (c, x) in x.cells.iter().enumerate() {
-            let (r, c) = (r as u32 + 1, c as u16);
-            match &x.value {
-                model::Value::Null => {}
-                model::Value::Date(d) => {
-                    let n = (*d - day("1899-12-30")).num_days() as f64;
-                    s.write_with_format(r, c, n, &days).unwrap();
-                }
-                model::Value::Text(t) => {
-                    s.write(r, c, t.to_string()).unwrap();
-                }
-                v => {
-                    s.write(r, c, v.as_f64().unwrap()).unwrap();
-                }
-            }
-        }
-    }
-    w.save_to_buffer().unwrap()
-}
 /// The rows of a workbook as the reader sees them.
 fn reopened(bytes: &[u8]) -> Vec<Vec<model::Value>> {
     let b = book::read("Bills.xlsx", bytes);

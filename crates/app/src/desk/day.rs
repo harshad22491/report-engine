@@ -77,14 +77,82 @@ impl Line {
         self.left_out.is_none() && !self.gone
     }
 }
+/// How rows added by hand are called.
+const HAND: &str = "hand-";
 impl Sheet {
+    /// Fill these rows people added with what the database says about their key. Gives those it says nothing about.
+    fn look_up(&mut self, found: &[RowNow], lines: Vec<usize>) -> Vec<usize> {
+        let Some(w) = self.use_.basis.as_ref().and_then(Basis::written) else {
+            return lines;
+        };
+        let at: Option<Vec<usize>> = w
+            .key
+            .iter()
+            .map(|k| self.report.fields.iter().position(|f| &f.heading == k))
+            .collect();
+        let Some(at) = at else { return lines };
+        let mut left = vec![];
+        for i in lines {
+            let line = &self.rows[i];
+            let key: Vec<Value> = at.iter().map(|f| self.value(line, *f)).collect();
+            let key = written::row_key(&key);
+            let of = |r: &RowNow| {
+                let cell = |f: &usize| r.cells.get(*f).and_then(|j| from_json(j));
+                written::row_key(
+                    &at.iter()
+                        .map(|f| cell(f).unwrap_or_default())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            // As it stood when the workbook was made, unless the key was corrected since.
+            let kept = found.iter().find(|r| r.key == line.key && of(r) == key);
+            let by_key = || {
+                let key = key.clone()?;
+                let mut hits = found.iter().filter(|r| r.key == key);
+                let one = hits.next()?;
+                // Two records with the same key: nobody can say which one is meant.
+                let again = format!("{key}#2");
+                (hits.next().is_none() && !found.iter().any(|r| r.key == again)).then_some(one)
+            };
+            let Some(hit) = kept.or_else(by_key).cloned() else {
+                left.push(i);
+                continue;
+            };
+            for (f, v) in hit.cells.iter().enumerate() {
+                let v = from_json(v).unwrap_or_default();
+                if !at.contains(&f) && !v.is_blank() {
+                    self.rows[i].base[f] = v;
+                }
+            }
+        }
+        left
+    }
+    /// The row as the database gives it, with the key people typed where they chose it.
+    fn as_given(&self, l: &Line) -> RowNow {
+        let keyed = self.use_.by_people();
+        let cell = |f: usize| match keyed && self.is_key(f) {
+            true => to_json(&self.value(l, f)),
+            false => to_json(&l.base[f]),
+        };
+        RowNow {
+            key: l.key.clone(),
+            cells: (0..l.base.len()).map(cell).collect(),
+        }
+    }
+    /// People type what tells a row apart; the rest of the columns follow.
+    fn is_key(&self, f: usize) -> bool {
+        let w = self.use_.basis.as_ref().and_then(Basis::written);
+        w.is_some_and(|w| w.key.contains(&self.report.fields[f].heading))
+    }
     fn takes_typing(&self, line: &Line, f: usize) -> bool {
         let u = &self.use_.columns[f];
         if self.report.fields[f].derived {
             // On a row added by hand nobody but the person knows the name in a derived column.
             return line.by_hand && Some(f) != self.report.day_field;
         }
-        u.takes_typing() || (line.by_hand && matches!(u, Use::Db(_)))
+        // Looked up for a row somebody added: typed only while the database has no answer.
+        let looked_up = self.use_.by_people() && !line.base[f].is_blank() && !self.is_key(f);
+        u.takes_typing() || (line.by_hand && matches!(u, Use::Db(_)) && !looked_up)
     }
     /// What stands in the cell now.
     fn value(&self, line: &Line, f: usize) -> Value {
@@ -95,6 +163,9 @@ impl Sheet {
     }
     /// Is a blank here something staff would notice? Yes when the column was nearly always filled.
     fn wanted(&self, f: usize) -> bool {
+        if self.use_.by_people() && self.is_key(f) {
+            return true;
+        }
         self.report.habits[f].filled >= 0.95
     }
     fn missing(&self) -> usize {
@@ -154,7 +225,7 @@ impl<S: Store> Desk<S> {
         e: &Effective,
         day: NaiveDate,
     ) -> Answer<Vec<RowNow>> {
-        let Some(rule) = &e.rule else {
+        let Some(basis) = &e.basis else {
             return Ok(vec![]);
         };
         let mut exprs = r.key.clone();
@@ -167,13 +238,17 @@ impl<S: Store> Desk<S> {
         }
         let mut when = self.company()?.when(vec![day]);
         when.known = r.old_days.last().copied().or(r.to);
-        let made = engine.rows(rule, &exprs, &when).map_err(Refusal::Broken)?;
+        let made = written::rows(engine, basis, &exprs, &when).map_err(Refusal::Broken)?;
+        let by_people = basis.by_people();
         let mut seen: HashMap<String, usize> = HashMap::new();
         Ok(made
             .into_iter()
             .map(|m| {
-                let key: Vec<Json> = m.cells[..r.key.len()].iter().map(to_json).collect();
-                let mut key = json!(key).to_string();
+                let key = &m.cells[..r.key.len()];
+                let mut key = match by_people {
+                    true => written::row_key(key).unwrap_or_default(),
+                    false => json!(key.iter().map(to_json).collect::<Vec<_>>()).to_string(),
+                };
                 let n = seen.entry(key.clone()).or_default();
                 *n += 1;
                 if *n > 1 {
@@ -183,7 +258,14 @@ impl<S: Store> Desk<S> {
                     key,
                     cells: at
                         .iter()
-                        .map(|a| a.map_or(Json::Null, |i| to_json(&m.cells[i])))
+                        .enumerate()
+                        .map(|(f, a)| match a {
+                            Some(i) if basis.written().is_some() => {
+                                to_json(&written::fit(m.cells[*i].clone(), r.habits[f].kind))
+                            }
+                            Some(i) => to_json(&m.cells[*i]),
+                            None => Json::Null,
+                        })
                         .collect(),
                 }
             })
@@ -208,6 +290,11 @@ impl<S: Store> Desk<S> {
             Some(f) => f.rows.clone(),
             None if day > now.today => vec![],
             None => self.fetch(engine, &report, &use_, day)?,
+        };
+        // Where people choose the rows, what the database gave is only looked up below.
+        let (from_db, to_look_up) = match use_.by_people() {
+            true => (vec![], from_db),
+            false => (from_db, vec![]),
         };
         let n = report.fields.len();
         let mut saved: HashMap<String, HashMap<String, Saved>> = HashMap::new();
@@ -277,6 +364,15 @@ impl<S: Store> Desk<S> {
             sheet.door = Door::Book;
         }
         fixed_columns(&mut sheet, day);
+        if sheet.use_.by_people() {
+            let all = (0..sheet.rows.len()).collect();
+            let left = sheet.look_up(&to_look_up, all);
+            // A row added, or a key corrected, after the workbook was made.
+            if sheet.frozen.is_some() && !left.is_empty() {
+                let live = self.fetch(engine, &sheet.report, &sheet.use_, day)?;
+                sheet.look_up(&live, left);
+            }
+        }
         Ok((day, sheet))
     }
 
@@ -341,7 +437,8 @@ impl<S: Store> Desk<S> {
             "may_type": may_type, "may_correct": who.admin && !matches!(s.door, Door::Future | Door::Book),
             "needs_reason": s.door == Door::Closed,
             "columns": columns, "rows": rows, "missing": s.missing(),
-            "rows_from_db": s.use_.rows_from_db(),
+            "rows_from_db": s.use_.rows_from_db(), "rows_rule": r.basis().is_some(),
+            "looked_up_by": s.use_.basis.as_ref().and_then(Basis::written).filter(|w| w.rows_by_people).map(|w| &w.key),
             "generated": s.frozen.as_ref().map(|f| json!({"by": f.by, "at": f.at, "times": f.times})),
             "workbook": r.workbook,
         })
@@ -533,13 +630,13 @@ impl<S: Store> Desk<S> {
         self.may_change_rows(who, &s, &q.reason)?;
         let used: HashSet<&str> = s.rows.iter().map(|l| l.key.as_str()).collect();
         let n = (1..)
-            .find(|n| !used.contains(format!("hand-{n}").as_str()))
+            .find(|n| !used.contains(format!("{HAND}{n}").as_str()))
             .unwrap_or(1);
         self.store.write(vec![
             Op::Mark(RowMark {
                 report: q.report.clone(),
                 day,
-                row: format!("hand-{n}"),
+                row: format!("{HAND}{n}"),
                 kind: MarkKind::Added,
                 by: who.name.clone(),
                 at: now.at,
@@ -550,7 +647,7 @@ impl<S: Store> Desk<S> {
                 "rowAdded",
                 Some(&q.report),
                 Some(day),
-                json!({"key": format!("hand-{n}"), "reason": q.reason.trim()}),
+                json!({"key": format!("{HAND}{n}"), "reason": q.reason.trim()}),
             ),
         ])?;
         self.day(engine, who, now, &q.report, Some(day))
@@ -635,7 +732,17 @@ impl<S: Store> Desk<S> {
                 "This date has not been generated yet; it already follows the database.".into(),
             ));
         };
-        let rows = self.fetch(engine, &s.report, &s.use_, day)?;
+        let mut rows = self.fetch(engine, &s.report, &s.use_, day)?;
+        if s.use_.by_people() {
+            let mut now = self.sheet(engine, now, &q.report, Some(day))?.1;
+            for l in &mut now.rows {
+                l.base = vec![Value::Null; s.report.fields.len()];
+            }
+            fixed_columns(&mut now, day);
+            let all = (0..now.rows.len()).collect();
+            now.look_up(&rows, all);
+            rows = now.rows.iter().map(|l| now.as_given(l)).collect();
+        }
         let before: HashMap<&str, &RowNow> = old.rows.iter().map(|r| (r.key.as_str(), r)).collect();
         let changed = rows
             .iter()
@@ -710,12 +817,9 @@ impl<S: Store> Desk<S> {
             rows: match s.frozen {
                 Some(f) => f.rows,
                 None => {
-                    let own = |l: &&Line| !l.by_hand && !l.gone;
-                    let row = |l: &Line| RowNow {
-                        key: l.key.clone(),
-                        cells: l.base.iter().map(to_json).collect(),
-                    };
-                    s.rows.iter().filter(own).map(row).collect()
+                    let looked_up = s.use_.by_people();
+                    let own = |l: &&Line| !l.gone && (looked_up || !l.by_hand);
+                    s.rows.iter().filter(own).map(|l| s.as_given(l)).collect()
                 }
             },
         };
