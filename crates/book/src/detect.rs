@@ -966,7 +966,7 @@ fn clean_label(v: &Value) -> Value {
 }
 
 /// Position of the first column of a run of days, when the headings hold one.
-fn days_from(cols: &[Col]) -> Option<usize> {
+pub(crate) fn days_from(cols: &[Col]) -> Option<usize> {
     let day = |v: &Value| match v {
         Value::Date(_) | Value::DateTime(_) => true,
         Value::Int(n) => (1..=31).contains(n),

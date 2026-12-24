@@ -34,12 +34,14 @@ pub fn write(
     // one sheet at a time: each step reads the workbook again as the step before left it
     let mut left: Vec<&Record> = new.iter().collect();
     let mut rounds = 0;
+    let mut made = None;
     while !left.is_empty() {
         rounds += 1;
         if rounds > 400 {
             return Err("The new rows did not fit into this workbook.".into());
         }
-        let (next, rest) = step(&bytes, region, &left, options)?;
+        let (next, rest, now) = step(&bytes, region, &left, options, made.take())?;
+        made = now;
         if rest.len() == left.len() && next == bytes {
             return Err("The new rows did not fit into this workbook.".into());
         }
@@ -49,6 +51,14 @@ pub fn write(
     Ok(bytes)
 }
 
+/// A sheet that was just added, still empty: its layout is known and need not be read from it.
+struct Made {
+    name: String,
+    day: NaiveDate,
+    flat: Flat,
+    fields: Vec<Option<usize>>,
+}
+type Step<'r> = (Vec<u8>, Vec<&'r Record>, Option<Made>);
 /// A pay month that starts on the 26th: the first day that already belongs to the next sheet.
 fn turn(f: &Flat) -> Option<u32> {
     let c = f.cross.as_ref().filter(|c| !c.months)?;
@@ -79,7 +89,8 @@ fn step<'r>(
     region: &Region,
     new: &[&'r Record],
     options: &Options,
-) -> Result<(Vec<u8>, Vec<&'r Record>), String> {
+    mut made: Option<Made>,
+) -> Result<Step<'r>, String> {
     let mut pack = Pack::open(bytes)?;
     let head = crate::xlsx::head(&mut pack.zip)?;
     let book = crate::read(&region.workbook, bytes);
@@ -88,7 +99,7 @@ fn step<'r>(
     }
     let books = [book];
     let family = find(&books, region).ok_or("This list was not found in the workbook.")?;
-    let places: Vec<Place> = family
+    let mut places: Vec<Place> = family
         .parts
         .iter()
         .map(|(flat, map)| Place {
@@ -96,6 +107,18 @@ fn step<'r>(
             fields: fields_of(region, &family, flat, map),
         })
         .collect();
+    if let Some(m) = &mut made {
+        let at = books[0].sheets.iter().position(|s| s.name == m.name);
+        m.flat.sheet = at.ok_or("The new sheet was not found again.")?;
+    }
+    let made = made;
+    if let Some(m) = &made {
+        places.retain(|p| p.flat.sheet != m.flat.sheet);
+        places.push(Place {
+            flat: &m.flat,
+            fields: m.fields.clone(),
+        });
+    }
     let mut job = Job {
         pack,
         head,
@@ -166,21 +189,22 @@ fn step<'r>(
             }
         }
     };
-    let to = home(first);
-    let (mine, rest): (Vec<&Record>, Vec<&Record>) = new.iter().partition(|r| {
-        home(r) == to
-            && (to.is_some() || {
-                let at = |r: &Record| {
-                    period(r).map(|d| {
-                        if kind == Some(Period::Month) {
-                            month_of(d, turn)
-                        } else {
-                            d
-                        }
-                    })
-                };
-                same_sheet_new(kind, at(first), at(r))
-            })
+    let to = match &made {
+        Some(_) => Some(places.len() - 1),
+        None => home(first),
+    };
+    let at = |r: &Record| {
+        period(r).map(|d| {
+            if kind == Some(Period::Month) {
+                month_of(d, turn)
+            } else {
+                d
+            }
+        })
+    };
+    let (mine, rest): (Vec<&Record>, Vec<&Record>) = new.iter().partition(|r| match &made {
+        Some(m) => same_sheet_new(kind, Some(m.day), at(r)),
+        None => home(r) == to && (to.is_some() || same_sheet_new(kind, at(first), at(r))),
     });
     match to {
         Some(i) => {
@@ -198,17 +222,17 @@ fn step<'r>(
                     let (now, later): (Vec<&Record>, Vec<&Record>) =
                         mine.iter().partition(|r| is(r));
                     job.section(&places, i, &label, &now)?;
-                    return Ok((job.finish()?, later.into_iter().chain(rest).collect()));
+                    return Ok((job.finish()?, later.into_iter().chain(rest).collect(), None));
                 }
             }
             if places[i].flat.cross.is_some() {
                 if job.cross(&places[i], region, &mine)? {
-                    return Ok((job.finish()?, new.to_vec()));
+                    return Ok((job.finish()?, new.to_vec(), None));
                 }
             } else {
                 job.list(&places[i], &mine)?;
             }
-            Ok((job.finish()?, rest))
+            Ok((job.finish()?, rest, None))
         }
         None => {
             let day = period(first).ok_or("A new row has no date, so its sheet is not known.")?;
@@ -226,8 +250,21 @@ fn step<'r>(
                 return Err("The day of a new row has no place in this workbook.".into());
             };
             let days: Vec<NaiveDate> = mine.iter().filter_map(|r| day_of(r)).collect();
-            job.new_sheet(&places, &family, kind, day, &days)?;
-            Ok((job.finish()?, new.to_vec()))
+            let (name, k, flat) = job.new_sheet(&places, &family, kind, day, &days)?;
+            // a list cut into parts is read again
+            let plain = places
+                .iter()
+                .filter(|p| p.flat.sheet == places[k].flat.sheet)
+                .count()
+                == 1
+                && !flat.table.body.iter().any(|l| l.section.is_some());
+            let made = plain.then(|| Made {
+                name,
+                day,
+                flat,
+                fields: places[k].fields.clone(),
+            });
+            Ok((job.finish()?, new.to_vec(), made))
         }
     }
 }
@@ -1302,7 +1339,7 @@ impl Job<'_> {
         }
         // entities
         let field_of = |j: usize| p.fields.iter().position(|f| *f == Some(j));
-        let who = identity(sheet, &flat.table, x);
+        let who = identity_or_all(&crate::detect::Grid::new(self.book, sheet), &flat.table, x);
         let mut rows: BTreeMap<Vec<String>, u32> = BTreeMap::new();
         let g = crate::detect::Grid::new(self.book, sheet);
         for l in &flat.table.body {
@@ -1594,7 +1631,7 @@ impl Job<'_> {
         kind: Period,
         day: NaiveDate,
         days: &[NaiveDate],
-    ) -> Result<(), String> {
+    ) -> Result<(String, usize, Flat), String> {
         let order = |f: &Flat| -> (i32, u32, u32) {
             let c = &f.ctx;
             let y = c.m.and_then(|m| c.year_of(m)).or(c.y).unwrap_or(0);
@@ -1698,13 +1735,28 @@ impl Job<'_> {
         let mut tables = crate::detect::tables(&g);
         tables.sort_by_key(|t| std::cmp::Reverse(t.body.first().map_or(0, |l| l.r)));
         let crossed = source.cross.as_ref();
+        let mut flat = source.clone();
+        flat.sheet = pos;
         for t in &tables {
             let own = t.head == source.table.head && ends(t) == ends(&source.table);
             if own && crossed.is_some_and(|c| c.name != "Group") {
                 self.empty_days(source, &mut s);
                 continue;
             }
-            self.empty_list(t, &tables, &mut s, pos);
+            if !own && crate::detect::days_from(&t.cols).is_some() {
+                return Err("The sheet to copy holds several lists with days across, so no new sheet was made. Add the sheet by hand first.".into());
+            }
+            let gone = self.empty_list(t, &tables, &mut s, pos);
+            if own {
+                flat.table.body.clear();
+            }
+            if let Some((at, n)) = gone {
+                let up = |r: u32| if r >= at + n { r - n } else { r };
+                flat.table.head = flat.table.head.map(|h| (up(h.0), up(h.1)));
+                flat.table.body.iter_mut().for_each(|l| l.r = up(l.r));
+                flat.table.totals.iter_mut().for_each(|r| *r = up(*r));
+                flat.table.last_seen = up(flat.table.last_seen);
+            }
         }
         // titles and lone dates above the lists
         let top = tables
@@ -1725,18 +1777,29 @@ impl Job<'_> {
             }
         }
         if let Some(c) = crossed.filter(|c| c.name != "Group" && kind != Period::Day) {
-            self.new_days(source, c, &mut s, pos, old, day, days)?;
+            self.new_days(source, c, &mut s, pos, old, day, days, &mut flat)?;
         }
         self.close(pos, s);
-        Ok(())
+        let k = places
+            .iter()
+            .position(|p| std::ptr::eq(p.flat, source))
+            .unwrap_or(0);
+        Ok((name, k, flat))
     }
-    fn empty_list(&mut self, t: &Table, all: &[Table], s: &mut SheetX, pos: usize) {
+    /// Returns the first row taken out and how many.
+    fn empty_list(
+        &mut self,
+        t: &Table,
+        all: &[Table],
+        s: &mut SheetX,
+        pos: usize,
+    ) -> Option<(u32, u32)> {
         let (Some((c1, c2)), Some(first), Some(last)) = (
             ends(t),
             t.body.first().map(|l| l.r),
             t.body.last().map(|l| l.r),
         ) else {
-            return;
+            return None;
         };
         let alone = !all.iter().any(|o| {
             let Some((a, b)) = ends(o) else { return false };
@@ -1774,7 +1837,9 @@ impl Job<'_> {
             // merged cells inside the records go with them
             self.close(pos, s.clone());
             self.shift(pos, s, &sh);
+            return Some((first + 1, last - first));
         }
+        None
     }
     fn empty_days(&mut self, f: &Flat, s: &mut SheetX) {
         let Some(x) = &f.cross else { return };
@@ -1831,6 +1896,7 @@ impl Job<'_> {
         old: NaiveDate,
         day: NaiveDate,
         asked: &[NaiveDate],
+        flat: &mut Flat,
     ) -> Result<(), String> {
         let have: Vec<NaiveDate> = x.days.iter().filter_map(|b| b.key.as_date()).collect();
         let month = |d: NaiveDate| -> Vec<NaiveDate> {
@@ -1902,6 +1968,73 @@ impl Job<'_> {
                 let j = k.min(have.len() - 1);
                 self.date_headings(f, s, run[j].0, (starts[j], width), starts[k], have[j], *d);
             }
+        }
+        // the layout of the new sheet
+        let wider =
+            |run: &Vec<(u32, u32)>| (want.len() as i64 - run.len() as i64) * run[0].1 as i64;
+        let before = |c: u32| -> i64 { runs.iter().filter(|r| r[0].0 < c).map(wider).sum() };
+        let days: Vec<u32> = runs.iter().flatten().flat_map(|r| r.0..r.0 + r.1).collect();
+        let t = &mut flat.table;
+        let mut cols: Vec<Option<crate::detect::Col>> = t
+            .cols
+            .iter()
+            .map(|c| {
+                (!days.contains(&c.c)).then(|| crate::detect::Col {
+                    c: (c.c as i64 + before(c.c)) as u32,
+                    ..c.clone()
+                })
+            })
+            .collect();
+        // old position of a column that stays, to its new one
+        let mut place = vec![0; cols.len()];
+        let mut kept = vec![];
+        for (j, c) in cols.iter_mut().enumerate() {
+            if let Some(c) = c.take() {
+                place[j] = kept.len();
+                kept.push(c);
+            }
+        }
+        let source = &f.table.cols;
+        let mut blocks: Vec<crate::cross::Block> = vec![];
+        for (k, d) in want.iter().enumerate() {
+            let mut b = crate::cross::Block {
+                key: Value::Date(*d),
+                cols: vec![None; x.measures.len()],
+            };
+            for (m, old) in x.days[0].cols.iter().enumerate() {
+                let Some(old) = old.map(|j| source[j].c) else {
+                    continue;
+                };
+                let Some(run) = runs.iter().find(|r| old >= r[0].0 && old < r[0].0 + r[0].1) else {
+                    continue;
+                };
+                let c = old as i64 + before(run[0].0) + k as i64 * run[0].1 as i64;
+                b.cols[m] = Some(kept.len());
+                kept.push(crate::detect::Col {
+                    c: c as u32,
+                    levels: vec![],
+                });
+            }
+            blocks.push(b);
+        }
+        for h in &mut flat.fields {
+            h.c = (h.c as i64 + before(h.c)) as u32;
+        }
+        t.cols = kept;
+        // the cells of a table go from left to right
+        let mut order: Vec<usize> = (0..t.cols.len()).collect();
+        order.sort_by_key(|j| t.cols[*j].c);
+        let mut now = vec![0; order.len()];
+        for (to, from) in order.iter().enumerate() {
+            now[*from] = to;
+        }
+        t.cols = order.iter().map(|j| t.cols[*j].clone()).collect();
+        if let Some(y) = &mut flat.cross {
+            y.entity.iter_mut().for_each(|e| *e = now[place[*e]]);
+            blocks
+                .iter_mut()
+                .for_each(|b| b.cols.iter_mut().flatten().for_each(|j| *j = now[*j]));
+            y.days = blocks;
         }
         Ok(())
     }
@@ -2197,13 +2330,20 @@ fn plain_text(g: &crate::detect::Grid, r: u32, c: u32) -> String {
         .map_or(String::new(), |x| text::norm(&show(&x.0.value)))
 }
 /// Entity columns that tell the rows apart: the first single one that does, else all of them.
-fn identity(sheet: &Sheet, t: &Table, x: &crate::cross::Cross) -> Vec<usize> {
-    let serial = serial_columns(sheet, t);
+fn identity_or_all(g: &crate::detect::Grid, t: &Table, x: &crate::cross::Cross) -> Vec<usize> {
+    let who = identity(g, t, x);
+    if who.is_empty() {
+        (0..x.entity.len()).collect()
+    } else {
+        who
+    }
+}
+fn identity(g: &crate::detect::Grid, t: &Table, x: &crate::cross::Cross) -> Vec<usize> {
+    let serial = serial_columns(g.sheet, t);
     let values = |k: usize| -> Vec<String> {
         t.body
             .iter()
-            .filter_map(|l| sheet.get(l.r, t.cols[x.entity[k]].c))
-            .map(|x| text::norm(&show(&x.value)))
+            .map(|l| plain_text(g, l.r, t.cols[x.entity[k]].c))
             .filter(|v| !v.is_empty())
             .collect()
     };
