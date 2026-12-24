@@ -2,7 +2,7 @@
 //! Everything that evaluates or writes rules (`eval`, `sql`) follows this file and nothing else.
 //!
 //! * **Blank** is Null, or text of nothing but spaces. Tabs and line ends are visible characters.
-//! * **Text** from a column loses the spaces at its end. Two texts are the same when they differ only
+//! * **Text** from a column, a group, a fold or a Coalesce loses the spaces at its end. Two texts are the same when they differ only
 //!   in upper and lower case or in spaces at the end. Order is by the characters of the lower-case text.
 //! * **Numbers** are the same when they agree to six decimals. Rounding takes halves away from zero, as
 //!   Excel does, and sees 1.005 as the 1.005 a person reads, not as the binary number a little below it.
@@ -14,7 +14,8 @@
 //! * **Logic has two values.** Eq: two blanks are the same, a blank is not the same as anything else.
 //!   Ne is exactly the opposite of Eq. Lt, Le, Gt, Ge are false when a side is blank.
 //!   In a join or a fold a blank key matches nothing.
-//! * **Arithmetic** with a blank gives blank. `Concat` reads a blank as nothing.
+//! * **Arithmetic** with a blank gives blank. `Concat` reads a blank as nothing. A date moved by more
+//!   than `MOST_DAYS` is blank.
 //! * **Order** puts blanks first. Rows that tie stand in primary key order, or as stored without a key.
 //! * **Folds** skip blanks: Sum, Min, Max, Avg over nothing give blank, Count gives 0. First and Last
 //!   take the first and last row, blank or not. `Count` of a constant counts rows.
@@ -206,6 +207,7 @@ pub fn number_date(x: f64) -> Option<NaiveDate> {
     let n = x as u32;
     NaiveDate::from_ymd_opt((n / 10000) as i32, n / 100 % 100, n % 100)
 }
+pub const MOST_DAYS: f64 = 100_000.0;
 pub const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
 pub fn month_name(m: u32) -> &'static str {
     let i = (m as usize - 1) * 3;

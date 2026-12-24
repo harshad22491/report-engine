@@ -183,6 +183,37 @@ impl<'a> Vector<'a> {
             Ty::DateTime => Vector::Time(vec![NO_TIME; n]),
         }
     }
+    /// The value a group goes by: numbers to six decimals, texts without the spaces at their end.
+    pub(crate) fn as_group(self) -> Self {
+        match self {
+            Vector::Num(v) => Vector::Num(
+                v.into_iter()
+                    .map(|x| if x.abs() < 1e9 { num_key(x) / 1e6 } else { x })
+                    .collect(),
+            ),
+            v => v.trimmed(),
+        }
+    }
+    /// Texts without the spaces at their end.
+    pub(crate) fn trimmed(self) -> Self {
+        match self {
+            Vector::Text(v) => Vector::Text(
+                v.into_iter()
+                    .map(|s| {
+                        s.map(|s| {
+                            let n = rtrim(&s).len();
+                            if n == s.len() {
+                                s
+                            } else {
+                                part(s, 0..n)
+                            }
+                        })
+                    })
+                    .collect(),
+            ),
+            v => v,
+        }
+    }
     fn copy(&mut self, to: usize, from: &Vector<'a>, at: usize) {
         match (self, from) {
             (Vector::Num(a), Vector::Num(b)) => a[to] = b[at],
@@ -364,7 +395,7 @@ impl<'f, 'a> Frame<'f, 'a> {
                     }
                     at = order.into_iter().map(|p| p.1).collect();
                 }
-                fold_rows(*f, &of_v, &at, |i| g.group_of[i as usize], n, e.ty, false)
+                fold_rows(*f, &of_v, &at, |i| g.group_of[i as usize], n, e.ty, false).trimmed()
             }
             Node::Child {
                 f,
@@ -387,7 +418,7 @@ impl<'f, 'a> Frame<'f, 'a> {
                     at.sort_by(|&a, &b| cmp_keys(&keys, a, b));
                 }
                 let parents = &child.parent.as_ref().unwrap().1;
-                fold_rows(*f, &of_v, &at, |i| parents[i as usize], n, e.ty, ordered)
+                fold_rows(*f, &of_v, &at, |i| parents[i as usize], n, e.ty, ordered).trimmed()
             }
             Node::Case { when, otherwise } => {
                 let mut out = self.expr(otherwise);
@@ -824,7 +855,9 @@ fn cast_vector(v: Vector<'_>, to: Ty) -> Vector<'_> {
 }
 fn char_cut(s: &str, from: usize, count: usize) -> &str {
     let mut at = s.char_indices().map(|(i, _)| i).chain([s.len()]);
-    let Some(a) = at.nth(from) else { return "" };
+    let Some(a) = at.nth(from) else {
+        return &s[s.len()..];
+    };
     let b = if count == 0 {
         a
     } else {
@@ -858,6 +891,10 @@ fn find_sep(s: &str, sep: &str) -> Option<(usize, usize)> {
         let p = char_cut(&s[i..], 0, sep.chars().count());
         (p.to_lowercase() == want).then_some((i, i + p.len()))
     })
+}
+/// A number of days a date can sensibly be moved by.
+fn near(days: f64) -> bool {
+    days.abs() <= MOST_DAYS
 }
 fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
     use Vector::*;
@@ -1007,7 +1044,8 @@ fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
                         }
                         let (w, l) = (w[i] as usize, t.chars().count());
                         if l >= w {
-                            return Some(s);
+                            let end = t.len();
+                            return Some(part(s, 0..end));
                         }
                         Some(Cow::Owned(c[i].as_deref().unwrap_or("").repeat(w - l) + t))
                     })
@@ -1026,7 +1064,7 @@ fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
         Func::AddDays => match (a.next(), a.next()) {
             (Some(Day(mut d)), Some(Num(k))) => {
                 for (d, k) in d.iter_mut().zip(k) {
-                    *d = if *d == NO_DAY || k.is_nan() {
+                    *d = if *d == NO_DAY || !near(k) {
                         NO_DAY
                     } else {
                         *d + k as i32
@@ -1036,7 +1074,7 @@ fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
             }
             (Some(Time(mut d)), Some(Num(k))) => {
                 for (d, k) in d.iter_mut().zip(k) {
-                    *d = if *d == NO_TIME || k.is_nan() {
+                    *d = if *d == NO_TIME || !near(k) {
                         NO_TIME
                     } else {
                         *d + day_time(k as i32)
@@ -1091,7 +1129,7 @@ fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
                     }
                 }
             }
-            out
+            out.trimmed()
         }
         Func::NullIf | Func::ToText | Func::ToNumber | Func::DateOnly => {
             unreachable!("written as other nodes")

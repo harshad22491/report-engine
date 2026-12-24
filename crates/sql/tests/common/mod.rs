@@ -1,0 +1,1011 @@
+//! Random small databases and random rules over the whole rule language. Everything is made when the
+//! tests run, from a seed.
+#![allow(dead_code)]
+use chrono::{Days, NaiveDate};
+use eval::semantics::{cast, fold, num_key, Ty};
+use eval::{Ctx, Row};
+use model::*;
+use sql::{Dialect, Opts};
+
+pub struct Rng(pub u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03)
+    }
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    pub fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+    pub fn pick<'t, T>(&mut self, v: &'t [T]) -> &'t T {
+        &v[self.below(v.len())]
+    }
+    fn letter(&mut self, from: &str) -> char {
+        let c: Vec<char> = from.chars().collect();
+        *self.pick(&c)
+    }
+}
+
+/// Few enough different ones that keys meet, in the spellings that ought to be the same.
+fn random_code(r: &mut Rng) -> String {
+    let n = r.below(6);
+    let mut s = match r.below(6) {
+        0 => format!("{:03}", n + 5),
+        1 => format!("{}", n + 5),
+        2 => format!("{}-{n}", (b'A' + n as u8) as char),
+        _ => format!("{}{n}", (b'a' + n as u8) as char),
+    };
+    if r.one_in(3) {
+        s = s.to_uppercase();
+    }
+    if r.one_in(5) {
+        s += "  ";
+    }
+    if r.one_in(9) {
+        s = " ".repeat(r.below(3));
+    }
+    s
+}
+/// Words, numbers, dates, and near misses of each, with the characters SQL trips over.
+fn random_text(r: &mut Rng) -> String {
+    let mut s = match r.below(8) {
+        0 => random_code(r),
+        1 => {
+            let sign = *r.pick(&["", "-", "+", "--"]);
+            let point = *r.pick(&["", ".", ",", ".."]);
+            format!(
+                "{sign}{}{point}{}",
+                r.below(130),
+                r.pick(&["", "5", "50", "125"])
+            )
+        }
+        2 | 3 => {
+            let (y, m, d) = (2024 + r.below(2), 1 + r.below(3), 1 + r.below(31));
+            match r.below(6) {
+                0 => format!("{y}{m:02}{d:02}"),
+                1 => format!("{d:02}/{m:02}/{y}"),
+                2 => format!("{d:02}.{m:02}.{y}"),
+                3 => format!("{y}-{m:02}-{d:02} 10:00"),
+                4 => format!("{d}/{m}/{y}"),
+                _ => format!("{y}-{m:02}-{d:02}"),
+            }
+        }
+        _ => {
+            let n = 1 + r.below(7);
+            (0..n)
+                .map(|_| r.letter("aAbBxo01 -/%_'[]\\!?\"`."))
+                .collect()
+        }
+    };
+    match r.below(12) {
+        0 => s += " ",
+        1 => s.insert(0, ' '),
+        _ => {}
+    }
+    s
+}
+fn day0() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2024, 1, 25).unwrap()
+}
+fn random_day(r: &mut Rng) -> NaiveDate {
+    day0() + Days::new(r.below(16) as u64)
+}
+fn random_value(r: &mut Rng, c: &Column) -> Value {
+    match c.kind {
+        Kind::Bool => Value::Bool(r.one_in(2)),
+        Kind::Int if c.name.contains("ymd") => {
+            if r.one_in(8) {
+                Value::Int(*r.pick(&[0, 20240231, 2024, 99999999]))
+            } else {
+                Value::Int(random_day(r).format("%Y%m%d").to_string().parse().unwrap())
+            }
+        }
+        Kind::Int => Value::Int(r.below(14) as i64 - 1),
+        Kind::Num => {
+            let places = if c.declared.ends_with(",2)") {
+                100.0
+            } else {
+                1000.0
+            };
+            let coarse = [1.0, 10.0, 100.0, 1000.0][r.below(4)];
+            Value::Num(((r.below(60_000) as f64 - 8_000.0) / coarse).round() / places)
+        }
+        Kind::Text if c.name.contains("code") => Value::text(random_code(r)),
+        Kind::Text => Value::text(random_text(r)),
+        Kind::Date => Value::Date(random_day(r)),
+        Kind::DateTime => Value::DateTime(
+            random_day(r)
+                .and_hms_opt(*r.pick(&[0, 0, 0, 9, 23]), *r.pick(&[0, 30, 59]), 0)
+                .unwrap(),
+        ),
+    }
+}
+/// `keys`: every table has a primary key, so that no tie is left open.
+pub fn random_db(r: &mut Rng, keys: bool) -> Database {
+    let kinds: &[(&str, Kind, &str)] = &[
+        ("code", Kind::Text, "varchar(20)"),
+        ("text", Kind::Text, "varchar(40)"),
+        ("no", Kind::Int, "int"),
+        ("ref no", Kind::Int, "bigint"),
+        ("qty", Kind::Num, "decimal(18,3)"),
+        ("rate", Kind::Num, "decimal(10,2)"),
+        ("weight", Kind::Num, "float"),
+        ("on day", Kind::Date, "date"),
+        ("made", Kind::DateTime, "datetime"),
+        ("ymd", Kind::Int, "int"),
+        ("ok", Kind::Bool, "bit"),
+        ("fix code", Kind::Text, "char(10)"),
+        ("no]te", Kind::Text, "nvarchar(50)"),
+        ("se\"lect", Kind::Text, "varchar(30)"),
+    ];
+    let names = ["orders", "order lines", "kinds", "co]de`s", "\"odd\""];
+    let n = 3 + r.below(3);
+    let tables = names[..n]
+        .iter()
+        .map(|name| {
+            let rows = *r.pick(&[0, 3, 8, 15, 30]);
+            let mut columns = vec![];
+            if keys || !r.one_in(4) {
+                let two = r.one_in(3);
+                let mut order: Vec<usize> = (0..rows).collect();
+                for i in (1..rows).rev() {
+                    order.swap(i, r.below(i + 1));
+                }
+                let key = |name: &str, of: &dyn Fn(usize) -> usize| Column {
+                    name: name.into(),
+                    kind: Kind::Int,
+                    declared: "int".into(),
+                    primary_key: true,
+                    cells: order.iter().map(|&i| Value::Int(of(i) as i64)).collect(),
+                };
+                if two {
+                    columns.push(key("id", &|i| i / 3));
+                    columns.push(key("part", &|i| i % 3));
+                } else {
+                    columns.push(key("id", &|i| i));
+                }
+            }
+            for (name, kind, declared) in kinds {
+                if r.one_in(5) && *name != "code" && *name != "made" {
+                    continue;
+                }
+                let mut c = Column {
+                    name: name.to_string(),
+                    kind: *kind,
+                    declared: declared.to_string(),
+                    primary_key: false,
+                    cells: vec![],
+                };
+                let full = r.one_in(3);
+                let tidy = r.one_in(3);
+                c.cells = (0..rows)
+                    .map(|_| {
+                        let v = random_value(r, &c);
+                        match &v {
+                            _ if !full && r.one_in(6) => Value::Null,
+                            Value::Text(t) if tidy => {
+                                let t = t.trim();
+                                Value::text(if t.is_empty() { "tidy" } else { t })
+                            }
+                            _ => v,
+                        }
+                    })
+                    .collect();
+                columns.push(c);
+            }
+            Table {
+                name: name.to_string(),
+                columns,
+                rows,
+            }
+        })
+        .collect();
+    Database {
+        tables,
+        declared_links: vec![],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Want {
+    Num,
+    Text,
+    Date,
+}
+struct Gen<'d> {
+    r: Rng,
+    db: &'d Database,
+    dialect: Dialect,
+    joins_made: usize,
+}
+#[derive(Clone)]
+struct Scope {
+    aliases: Vec<(String, usize)>,
+    keys: Vec<Expr>,
+    /// Set in the frame of groups: the scope of the rows.
+    lines: Option<Box<Scope>>,
+    date: bool,
+}
+fn call(f: Func, args: Vec<Expr>) -> Expr {
+    Expr::Call { f, args }
+}
+fn int(i: i64) -> Expr {
+    Expr::Const(Value::Int(i))
+}
+impl Gen<'_> {
+    fn column(&mut self, s: &Scope, want: Option<Want>) -> Option<Expr> {
+        if s.aliases.is_empty() {
+            return None;
+        }
+        let (alias, t) = self.r.pick(&s.aliases).clone();
+        let cols: Vec<&Column> = self.db.tables[t]
+            .columns
+            .iter()
+            .filter(|c| match want {
+                None => true,
+                Some(Want::Num) => matches!(c.kind, Kind::Int | Kind::Num | Kind::Bool),
+                Some(Want::Text) => c.kind == Kind::Text,
+                Some(Want::Date) => matches!(c.kind, Kind::Date | Kind::DateTime),
+            })
+            .collect();
+        if cols.is_empty() {
+            return None;
+        }
+        Some(Expr::Col {
+            alias,
+            column: self.r.pick(&cols).name.clone(),
+        })
+    }
+    fn constant(&mut self, want: Want) -> Value {
+        if self.r.one_in(25) {
+            return Value::Null;
+        }
+        match want {
+            Want::Num => match self.r.below(3) {
+                0 => Value::Int(self.r.below(14) as i64 - 1),
+                1 => Value::Num((self.r.below(4000) as f64 - 500.0) / 100.0),
+                _ => Value::Num(self.r.below(100) as f64),
+            },
+            Want::Text => Value::text(if self.r.one_in(2) {
+                random_code(&mut self.r)
+            } else {
+                random_text(&mut self.r)
+            }),
+            Want::Date => {
+                let d = random_day(&mut self.r);
+                if self.r.one_in(4) {
+                    Value::DateTime(d.and_hms_opt(9, 30, 0).unwrap())
+                } else {
+                    Value::Date(d)
+                }
+            }
+        }
+    }
+    fn want(&mut self) -> Want {
+        *self
+            .r
+            .pick(&[Want::Num, Want::Num, Want::Text, Want::Text, Want::Date])
+    }
+    fn leaf(&mut self, s: &Scope, w: Want) -> Expr {
+        // Sometimes another type, so that every reading of one type as another is met.
+        let col = if self.r.one_in(12) { None } else { Some(w) };
+        if s.lines.is_some() && !s.keys.is_empty() && !self.r.one_in(4) {
+            return self.r.pick(&s.keys).clone();
+        }
+        if s.date && w == Want::Date && self.r.one_in(6) {
+            return Expr::ReportDate;
+        }
+        if !self.r.one_in(8) {
+            if let Some(c) = self.column(s, col).or_else(|| self.column(s, None)) {
+                return c;
+            }
+        }
+        if s.lines.is_some() && self.r.one_in(2) {
+            return self.fold(s, w, 1);
+        }
+        Expr::Const(self.constant(w))
+    }
+    fn expr(&mut self, s: &Scope, w: Want, depth: usize) -> Expr {
+        if depth == 0 || self.r.one_in(3) {
+            return self.leaf(s, w);
+        }
+        let d = depth - 1;
+        match self.r.below(12) {
+            0 | 1 => return self.fold(s, w, d),
+            2 => {
+                let n = 1 + self.r.below(2);
+                let when = (0..n)
+                    .map(|_| (self.pred(s, d), self.expr(s, w, d)))
+                    .collect();
+                return Expr::Case {
+                    when,
+                    otherwise: Box::new(self.expr(s, w, d)),
+                };
+            }
+            3 => {
+                let of_w = self.want();
+                let n = 1 + self.r.below(4);
+                let out = self.want();
+                return Expr::Map {
+                    of: Box::new(self.expr(s, of_w, d)),
+                    pairs: (0..n)
+                        .map(|_| (self.constant(of_w), self.constant(out)))
+                        .collect(),
+                    otherwise: match self.r.below(3) {
+                        0 => Some(Box::new(self.expr(s, out, d))),
+                        _ => None,
+                    },
+                };
+            }
+            4 => {
+                let n = 2 + self.r.below(2);
+                return call(Func::Coalesce, (0..n).map(|_| self.expr(s, w, d)).collect());
+            }
+            5 => return call(Func::NullIf, vec![self.expr(s, w, d), self.leaf(s, w)]),
+            _ => {}
+        }
+        match w {
+            Want::Num => match self.r.below(13) {
+                0 | 1 => call(Func::Add, vec![self.expr(s, w, d), self.expr(s, w, d)]),
+                2 | 3 => call(Func::Sub, vec![self.expr(s, w, d), self.expr(s, w, d)]),
+                4 => call(Func::Mul, vec![self.expr(s, w, d), self.leaf(s, w)]),
+                5 | 6 => call(Func::Div, vec![self.expr(s, w, d), self.expr(s, w, d)]),
+                7 => call(Func::Neg, vec![self.expr(s, w, d)]),
+                8 => call(Func::Abs, vec![self.expr(s, w, d)]),
+                9 => {
+                    let p = self.r.below(6) as i64 - 2;
+                    call(Func::Round, vec![self.expr(s, w, d), int(p)])
+                }
+                10 => {
+                    let f = *self.r.pick(&[Func::Year, Func::Month, Func::Day]);
+                    call(f, vec![self.expr(s, Want::Date, d)])
+                }
+                11 => match self.r.below(3) {
+                    0 => call(Func::Len, vec![self.expr(s, Want::Text, d)]),
+                    _ => call(Func::ToNumber, vec![self.expr(s, Want::Text, d)]),
+                },
+                _ => call(
+                    Func::DaysBetween,
+                    vec![self.expr(s, Want::Date, d), self.expr(s, Want::Date, d)],
+                ),
+            },
+            Want::Text => match self.r.below(13) {
+                0 => call(Func::Trim, vec![self.expr(s, w, d)]),
+                1 => call(Func::Upper, vec![self.expr(s, w, d)]),
+                2 => call(Func::Lower, vec![self.expr(s, w, d)]),
+                3 | 4 => {
+                    let n = 1 + self.r.below(3);
+                    let mut a: Vec<Expr> = (0..n).map(|_| self.expr(s, w, d)).collect();
+                    if self.r.one_in(2) {
+                        a.insert(1, Expr::Const(Value::text(self.r.pick(&[" ", "-", "/ "]))));
+                    }
+                    call(Func::Concat, a)
+                }
+                5 | 6 => {
+                    let f = *self.r.pick(&[Func::Left, Func::Right]);
+                    let n = if self.r.one_in(5) {
+                        call(
+                            Func::Sub,
+                            vec![call(Func::Len, vec![self.leaf(s, w)]), int(2)],
+                        )
+                    } else {
+                        int(self.r.below(6) as i64)
+                    };
+                    call(f, vec![self.expr(s, w, d), n])
+                }
+                7 => {
+                    let (a, b) = (self.r.below(5) as i64, self.r.below(5) as i64);
+                    call(Func::Mid, vec![self.expr(s, w, d), int(a), int(b)])
+                }
+                8 | 9 => {
+                    let f = *self.r.pick(&[Func::Before, Func::After]);
+                    let sep = *self.r.pick(&["-", "/", " ", "--", "b", "'"]);
+                    call(f, vec![self.expr(s, w, d), Expr::Const(Value::text(sep))])
+                }
+                10 => {
+                    let n = self.r.below(8) as i64;
+                    let c = *self.r.pick(&["0", "*", " "]);
+                    call(
+                        Func::PadLeft,
+                        vec![self.expr(s, w, d), int(n), Expr::Const(Value::text(c))],
+                    )
+                }
+                11 => {
+                    let k = self.want();
+                    call(Func::ToText, vec![self.expr(s, k, d)])
+                }
+                _ => call(Func::MonthName, vec![self.expr(s, Want::Date, d)]),
+            },
+            Want::Date => match self.r.below(4) {
+                0 => call(Func::DateOnly, vec![self.expr(s, w, d)]),
+                1 | 2 => {
+                    let n = if self.r.one_in(4) {
+                        self.leaf(s, Want::Num)
+                    } else {
+                        int(self.r.below(40) as i64 - 20)
+                    };
+                    call(Func::AddDays, vec![self.expr(s, w, d), n])
+                }
+                _ => self.leaf(s, w),
+            },
+        }
+    }
+    fn fold(&mut self, s: &Scope, w: Want, d: usize) -> Expr {
+        let f = match w {
+            Want::Num => *self.r.pick(&[
+                AggFunc::Sum,
+                AggFunc::Sum,
+                AggFunc::Count,
+                AggFunc::CountDistinct,
+                AggFunc::Avg,
+                AggFunc::Min,
+                AggFunc::Max,
+                AggFunc::First,
+                AggFunc::Last,
+            ]),
+            Want::Text => *self.r.pick(&[
+                AggFunc::JoinText,
+                AggFunc::First,
+                AggFunc::Last,
+                AggFunc::Min,
+                AggFunc::Max,
+            ]),
+            Want::Date => {
+                *self
+                    .r
+                    .pick(&[AggFunc::Min, AggFunc::Max, AggFunc::First, AggFunc::Last])
+            }
+        };
+        let of_w = match f {
+            AggFunc::Count | AggFunc::CountDistinct => self.want(),
+            _ => w,
+        };
+        let group = match &s.lines {
+            Some(l) if !self.r.one_in(4) => Some((**l).clone()),
+            _ => None,
+        };
+        let (scope, over) = match group {
+            Some(l) => (l, None),
+            None => {
+                let (mut over, inner) = self.over(s);
+                let ordered = matches!(f, AggFunc::First | AggFunc::Last)
+                    || f == AggFunc::JoinText && self.dialect != Dialect::MySql57;
+                if ordered && self.r.one_in(2) {
+                    for _ in 0..1 + self.r.below(2) {
+                        let k = self.want();
+                        let by = self.expr(&inner, k, 1);
+                        over.order_by.push((by, self.r.one_in(2)));
+                    }
+                }
+                (inner, Some(Box::new(over)))
+            }
+        };
+        let of = if f == AggFunc::Count && self.r.one_in(2) {
+            int(1)
+        } else {
+            self.expr(&scope, of_w, d.min(1))
+        };
+        let filter = if self.r.one_in(3) {
+            self.pred(&scope, 1)
+        } else {
+            Pred::True
+        };
+        Expr::Agg {
+            f,
+            of: Box::new(of),
+            filter,
+            over,
+        }
+    }
+    /// `column = expression` pairs that have a chance to match.
+    fn on(&mut self, t: usize, s: &Scope) -> Vec<(String, Expr)> {
+        let n = if self.r.one_in(4) { 2 } else { 1 };
+        (0..n)
+            .map(|_| {
+                let table = &self.db.tables[t];
+                let c = self.r.pick(&table.columns);
+                let w = match c.kind {
+                    Kind::Text => Want::Text,
+                    Kind::Date | Kind::DateTime => Want::Date,
+                    _ => Want::Num,
+                };
+                let w = if self.r.one_in(10) { self.want() } else { w };
+                let e = if self.r.one_in(5) {
+                    self.expr(s, w, 1)
+                } else {
+                    self.leaf(s, w)
+                };
+                (c.name.clone(), e)
+            })
+            .collect()
+    }
+    fn join(&mut self, s: &mut Scope) -> Join {
+        let table = self.r.below(self.db.tables.len());
+        self.joins_made += 1;
+        let alias = format!("j{}", self.joins_made);
+        let on = self.on(table, s);
+        let own = Scope {
+            aliases: vec![(alias.clone(), table)],
+            keys: vec![],
+            lines: None,
+            date: false,
+        };
+        s.aliases.push((alias.clone(), table));
+        let filter = match self.r.below(6) {
+            0 | 1 => self.pred(&own, 1),
+            2 if self.r.one_in(2) => self.pred(&s.clone(), 1),
+            _ => Pred::True,
+        };
+        let cols = &self.db.tables[table].columns;
+        Join {
+            alias,
+            table: self.db.tables[table].name.clone(),
+            on,
+            filter,
+            pick: (0..self.r.below(3))
+                .map(|_| (self.r.pick(cols).name.clone(), self.r.one_in(2)))
+                .collect(),
+            required: self.r.one_in(4),
+        }
+    }
+    fn over(&mut self, s: &Scope) -> (Over, Scope) {
+        let table = self.r.below(self.db.tables.len());
+        let on = self.on(table, s);
+        let mut own = Scope {
+            aliases: vec![("child".into(), table)],
+            keys: vec![],
+            lines: None,
+            date: s.date,
+        };
+        let joins = if self.r.one_in(4) {
+            vec![self.join(&mut own)]
+        } else {
+            vec![]
+        };
+        // Now and then the row outside is used inside.
+        if self.r.one_in(4) {
+            let outer = s.aliases.iter().filter(|a| a.0 != "child").take(1);
+            own.aliases.extend(outer.cloned());
+        }
+        (
+            Over {
+                table: self.db.tables[table].name.clone(),
+                on,
+                joins,
+                order_by: vec![],
+            },
+            own,
+        )
+    }
+    fn pred(&mut self, s: &Scope, depth: usize) -> Pred {
+        let d = depth.saturating_sub(1);
+        if depth > 0 && self.r.one_in(3) {
+            return match self.r.below(4) {
+                0 => Pred::All((0..2).map(|_| self.pred(s, d)).collect()),
+                1 => Pred::Any((0..2).map(|_| self.pred(s, d)).collect()),
+                2 => Pred::Not(Box::new(self.pred(s, d))),
+                _ => {
+                    let (o, inner) = self.over(s);
+                    Pred::Exists(Box::new(o), Box::new(self.pred(&inner, 0)))
+                }
+            };
+        }
+        let w = self.want();
+        let of = Box::new(self.expr(s, w, d));
+        let p = match self.r.below(9) {
+            0..=3 => {
+                let op = *self
+                    .r
+                    .pick(&[Op::Eq, Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge]);
+                let w = if self.r.one_in(10) { self.want() } else { w };
+                let right = if self.r.one_in(2) {
+                    Expr::Const(self.constant(w))
+                } else {
+                    self.leaf(s, w)
+                };
+                Pred::Cmp {
+                    left: of,
+                    op,
+                    right: Box::new(right),
+                }
+            }
+            4 | 5 => {
+                let n = 1 + self.r.below(4);
+                Pred::In {
+                    of,
+                    values: (0..n).map(|_| self.constant(w)).collect(),
+                }
+            }
+            6 => Pred::Blank(of),
+            k => {
+                let n = 1 + self.r.below(2);
+                let part: String = (0..n)
+                    .map(|_| self.r.letter("aAbBxo012 -/%_'[]\\!"))
+                    .collect();
+                if k == 7 {
+                    Pred::StartsWith { of, prefix: part }
+                } else {
+                    Pred::Contains { of, part }
+                }
+            }
+        };
+        if self.r.one_in(6) {
+            Pred::Not(Box::new(p))
+        } else {
+            p
+        }
+    }
+    fn rule(&mut self) -> (RowRule, Vec<(String, Expr)>) {
+        self.joins_made = 0;
+        let table = self.r.below(self.db.tables.len());
+        let mut s = Scope {
+            aliases: vec![("row".into(), table)],
+            keys: vec![],
+            lines: None,
+            date: false,
+        };
+        let joins: Vec<Join> = (0..self.r.below(3)).map(|_| self.join(&mut s)).collect();
+        let row = |column: &str| Expr::Col {
+            alias: "row".into(),
+            column: column.into(),
+        };
+        let day = if self.r.one_in(8) {
+            None
+        } else {
+            let date = match self.r.below(10) {
+                0 => self.expr(&s, Want::Date, 1),
+                1 => row("ymd"),
+                2 => self.column(&s, Some(Want::Text)).unwrap(),
+                3 => self.column(&s, Some(Want::Date)).unwrap_or(row("made")),
+                _ => row("made"),
+            };
+            let window = match self.r.below(9) {
+                0..=2 => Window::Same,
+                3 => Window::Offset(self.r.below(5) as i32 - 3),
+                4 | 5 => Window::PreviousWorkingDays,
+                6 => Window::SameMonth,
+                7 => Window::MonthToDate,
+                _ => Window::UpTo,
+            };
+            Some(DayRule { date, window })
+        };
+        s.date = true;
+        let filter = if self.r.one_in(2) {
+            self.pred(&s, 2)
+        } else {
+            Pred::True
+        };
+        let grouped = self.r.one_in(3);
+        let group_by: Vec<Expr> = if grouped {
+            (0..1 + self.r.below(2))
+                .map(|_| {
+                    let w = self.want();
+                    self.expr(&s, w, 1)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let g = if grouped {
+            Scope {
+                aliases: vec![],
+                keys: group_by.clone(),
+                lines: Some(Box::new(s)),
+                date: true,
+            }
+        } else {
+            s
+        };
+        let having = if grouped && self.r.one_in(3) || self.r.one_in(12) {
+            self.pred(&g, 1)
+        } else {
+            Pred::True
+        };
+        // Headings with every quote there is, and one that comes twice.
+        let fields = (0..1 + self.r.below(4))
+            .map(|i| {
+                let w = self.want();
+                let h = ["a / b", "it's [c]", "d\"e", "f?`g", "a / b"][i];
+                (h.to_string(), self.expr(&g, w, 2))
+            })
+            .collect();
+        let order_by = (0..self.r.below(3))
+            .map(|_| {
+                let w = self.want();
+                (self.expr(&g, w, 1), self.r.one_in(2))
+            })
+            .collect();
+        (
+            RowRule {
+                table: self.db.tables[table].name.clone(),
+                joins,
+                filter,
+                group_by,
+                having,
+                day,
+                order_by,
+            },
+            fields,
+        )
+    }
+}
+
+pub struct Case {
+    pub rule: RowRule,
+    pub fields: Vec<(String, Expr)>,
+    pub period: Period,
+    pub opts: Opts,
+    pub sql: String,
+    pub want: Vec<Row>,
+    pub types: Vec<Ty>,
+}
+/// A random rule the language allows, with what `eval` makes of it. Err: the rule makes no sense.
+pub fn random_case(ctx: &Ctx, dialect: Dialect, seed: u64) -> Result<Case, String> {
+    let mut g = Gen {
+        r: Rng::new(seed),
+        db: ctx.db,
+        dialect,
+        joins_made: 0,
+    };
+    let (rule, fields) = g.rule();
+    let r = &mut g.r;
+    let from = random_day(r);
+    let period = Period {
+        from,
+        to: from + Days::new(*r.pick(&[0, 0, 1, 6, 30]) as u64),
+    };
+    let mut opts = Opts {
+        trust_data: !r.one_in(3),
+        ..Opts::default()
+    };
+    if r.one_in(3) {
+        opts.holidays = (0..1 + r.below(3)).map(|_| random_day(r)).collect();
+    }
+    if r.one_in(3) {
+        opts.weekly_off = match r.below(3) {
+            0 => vec![],
+            1 => vec![chrono::Weekday::Sat, chrono::Weekday::Sun],
+            _ => vec![chrono::Weekday::Fri],
+        };
+    }
+    let exprs: Vec<Expr> = fields.iter().map(|f| f.1.clone()).collect();
+    let types = eval::typed::compile(ctx.db, &rule, &exprs)?
+        .1
+        .iter()
+        .map(|t| t.ty)
+        .collect();
+    let q = sql::select_with(ctx, &rule, &fields, dialect, &opts)?;
+    let want = ctx.rows(
+        &rule,
+        &exprs,
+        period,
+        &eval::Opts {
+            weekly_off: opts.weekly_off.clone(),
+            holidays: opts.holidays.clone(),
+            dates: None,
+        },
+    )?;
+    Ok(Case {
+        rule,
+        fields,
+        period,
+        opts,
+        sql: q.sql,
+        want,
+        types,
+    })
+}
+fn show(v: &Value, ty: Ty) -> String {
+    let v = match (ty, v) {
+        (Ty::DateTime, Value::Text(t)) => {
+            chrono::NaiveDateTime::parse_from_str(&t.replace('T', " "), "%Y-%m-%d %H:%M:%S%.f")
+                .map(Value::DateTime)
+                .unwrap_or_else(|_| cast(v, ty))
+        }
+        (Ty::Int | Ty::Num | Ty::Bool, Value::Text(t)) => match &t[..] {
+            "t" => Value::Int(1),
+            "f" => Value::Int(0),
+            t => t.trim().parse().map(Value::Num).unwrap_or(Value::Null),
+        },
+        (Ty::Int | Ty::Num | Ty::Bool, _) => v.clone(),
+        _ => cast(v, if ty == Ty::Null { Ty::Text } else { ty }),
+    };
+    match &v {
+        Value::Null => "-".into(),
+        Value::Text(t) => format!("'{}'", fold(t)),
+        Value::Date(d) => d.to_string(),
+        Value::DateTime(t) => t.to_string(),
+        v => format!("#{}", v.as_f64().unwrap() + 0.0),
+    }
+}
+fn alike(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.strip_prefix('#'), b.strip_prefix('#')) {
+        (Some(a), Some(b)) => {
+            let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
+            num_key(a) == num_key(b) || (a - b).abs() <= 1.01e-6 * 1f64.max(a.abs() / 1e4)
+        }
+        _ => false,
+    }
+}
+/// None: the same. Some: where they differ. The first column of `got` is the report date.
+pub fn difference(case: &Case, got: &[Vec<Value>], ordered: bool) -> Option<String> {
+    let line = |date: String, v: &[Value]| -> Vec<String> {
+        std::iter::once(date)
+            .chain(v.iter().zip(&case.types).map(|(v, t)| show(v, *t)))
+            .collect()
+    };
+    let mut want: Vec<Vec<String>> = case
+        .want
+        .iter()
+        .map(|r| line(r.date.to_string(), &r.values))
+        .collect();
+    let mut have: Vec<Vec<String>> = got
+        .iter()
+        .map(|r| line(show(&r[0], Ty::Date), &r[1..]))
+        .collect();
+    if want.len() != have.len() {
+        return Some(format!(
+            "eval has {} rows, the database {}\n  eval {:?}\n  db   {:?}",
+            want.len(),
+            have.len(),
+            want.iter().take(5).collect::<Vec<_>>(),
+            have.iter().take(5).collect::<Vec<_>>()
+        ));
+    }
+    if !ordered {
+        // Numbers that differ in the last bits must still stand side by side.
+        let key = |r: &Vec<String>| -> Vec<String> {
+            r.iter()
+                .map(|s| match s.strip_prefix('#') {
+                    Some(x) => format!("{:.4}", x.parse::<f64>().unwrap() + 1e-7),
+                    None => s.clone(),
+                })
+                .collect()
+        };
+        want.sort_by_cached_key(key);
+        have.sort_by_cached_key(key);
+    }
+    want.iter().zip(&have).enumerate().find_map(|(i, (w, h))| {
+        (!w.iter().zip(h).all(|(a, b)| alike(a, b)))
+            .then(|| format!("row {i}\n  eval {w:?}\n  db   {h:?}"))
+    })
+}
+pub fn describe(case: &Case, seed: (u64, u64), why: &str) -> String {
+    format!(
+        "seed {seed:?}, period {} to {}, off {:?} {:?}\n{why}\nrule {:?}\nfields {:?}\n{}\n",
+        case.period.from,
+        case.period.to,
+        case.opts.weekly_off,
+        case.opts.holidays,
+        case.rule,
+        case.fields,
+        case.sql
+    )
+}
+/// CREATE TABLE and INSERTs.
+pub fn script(db: &Database, d: Dialect) -> Vec<String> {
+    let (day, time) = if d == Dialect::SqlServer {
+        ("%Y%m%d", "%Y%m%d %H:%M:%S")
+    } else {
+        ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S")
+    };
+    let mut out = vec![];
+    for t in &db.tables {
+        let cols: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| {
+                let ty = match (d, &c.declared[..]) {
+                    (Dialect::Postgres, "datetime") => "timestamp",
+                    (Dialect::Postgres, "bit") => "boolean",
+                    (Dialect::Postgres, "float") => "double precision",
+                    (Dialect::Postgres, "nvarchar(50)") => "text",
+                    (Dialect::MySql8 | Dialect::MySql57, "bit") => "tinyint(1)",
+                    (Dialect::MySql8 | Dialect::MySql57, "float") => "double",
+                    (_, t) => t,
+                };
+                format!("{} {ty}", d.name(&c.name))
+            })
+            .collect();
+        let pk: Vec<String> = t
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| d.name(&c.name))
+            .collect();
+        let pk = if pk.is_empty() {
+            String::new()
+        } else {
+            format!(", PRIMARY KEY ({})", pk.join(", "))
+        };
+        out.push(format!(
+            "CREATE TABLE {} ({}{pk})",
+            d.table(&t.name),
+            cols.join(", ")
+        ));
+        for i in 0..t.rows {
+            let v: Vec<String> = t
+                .columns
+                .iter()
+                .map(|c| match &c.cells[i] {
+                    Value::Null => "NULL".into(),
+                    Value::Bool(b) if d == Dialect::Postgres => b.to_string(),
+                    Value::Bool(b) => (*b as u8).to_string(),
+                    Value::Int(i) => i.to_string(),
+                    Value::Num(x) => x.to_string(),
+                    Value::Text(s) => d.text(s),
+                    Value::Date(x) => format!("'{}'", x.format(day)),
+                    Value::DateTime(x) => format!("'{}'", x.format(time)),
+                })
+                .collect();
+            out.push(format!(
+                "INSERT INTO {} VALUES ({})",
+                d.table(&t.name),
+                v.join(", ")
+            ));
+        }
+    }
+    out
+}
+/// Is the order of rows fixed by the rule?
+pub fn ordered(db: &Database, rule: &RowRule) -> bool {
+    let t = eval::typed::table_index(db, &rule.table).unwrap();
+    !rule.group_by.is_empty() || db.tables[t].columns.iter().any(|c| c.primary_key)
+}
+/// Runs many cases. `load` puts a database in place, `ask` runs one statement on it.
+pub fn compare<C>(
+    dialect: Dialect,
+    keys: bool,
+    mut load: impl FnMut(&Database) -> C,
+    mut ask: impl FnMut(&mut C, &Case) -> Result<Vec<Vec<Value>>, String>,
+) {
+    let env = |name: &str, or: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let (cases, most) = (env("RE_CASES", 4000), env("RE_SHOW", 3) as usize);
+    let mut seed = env("RE_SEED", 1);
+    let (mut run, mut skipped, mut rows, mut full) = (0, 0, 0, 0);
+    let mut wrong = vec![];
+    while run < cases && wrong.len() < most {
+        seed += 1;
+        let db = random_db(&mut Rng::new(seed), keys);
+        let ctx = Ctx::new(&db);
+        let mut con = load(&db);
+        for k in 0..40 {
+            let case_seed = seed * 1000 + k;
+            let Ok(case) = random_case(&ctx, dialect, case_seed) else {
+                skipped += 1;
+                continue;
+            };
+            run += 1;
+            rows += case.want.len();
+            full += !case.want.is_empty() as usize;
+            let why = match ask(&mut con, &case) {
+                Err(e) => Some(format!("the database says: {e}")),
+                Ok(g) => difference(&case, &g, ordered(&db, &case.rule)),
+            };
+            if let Some(w) = why {
+                wrong.push(describe(&case, (seed, case_seed), &w));
+            }
+        }
+    }
+    println!(
+        "{dialect:?}: {run} cases ({full} with rows, {rows} rows), {} differ; {skipped} rules made no sense",
+        wrong.len()
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n\n"));
+}

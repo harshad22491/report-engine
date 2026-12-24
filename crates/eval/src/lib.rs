@@ -560,7 +560,7 @@ impl<'c, 'a> RowSet<'c, 'a> {
         self.groups = None;
         let (typed, vectors) = self.with_scope(|s, f| {
             let t = by.iter().map(|e| s.expr(e)).collect::<Res<Vec<_>>>()?;
-            let v: Vec<Vector> = t.iter().map(|t| f.expr(t)).collect();
+            let v: Vec<Vector> = t.iter().map(|t| f.expr(t).as_group()).collect();
             Ok((t, v))
         })?;
         let n = self.dates.len();
