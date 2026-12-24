@@ -1,0 +1,18 @@
+[package]
+name = "source"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Any company's data as model::Database; read-only on every path"
+
+[dependencies]
+model.workspace = true
+serde.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "hooks", "limits", "functions"] }
+csv = "1.4"
+calamine = { version = "0.40", features = ["chrono"] }
+encoding_rs = "0.8"
+
+[dev-dependencies]
+serde_json.workspace = true

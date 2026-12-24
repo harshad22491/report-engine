@@ -1,0 +1,278 @@
+//! Any company's data -> `model::Database`, and running the finished SELECTs.
+//!
+//! ```no_run
+//! let mut s = source::open("shop.sqlite")?;            // or a folder of CSV/XLSX, or mssql://user:pw@host/db
+//! let db = s.load_all(&source::Limits::default())?;     // small databases: everything
+//! let day = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+//! let rows = s.select("SELECT * FROM Orders WHERE OrdDt >= :from AND OrdDt <= :to", day, day)?;
+//! # Ok::<(), source::Error>(())
+//! ```
+//!
+//! Every statement, also the ones this crate writes itself, goes through [`guard`].
+//! In a SELECT the two dates are `:from` and `:to` (`@from`/`@to`, `$1`/`$2`, `@P1`/`@P2` work too),
+//! in every dialect and as often as wanted.
+pub mod convert;
+mod folder;
+pub mod guard;
+mod reader;
+mod sqlite;
+
+use chrono::NaiveDate;
+use model::{Database, Kind, Link, Table, Value};
+pub use reader::literal;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What went wrong, in words for the person at the PC. Never holds a password or a row of data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The path or address could not be opened.
+    Open(String),
+    /// Signing in failed.
+    Login(String),
+    /// The guard refused a statement.
+    Refused(String),
+    /// The time limit was reached.
+    Timeout(String),
+    /// Somebody at the company held a lock longer than we are ready to wait.
+    Locked(String),
+    /// A table or column that is not there.
+    Unknown(String),
+    /// Anything else the database said.
+    Database(String),
+    /// The person has not said yes to a heavy read.
+    NeedsYes(String),
+    Stopped,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Open(s) => write!(f, "could not open: {s}"),
+            Error::Login(s) => write!(f, "could not sign in: {s}"),
+            Error::Refused(s) => write!(f, "refused, only reading is allowed: {s}"),
+            Error::Timeout(s) => write!(f, "took too long: {s}"),
+            Error::Locked(s) => write!(f, "the data is in use by somebody else: {s}"),
+            Error::Unknown(s) => write!(f, "not found: {s}"),
+            Error::Database(s) => write!(f, "the database answered: {s}"),
+            Error::NeedsYes(s) => write!(f, "needs your yes first: {s}"),
+            Error::Stopped => write!(f, "stopped"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Dialect {
+    Sqlite,
+    /// SQL Server 2008 and later.
+    SqlServer,
+    Postgres,
+    /// MySQL and MariaDB.
+    MySql,
+}
+
+/// Caps on one statement. Reaching rows or bytes cuts the answer (and says so); time is an error.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Limits {
+    pub rows: usize,
+    pub bytes: usize,
+    pub seconds: u32,
+    /// How long to wait for somebody else's lock before giving up.
+    pub lock_seconds: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            rows: 2_000_000,
+            bytes: 1 << 30,
+            seconds: 120,
+            lock_seconds: 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Catalog {
+    pub tables: Vec<TableInfo>,
+    /// Foreign keys the database declares.
+    pub links: Vec<Link>,
+}
+impl Catalog {
+    /// By full name, or by bare name when only one schema has it; case does not matter.
+    pub fn table(&self, name: &str) -> Option<&TableInfo> {
+        let same = |a: &str| a.eq_ignore_ascii_case(name);
+        self.tables.iter().find(|t| t.name == name).or_else(|| {
+            let mut hits = self
+                .tables
+                .iter()
+                .filter(|t| same(&t.name) || same(&t.table));
+            match (hits.next(), hits.next()) {
+                (Some(t), None) => Some(t),
+                _ => None,
+            }
+        })
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TableInfo {
+    /// The name used everywhere else: `dbo.Orders`, or `Orders` where there are no schemas.
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: String,
+    pub columns: Vec<ColumnInfo>,
+    /// From the database's own statistics, not from counting. None: not known.
+    pub rows: Option<u64>,
+    /// `rows` is a real count.
+    pub counted: bool,
+    /// Size on disk, where known.
+    pub bytes: Option<u64>,
+    pub view: bool,
+    /// Columns of each index, first column first. Tells which filters are cheap.
+    pub indexes: Vec<Vec<String>>,
+}
+impl TableInfo {
+    pub fn column(&self, name: &str) -> Option<&ColumnInfo> {
+        self.columns.iter().find(|c| c.name == name).or_else(|| {
+            self.columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+        })
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub kind: Kind,
+    /// As the source declares it: `decimal(18,3)`.
+    pub declared: String,
+    pub primary_key: bool,
+}
+
+/// What to read from one table.
+#[derive(Clone, Debug, Default)]
+pub struct Read {
+    pub table: String,
+    /// Empty: all columns.
+    pub columns: Vec<String>,
+    pub filter: Filter,
+    /// Stop after this many rows (which rows is up to the database unless `newest_by` is set).
+    pub limit: Option<usize>,
+    /// Newest first by this column; only sensible on an indexed column of a big table.
+    pub newest_by: Option<String>,
+}
+impl Read {
+    pub fn all(table: impl Into<String>) -> Read {
+        Read {
+            table: table.into(),
+            ..Read::default()
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    /// Days, both included; the time of day does not matter.
+    Days {
+        column: String,
+        from: NaiveDate,
+        to: NaiveDate,
+    },
+    /// From..=to on a number or text column.
+    Range {
+        column: String,
+        from: Value,
+        to: Value,
+    },
+    /// One of these values.
+    In {
+        column: String,
+        values: Vec<Value>,
+    },
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+}
+
+/// Rows that came back.
+#[derive(Clone, Debug, Default)]
+pub struct Rows {
+    /// Named after the table for a read, empty for a SELECT.
+    pub table: Table,
+    /// Set when a cap cut the answer: which one.
+    pub cut: Option<&'static str>,
+    pub seconds: f64,
+    pub bytes: usize,
+}
+
+/// Whether the login could change data. Reading works either way; a login that cannot write is safer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Access {
+    ReadOnly,
+    CanWrite,
+    Unknown,
+}
+
+pub trait Source: Send {
+    fn dialect(&self) -> Dialect;
+    /// For people: `SQL Server 2017 on SRV1, database Shop`. No password in it.
+    fn describe(&self) -> String;
+    /// Tables, columns, keys, sizes. Cheap: from the system views, nothing is counted.
+    fn catalog(&mut self) -> Result<Catalog>;
+    fn read(&mut self, what: &Read) -> Result<Rows>;
+    /// Run one finished SELECT for these dates (both included).
+    fn select(&mut self, sql: &str, from: NaiveDate, to: NaiveDate) -> Result<Rows>;
+    fn limits(&mut self) -> &mut Limits;
+    fn access(&mut self) -> Result<Access> {
+        Ok(Access::Unknown)
+    }
+    /// Everything, up to `limits` per table. For small databases; use `plan::plan_copy` for real ones.
+    fn load_all(&mut self, limits: &Limits) -> Result<Database> {
+        let before = *self.limits();
+        *self.limits() = *limits;
+        let cat = self.catalog()?;
+        let mut db = Database {
+            tables: Vec::with_capacity(cat.tables.len()),
+            declared_links: cat.links.clone(),
+        };
+        for t in cat.tables.iter().filter(|t| !t.view) {
+            match self.read(&Read::all(&t.name)) {
+                Ok(r) => db.tables.push(r.table),
+                Err(e) => {
+                    *self.limits() = before;
+                    return Err(e);
+                }
+            }
+        }
+        *self.limits() = before;
+        Ok(db)
+    }
+}
+
+/// Open anything: a SQLite file, a CSV or XLSX file, or a folder of them.
+pub fn open(place: &str) -> Result<Box<dyn Source>> {
+    let place = place.trim();
+    let path = Path::new(place);
+    if path.is_dir() {
+        return Ok(Box::new(folder::open(path)?));
+    }
+    if path.is_file() {
+        let mut head = [0u8; 16];
+        let n = std::fs::File::open(path)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .map_err(|e| Error::Open(format!("{}: {}", path.display(), e.kind())))?;
+        if n == 0 || head.starts_with(b"SQLite format 3") {
+            return Ok(Box::new(sqlite::open(path)?));
+        }
+        return Ok(Box::new(folder::open(path)?));
+    }
+    Err(Error::Open(format!(
+        "{place} is not a file, a folder or a database address"
+    )))
+}
+
+/// Shorthand for tests and tools: open and load everything.
+pub fn load(place: &str) -> Result<Database> {
+    open(place)?.load_all(&Limits::default())
+}
