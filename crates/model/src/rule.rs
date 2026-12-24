@@ -1,5 +1,6 @@
 //! The rule language: small enough to search, to say in English, and to turn into one SELECT.
 use crate::Value;
+use chrono::{NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 /// Which rows a report has.
@@ -107,6 +108,50 @@ pub enum AggFunc {
     /// Distinct values joined with ", ".
     JoinText,
 }
+/// What `Func::TimeText` can write, spelled exactly so. HH counts to 23; with AM the hour goes from
+/// 12 (midnight, noon) to 11, `hh` with a zero in front and `h` without.
+pub const TIME_FORMS: [&str; 6] = [
+    "HH:MM",
+    "HH:MM:SS",
+    "hh:MM AM",
+    "hh:MM:SS AM",
+    "h:MM AM",
+    "h:MM:SS AM",
+];
+/// How `Func::TimeText` writes: 12-hour clock, a zero before one digit of the hour, seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    pub noon: bool,
+    pub padded: bool,
+    pub seconds: bool,
+}
+impl Clock {
+    /// One of `TIME_FORMS`, spelled exactly so.
+    pub fn of(form: &str) -> Option<Clock> {
+        TIME_FORMS.contains(&form).then(|| Clock {
+            noon: form.ends_with("AM"),
+            padded: !form.starts_with("h:"),
+            seconds: form.contains("SS"),
+        })
+    }
+    pub fn write(self, t: NaiveDateTime) -> String {
+        let (pm, hour) = t.hour12();
+        let h = if self.noon { hour } else { t.hour() };
+        let mut s = if self.padded {
+            format!("{h:02}")
+        } else {
+            h.to_string()
+        };
+        s += &format!(":{:02}", t.minute());
+        if self.seconds {
+            s += &format!(":{:02}", t.second());
+        }
+        if self.noon {
+            s += if pm { " PM" } else { " AM" };
+        }
+        s
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Func {
     // numbers
@@ -147,6 +192,9 @@ pub enum Func {
     Day,
     /// "Jan"
     MonthName,
+    /// The time of day of a moment: (x, how it is written), cut to the minute or second, never rounded.
+    /// Written as one of `TIME_FORMS`. A day without a time has none, and is refused.
+    TimeText,
     // blanks
     /// First that is not blank.
     Coalesce,

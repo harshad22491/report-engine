@@ -172,6 +172,10 @@ impl<'r> Names<'r> {
             Func::Month => format!("the month number of {}", x(0)),
             Func::Day => format!("the day of the month of {}", x(0)),
             Func::MonthName => format!("the month name of {}", x(0)),
+            Func::TimeText => match args.get(1) {
+                Some(Expr::Const(Value::Text(form))) => format!("the time ({form}) of {}", x(0)),
+                _ => format!("the time of {}", x(0)),
+            },
             Func::Coalesce => a.join(", or if that is blank "),
             Func::NullIf => format!("{}, but blank when it is {}", x(0), x(1)),
         }

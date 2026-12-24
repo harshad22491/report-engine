@@ -31,6 +31,7 @@ const FUNCS: &[(Func, &str, usize, usize)] = &[
     (Func::Month, "month", 1, 1),
     (Func::Day, "day", 1, 1),
     (Func::MonthName, "month_name", 1, 1),
+    (Func::TimeText, "time_text", 2, 2),
     (Func::Coalesce, "coalesce", 1, 99),
     (Func::NullIf, "null_if", 2, 2),
 ];

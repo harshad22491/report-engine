@@ -393,6 +393,7 @@ impl<'r> Names<'r> {
                 format!("{} written together", list(&parts, "and"))
             }
             Func::Year => format!("the year of {}", x(0)),
+            Func::TimeText => format!("the time of {}", x(0)),
             Func::Month | Func::MonthName => format!("the month of {}", x(0)),
             Func::Day => format!("the day of the month of {}", x(0)),
             Func::DaysBetween => format!("the days from {} to {}", x(1), x(0)),

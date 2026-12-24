@@ -1120,6 +1120,18 @@ fn call<'a>(f: Func, args: Vec<Vector<'a>>, n: usize, ty: Ty) -> Vector<'a> {
                 })
                 .collect())
         }
+        Func::TimeText => {
+            let (Some(Time(t)), Some(Text(form))) = (a.next(), a.next()) else {
+                unreachable!("a moment and a form")
+            };
+            // The form is the same for every row.
+            let form = form.first().and_then(|f| Clock::of(f.as_deref()?));
+            Text(
+                t.into_iter()
+                    .map(|t| Some(Cow::Owned(form?.write(no_time(t)?))))
+                    .collect(),
+            )
+        }
         Func::Coalesce => {
             let mut out = a.next().unwrap_or_else(|| Vector::blanks(ty, n));
             for v in a {

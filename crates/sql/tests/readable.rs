@@ -228,6 +228,87 @@ fn the_last_day_is_whole_however_days_are_stored() {
     );
 }
 #[test]
+fn a_time_of_day_in_every_form() {
+    let at = |h, m, s| {
+        let d = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        d.and_hms_milli_opt(h, m, s, 999).unwrap()
+    };
+    let write = |t| TIME_FORMS.map(|f| eval::semantics::Clock::of(f).unwrap().write(t));
+    let said = [
+        (
+            at(0, 0, 0),
+            [
+                "00:00",
+                "00:00:00",
+                "12:00 AM",
+                "12:00:00 AM",
+                "12:00 AM",
+                "12:00:00 AM",
+            ],
+        ),
+        (
+            at(9, 5, 59),
+            [
+                "09:05",
+                "09:05:59",
+                "09:05 AM",
+                "09:05:59 AM",
+                "9:05 AM",
+                "9:05:59 AM",
+            ],
+        ),
+        (
+            at(12, 0, 0),
+            [
+                "12:00",
+                "12:00:00",
+                "12:00 PM",
+                "12:00:00 PM",
+                "12:00 PM",
+                "12:00:00 PM",
+            ],
+        ),
+        (
+            at(23, 59, 59),
+            [
+                "23:59",
+                "23:59:59",
+                "11:59 PM",
+                "11:59:59 PM",
+                "11:59 PM",
+                "11:59:59 PM",
+            ],
+        ),
+    ];
+    for (t, forms) in said {
+        assert_eq!(write(t), forms);
+    }
+    let db = database();
+    let time = |of: Expr, form: &str| {
+        let e = call(Func::TimeText, vec![of, Expr::Const(Value::text(form))]);
+        select(
+            &db,
+            &rule(),
+            &[("AT".to_string(), e)],
+            Dialect::SqlServer,
+            &Opts::default(),
+        )
+    };
+    assert!(time(col("row", "SentOn"), "HH:MM").is_ok());
+    // A form nobody knows, and a day or a text, whose time would be made up.
+    assert!(time(col("row", "SentOn"), "hh:mm").is_err());
+    assert!(time(Expr::ReportDate, "HH:MM").is_err());
+    assert!(time(col("row", "Status"), "HH:MM").is_err());
+    let e = call(
+        Func::TimeText,
+        vec![col("row", "SentOn"), Expr::Const(Value::text("HH:MM"))],
+    );
+    assert_eq!(
+        explain(&rule(), &e),
+        "The time (HH:MM) of SentOn of Dispatch."
+    );
+}
+#[test]
 fn a_name_or_a_text_cannot_leave_its_quotes() {
     let db = database();
     let mut r = rule();

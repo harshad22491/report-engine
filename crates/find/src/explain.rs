@@ -65,6 +65,7 @@ pub fn expr(e: &Expr, joins: &[Join]) -> String {
                 Func::Year => format!("the year of {}", a[0]),
                 Func::Month => format!("the month of {}", a[0]),
                 Func::Day => format!("the day number of {}", a[0]),
+                Func::TimeText => format!("the time of {}", a[0]),
                 Func::MonthName => format!("the month name of {}", a[0]),
                 Func::Coalesce => {
                     format!("{}, or {} when that is empty", a[0], a[1..].join(", or "))

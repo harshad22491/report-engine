@@ -3,7 +3,7 @@
 use eval::frame::{Frame, Vector};
 use eval::typed::*;
 use eval::{
-    semantics::{blank, Ty},
+    semantics::{blank, rtrim, Ty},
     Ctx,
 };
 use model::{Func, Op, Value};
@@ -229,16 +229,18 @@ impl Simple<'_, '_> {
                 }
                 match args.len() {
                     0 => Some(null()),
-                    1 if matches!(args[0].node, Node::Col { .. } | Node::Key(_)) => {
-                        Some(args[0].node.clone())
-                    }
-                    1 => {
-                        args.push(TExpr {
-                            ty: e.ty,
-                            node: null(),
-                        });
-                        None
-                    }
+                    1 => match &args[0].node {
+                        // COALESCE takes the spaces at the end away.
+                        Node::Const(Value::Text(t)) => Some(Node::Const(Value::text(rtrim(t)))),
+                        n @ (Node::Col { .. } | Node::Key(_) | Node::Const(_)) => Some(n.clone()),
+                        _ => {
+                            args.push(TExpr {
+                                ty: e.ty,
+                                node: null(),
+                            });
+                            None
+                        }
+                    },
                     _ => None,
                 }
             }

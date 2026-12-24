@@ -1,6 +1,6 @@
 //! A rule with every name looked up and every type decided. `eval` runs this tree and `sql` writes it,
 //! so both read a rule the same way.
-use crate::semantics::{blank, cast, Ty};
+use crate::semantics::{blank, cast, Clock, Ty};
 use model::{AggFunc, Database, Expr, Func, Join, Op, Over, Pred, RowRule, Value, Window};
 use std::collections::HashSet;
 
@@ -566,6 +566,24 @@ impl<'p> Scope<'p> {
             }
             MonthName => {
                 at(&mut a, 0, Ty::Date)?;
+                Ty::Text
+            }
+            TimeText => {
+                // Texts and days are read to the day only: 00:00 would be made up.
+                if !matches!(a[0].ty, Ty::DateTime | Ty::Null) {
+                    return Err("only a moment has a time of day".into());
+                }
+                let form = a[1].constant().and_then(|v| match v {
+                    Value::Text(t) => Clock::of(t),
+                    _ => None,
+                });
+                if form.is_none() {
+                    return Err(format!(
+                        "a time is written as one of {}",
+                        model::TIME_FORMS.join(", ")
+                    ));
+                }
+                at(&mut a, 0, Ty::DateTime)?;
                 Ty::Text
             }
             Coalesce => {

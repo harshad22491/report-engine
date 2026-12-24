@@ -123,7 +123,11 @@ fn random_value(r: &mut Rng, c: &Column) -> Value {
         Kind::Date => Value::Date(random_day(r)),
         Kind::DateTime => Value::DateTime(
             random_day(r)
-                .and_hms_opt(*r.pick(&[0, 0, 0, 9, 23]), *r.pick(&[0, 30, 59]), 0)
+                .and_hms_opt(
+                    *r.pick(&[0, 0, 0, 9, 11, 12, 12, 13, 23]),
+                    *r.pick(&[0, 0, 30, 59]),
+                    *r.pick(&[0, 0, 0, 7, 59]),
+                )
                 .unwrap(),
         ),
     }
@@ -280,6 +284,37 @@ impl Gen<'_> {
             column: self.r.pick(&cols).name.clone(),
         })
     }
+    /// Something with a time of day; now and then a mere day, which rules are refused for.
+    fn moment(&mut self, s: &Scope, d: usize) -> Expr {
+        let made = |alias: &str| Expr::Col {
+            alias: alias.into(),
+            column: "made".into(),
+        };
+        let constant = |r: &mut Rng| {
+            let h = *r.pick(&[0, 1, 11, 12, 13, 23]);
+            let (m, sec) = (*r.pick(&[0, 5, 59]), *r.pick(&[0, 9, 59]));
+            let t = random_day(r).and_hms_opt(h, m, sec).unwrap();
+            Expr::Const(Value::DateTime(t))
+        };
+        if s.aliases.is_empty() {
+            return constant(&mut self.r);
+        }
+        let x = made(&self.r.pick(&s.aliases).0);
+        match self.r.below(12) {
+            0 => constant(&mut self.r),
+            1 => Expr::Const(Value::Null),
+            2 => self.expr(s, Want::Date, d),
+            3 | 4 => {
+                let n = self.leaf(s, Want::Num);
+                call(Func::AddDays, vec![x, n])
+            }
+            5 | 6 => {
+                let other = constant(&mut self.r);
+                call(Func::Coalesce, vec![x, other])
+            }
+            _ => x,
+        }
+    }
     fn constant(&mut self, want: Want) -> Value {
         if self.r.one_in(25) {
             return Value::Null;
@@ -393,7 +428,12 @@ impl Gen<'_> {
                     vec![self.expr(s, Want::Date, d), self.expr(s, Want::Date, d)],
                 ),
             },
-            Want::Text => match self.r.below(13) {
+            Want::Text => match self.r.below(14) {
+                13 => {
+                    let form = *self.r.pick(&TIME_FORMS);
+                    let x = self.moment(s, d);
+                    call(Func::TimeText, vec![x, Expr::Const(Value::text(form))])
+                }
                 0 => call(Func::Trim, vec![self.expr(s, w, d)]),
                 1 => call(Func::Upper, vec![self.expr(s, w, d)]),
                 2 => call(Func::Lower, vec![self.expr(s, w, d)]),

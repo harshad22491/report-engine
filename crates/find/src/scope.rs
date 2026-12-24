@@ -1095,6 +1095,10 @@ pub fn apply(f: Func, a: &[Value]) -> Value {
         Func::Year => day(0).map_or(Value::Null, |d| Value::Int(d.year() as i64)),
         Func::Month => day(0).map_or(Value::Null, |d| Value::Int(d.month() as i64)),
         Func::Day => day(0).map_or(Value::Null, |d| Value::Int(d.day() as i64)),
+        Func::TimeText => match (&a[0], raw(a, 1).and_then(|f| Clock::of(&f))) {
+            (Value::DateTime(t), Some(form)) => Value::text(form.write(*t)),
+            _ => Value::Null,
+        },
         Func::MonthName => day(0).map_or(Value::Null, |d| Value::text(MONTHS[d.month0() as usize])),
         Func::Coalesce => a
             .iter()

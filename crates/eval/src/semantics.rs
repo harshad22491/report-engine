@@ -20,6 +20,7 @@
 //! * **Folds** skip blanks: Sum, Min, Max, Avg over nothing give blank, Count gives 0. First and Last
 //!   take the first and last row, blank or not. `Count` of a constant counts rows.
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+pub use model::Clock;
 use model::{Kind, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -192,7 +193,7 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
     let (y, m, d) = if b.len() == 8 {
         (n(0..4)?, n(4..6)?, n(6..8)?)
     } else if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
-        if b.len() > 10 && b[10] != b' ' && b[10] != b'T' {
+        if b.len() > 10 && !matches!(b[10], b' ' | b'T' | b't') {
             return None;
         }
         (n(0..4)?, n(5..7)?, n(8..10)?)

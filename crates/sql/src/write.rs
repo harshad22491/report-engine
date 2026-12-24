@@ -3,7 +3,7 @@ use crate::dialect::Dialect::{self, *};
 use crate::dialect::LONG;
 use crate::{Opts, Query};
 use chrono::{NaiveDate, Weekday};
-use eval::semantics::{blank, fold, num_key, parse_date, Ty};
+use eval::semantics::{blank, fold, num_key, parse_date, Clock, Ty};
 use eval::typed::{Node, TExpr, TJoin, TOver, TPred, TRule};
 use eval::Ctx;
 use model::{AggFunc, Func, Kind, Op, Value, Window};
@@ -238,7 +238,7 @@ impl<'c, 'a> Writer<'c, 'a> {
             Node::Outer(x) => self.empties(x, fr.parent.expect("a frame around")),
             Node::Cast(_) | Node::Key(_) => false,
             Node::Call { f, args } => match f {
-                Func::PadLeft | Func::Coalesce | Func::MonthName => false,
+                Func::PadLeft | Func::Coalesce | Func::MonthName | Func::TimeText => false,
                 // A column is written with its empty texts taken out.
                 Func::Upper | Func::Lower => {
                     !matches!(args[0].node, Node::Col { .. }) && self.empties(&args[0], fr)
@@ -266,7 +266,9 @@ impl<'c, 'a> Writer<'c, 'a> {
             Node::Col { slot, col } => self.facts(fr.slots[*slot].0, *col).tail,
             Node::Outer(x) => self.tail(x, fr.parent.expect("a frame around")),
             Node::Call { f, args } => match f {
-                Func::Trim | Func::PadLeft | Func::Coalesce | Func::MonthName => false,
+                Func::Trim | Func::PadLeft | Func::Coalesce | Func::MonthName | Func::TimeText => {
+                    false
+                }
                 Func::Concat => true,
                 Func::Upper | Func::Lower | Func::Right | Func::After => match &args[0].node {
                     Node::Col { .. } => false,
@@ -1065,6 +1067,18 @@ impl<'c, 'a> Writer<'c, 'a> {
                     m.s
                 ))
             }
+            Func::TimeText => {
+                let form = match args[1].constant() {
+                    Some(Value::Text(t)) => Clock::of(t),
+                    _ => None,
+                };
+                let x = self.moment(&args[0], fr)?;
+                if nothing(&x) {
+                    return Ok(S::atom(d.null(Ty::Text)));
+                }
+                let form = form.ok_or("a time is written in a fixed form")?;
+                d.once(&x, x.s.len() > LONG, |x| d.time_text(x, form))
+            }
             Func::Coalesce => {
                 let parts = args
                     .iter()
@@ -1736,7 +1750,10 @@ impl<'c, 'a> Writer<'c, 'a> {
                             "MySQL 5.7 cannot join texts that are not of the folded table".into(),
                         );
                     }
-                    if value.s.contains("(SELECT ") && value.s.contains("`input`.") {
+                    let outer = ["`input`.", "`groups`."]
+                        .iter()
+                        .any(|o| value.s.contains(o));
+                    if value.s.contains("(SELECT ") && outer {
                         return Err("MySQL 5.7 cannot fold a value that is looked up".into());
                     }
                     if ordered {
@@ -1795,7 +1812,7 @@ impl<'c, 'a> Writer<'c, 'a> {
                             own |= matches!(child.slots.get(*slot), Some((_, Slot::Table(..))));
                         }
                     });
-                    if !own || value.s.contains("`input`.") {
+                    if !own || value.s.contains("`input`.") || value.s.contains("`groups`.") {
                         return Err("MySQL 5.7 cannot fold a value that is looked up".into());
                     }
                 }

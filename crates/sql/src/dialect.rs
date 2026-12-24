@@ -1,7 +1,7 @@
 //! What differs between the databases: names, literals, dates, conversions.
 use crate::write::{Num, S};
 use chrono::{NaiveDate, NaiveDateTime};
-use eval::semantics::Ty;
+use eval::semantics::{Clock, Ty};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialect {
@@ -317,6 +317,69 @@ impl Dialect {
             Sqlite => format!("date({})", x.s),
         })
     }
+    /// The time of day of a moment, cut and not rounded.
+    pub fn time_text(self, x: &S, form: Clock) -> S {
+        let Clock {
+            noon,
+            padded,
+            seconds,
+        } = form;
+        S::atom(match self {
+            Postgres => {
+                let h = match (noon, padded) {
+                    (false, _) => "HH24",
+                    (_, true) => "HH12",
+                    _ => "FMHH12",
+                };
+                let s = if seconds { ":SS" } else { "" };
+                let am = if noon { " AM" } else { "" };
+                format!("TO_CHAR({}, '{h}:MI{s}{am}')", x.s)
+            }
+            MySql8 | MySql57 => {
+                let h = match (noon, padded) {
+                    (false, _) => "%H",
+                    (_, true) => "%h",
+                    _ => "%l",
+                };
+                let s = if seconds { ":%s" } else { "" };
+                let am = if noon { " %p" } else { "" };
+                format!("DATE_FORMAT({}, '{h}:%i{s}{am}')", x.s)
+            }
+            _ => {
+                // The 24-hour text, whose first two characters are the hour.
+                let (all, hour, rest, join) = if self == SqlServer {
+                    let n = if seconds { 8 } else { 5 };
+                    (
+                        format!("CONVERT(varchar({n}), {}, 108)", x.s),
+                        format!("DATEPART(hour, {})", x.s),
+                        format!("SUBSTRING(CONVERT(varchar(8), {}, 108), 3, {})", x.s, n - 2),
+                        "+",
+                    )
+                } else {
+                    let s = if seconds { ":%S" } else { "" };
+                    (
+                        format!("strftime('%H:%M{s}', {})", x.s),
+                        format!("CAST(strftime('%H', {}) AS INTEGER)", x.s),
+                        format!("strftime(':%M{s}', {})", x.s),
+                        "||",
+                    )
+                };
+                if !noon {
+                    return S::atom(all);
+                }
+                let twelve = format!("({hour} + 11) % 12 + 1");
+                let h = match (self, padded) {
+                    (SqlServer, true) => format!("RIGHT('0' + CAST({twelve} AS varchar(2)), 2)"),
+                    (SqlServer, false) => format!("CAST({twelve} AS varchar(2))"),
+                    (_, true) => format!("SUBSTR('0' || ({twelve}), -2)"),
+                    _ => format!("({twelve})"),
+                };
+                format!(
+                    "({h} {join} {rest} {join} CASE WHEN {hour} < 12 THEN ' AM' ELSE ' PM' END)"
+                )
+            }
+        })
+    }
     /// A day as the text 20260601.
     pub fn day_digits(self, x: &S) -> S {
         S::atom(match self {
@@ -395,10 +458,10 @@ impl Dialect {
         if forms[0] {
             let exact = like(&[(4, '-'), (2, '-'), (2, '$')]);
             let more = match self {
-                SqlServer => format!("{t} LIKE '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T]%'"),
-                Sqlite => format!("{t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T]*'"),
-                Postgres => format!("{t} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ T]'"),
-                _ => format!("{t} REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ T]'"),
+                SqlServer => format!("{t} LIKE '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ Tt]%'"),
+                Sqlite => format!("{t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ Tt]*'"),
+                Postgres => format!("{t} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ Tt]'"),
+                _ => format!("{t} REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ Tt]'"),
             };
             arms.push((
                 format!("{exact} OR {more}"),
