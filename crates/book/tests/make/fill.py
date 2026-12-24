@@ -17,10 +17,12 @@ import re
 import subprocess
 import sys
 import warnings
+import zipfile
 
 import openpyxl
 
 from score import val
+from sound import problems
 
 warnings.simplefilter("ignore")
 folder, programs, out = sys.argv[1:4]
@@ -171,6 +173,27 @@ def sums(path):
     return got
 
 
+def kept(a, b, changed):
+    """Typed cells: the same everywhere on other sheets, and none lost on the sheet that was filled."""
+    a, b = openpyxl.load_workbook(a), openpyxl.load_workbook(b)
+    typed = lambda ws: {c.coordinate: c.value for r in ws.iter_rows() for c in r if c.value is not None and c.data_type != "f"}
+    for ws in a.worksheets:
+        if ws.title not in b.sheetnames:
+            return f"sheet {ws.title} is gone"
+        x, y = typed(ws), typed(b[ws.title])
+        if ws.title not in changed:
+            if x != y:
+                return f"{ws.title} changed: {[(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3]}"
+        else:
+            left = collections.Counter(map(str, x.values())) - collections.Counter(map(str, y.values()))
+            if left:
+                return f"lost on {ws.title}: {list(left.items())[:3]}"
+        widths = lambda w: {k: d.width for k, d in w.column_dimensions.items()}
+        if ws.title not in changed and widths(ws) != widths(b[ws.title]):
+            return f"widths of {ws.title} changed"
+    return None
+
+
 def place(at):
     s, a = at.rsplit("!", 1)
     m = re.match(r"([A-Z]+)(\d+)", a)
@@ -189,6 +212,12 @@ def check(path, old, name, new, n):
     if r.returncode:
         return "refused: " + (r.stdout + r.stderr)[-300:].strip(), None
     try:
+        wrong = problems(to)
+        if wrong:
+            return f"damaged: {wrong[:3]}", None
+        z = zipfile.ZipFile(to)
+        if any(b"#REF!" in z.read(n) for n in z.namelist()):
+            return "a formula lost its cells (#REF!)", None
         openpyxl.load_workbook(to)
     except Exception as e:
         return f"openpyxl: {e!r}", None
@@ -247,6 +276,10 @@ def check(path, old, name, new, n):
             k = at.index(f["heading"])
             if not all(g["rows"][r]["cells"][k]["formula"] for r in placed):
                 return f"no formula in {f['heading']} of a new row", to
+    changed = {place(c["at"])[0] for i in placed for c in g["rows"][i]["cells"] if c["at"]}
+    why = kept(path, to, changed)
+    if why:
+        return why, to
     # totals
     by = collections.defaultdict(list)
     for i in placed:
@@ -289,8 +322,23 @@ for f in glob.glob(f"{calc}/*.xlsx"):
     os.remove(f)
 
 
+def bare(path, to):
+    """A copy without stored results, so that LibreOffice has to work out every formula."""
+    a = zipfile.ZipFile(path)
+    with zipfile.ZipFile(to, "w", zipfile.ZIP_DEFLATED) as b:
+        for n in a.namelist():
+            d = a.read(n)
+            if n.startswith("xl/worksheets/sheet"):
+                d = re.sub(rb"(</f>|<f[^>]*/>)<v>[^<]*</v>", rb"\1", d)
+                d = re.sub(rb"(<c [^>]*?) t=\"(str|e|b)\"([^>]*><f)", rb"\1\3", d)
+            b.writestr(n, d)
+    return to
+
+
 def convert(paths, to):
     os.makedirs(to, exist_ok=True)
+    os.makedirs(to + "/in", exist_ok=True)
+    paths = [bare(p, f"{to}/in/{os.path.basename(p)}") for p in paths]
     for k in range(0, len(paths), 40):
         subprocess.run(["soffice", f"-env:UserInstallation=file://{os.path.abspath(out)}/profile", "--headless", "--convert-to", "xlsx:Calc MS Excel 2007 XML", "--outdir", to] + paths[k:k + 40], capture_output=True)
 

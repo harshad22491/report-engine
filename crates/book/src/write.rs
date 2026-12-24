@@ -1970,9 +1970,15 @@ impl Job<'_> {
             }
         }
         // the layout of the new sheet
-        let wider =
-            |run: &Vec<(u32, u32)>| (want.len() as i64 - run.len() as i64) * run[0].1 as i64;
-        let before = |c: u32| -> i64 { runs.iter().filter(|r| r[0].0 < c).map(wider).sum() };
+        let before = |c: u32| -> i64 {
+            let one = |run: &Vec<(u32, u32)>| -> i64 {
+                let gone = run.iter().skip(want.len()).filter(|r| r.0 < c).count() as i64;
+                let more = want.len().saturating_sub(run.len()) as i64;
+                let more = if run[run.len() - 1].0 < c { more } else { 0 };
+                run[0].1 as i64 * (more - gone)
+            };
+            runs.iter().map(one).sum()
+        };
         let days: Vec<u32> = runs.iter().flatten().flat_map(|r| r.0..r.0 + r.1).collect();
         let t = &mut flat.table;
         let mut cols: Vec<Option<crate::detect::Col>> = t
@@ -2008,7 +2014,10 @@ impl Job<'_> {
                 let Some(run) = runs.iter().find(|r| old >= r[0].0 && old < r[0].0 + r[0].1) else {
                     continue;
                 };
-                let c = old as i64 + before(run[0].0) + k as i64 * run[0].1 as i64;
+                // the days there were stay where they are; more follow the last one
+                let near = k.min(run.len() - 1);
+                let on = (k - near) as i64 * run[0].1 as i64;
+                let c = run[near].0 as i64 + before(run[0].0) + (old - run[0].0) as i64 + on;
                 b.cols[m] = Some(kept.len());
                 kept.push(crate::detect::Col {
                     c: c as u32,
