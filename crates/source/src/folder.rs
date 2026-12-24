@@ -28,6 +28,7 @@ pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
         files.push(path.to_path_buf());
     }
     let mut raws = Vec::new();
+    let mut tally = crate::tally::Tally::default();
     for f in &files {
         let stem = f.file_stem().unwrap_or_default().to_string_lossy();
         let stem = stem.trim();
@@ -39,10 +40,19 @@ pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
         let one = match ext.as_str() {
             "csv" | "tsv" | "txt" | "tab" => vec![text_file(f, stem)?],
             "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => workbook(f, stem)?,
+            "xml" => {
+                let text = decode(&std::fs::read(f).map_err(|e| shut(f, e))?);
+                let head: String = text.chars().take(4000).collect();
+                if crate::tally::looks_like(&head) {
+                    tally.take(&text)?;
+                }
+                vec![]
+            }
             _ => vec![],
         };
         raws.extend(one.into_iter().filter(|r| !r.columns.is_empty()));
     }
+    raws.extend(tally.done());
     if raws.is_empty() {
         return Err(Error::Open(format!(
             "no CSV or Excel tables in {}",

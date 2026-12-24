@@ -26,6 +26,7 @@ pub mod plan;
 mod postgres;
 mod reader;
 mod sqlite;
+mod tally;
 #[cfg(any(feature = "mssql", feature = "odbc"))]
 mod tsql;
 
@@ -279,6 +280,7 @@ pub trait Source: Send {
 /// Open a database server by its parts.
 pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
     match a.scheme.as_str() {
+        "tally" => Ok(Box::new(tally::open_port(a)?)),
         #[cfg(feature = "odbc")]
         "mssql" if a.options.contains_key("driver") => Ok(Box::new(odbc::open(a)?)),
         #[cfg(feature = "mssql")]
@@ -300,9 +302,10 @@ pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
     }
 }
 
-/// Open anything: a SQLite file, a CSV or XLSX file, a folder of them, or an address:
+/// Open anything: a SQLite file, a CSV or XLSX file, a Tally XML export, a folder of them, or
+/// an address:
 /// `mssql://user:password@SERVER\\INSTANCE/Database?trust=yes`, `postgres://...`, `mysql://...`,
-/// `odbc:Driver={...};Server=...`.
+/// `tally://localhost:9000/Company`, `odbc:Driver={...};Server=...`.
 pub fn open(place: &str) -> Result<Box<dyn Source>> {
     let place = place.trim();
     #[cfg(feature = "odbc")]
@@ -323,6 +326,11 @@ pub fn open(place: &str) -> Result<Box<dyn Source>> {
             .map_err(|e| Error::Open(format!("{}: {}", path.display(), e.kind())))?;
         if n == 0 || head.starts_with(b"SQLite format 3") {
             return Ok(Box::new(sqlite::open(path)?));
+        }
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+            let b = std::fs::read(path)
+                .map_err(|e| Error::Open(format!("{}: {}", path.display(), e.kind())))?;
+            return Ok(Box::new(tally::open(path, &folder::decode(&b))?));
         }
         return Ok(Box::new(folder::open(path)?));
     }
