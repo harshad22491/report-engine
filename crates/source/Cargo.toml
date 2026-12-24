@@ -29,3 +29,6 @@ mssql = ["dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:futures-util"]
 
 [dev-dependencies]
 serde_json.workspace = true
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "chrono", "native-tls"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }

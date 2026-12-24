@@ -43,7 +43,7 @@ const COLUMNS: &str = "SELECT c.object_id AS id, c.name AS col, COALESCE(b.name,
     CAST(c.max_length AS int) AS len, CAST(c.precision AS int) AS prec, CAST(c.scale AS int) AS scl, \
     CASE WHEN k.column_id IS NULL THEN 0 ELSE 1 END AS pk \
     FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
-    JOIN sys.types t ON t.user_type_id = c.user_type_id \
+    LEFT JOIN sys.types t ON t.user_type_id = c.user_type_id \
     LEFT JOIN sys.types b ON b.user_type_id = c.system_type_id \
     LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.index_columns ic JOIN sys.indexes i \
       ON i.object_id = ic.object_id AND i.index_id = ic.index_id AND i.is_primary_key = 1) k \
