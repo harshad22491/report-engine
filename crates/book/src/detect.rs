@@ -321,7 +321,7 @@ fn spans(g: &Grid, r: u32) -> Vec<(u32, u32)> {
     let mut count: HashMap<u32, usize> = HashMap::new();
     for r in &next {
         for x in &g.sheet.rows[g.sheet.index[r]].cells {
-            if !x.value.is_blank() {
+            if !x.value.is_blank() || x.formula.is_some() {
                 *count.entry(x.c).or_default() += 1;
             }
         }

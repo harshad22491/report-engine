@@ -134,6 +134,29 @@ pub(crate) fn families(books: &[Book]) -> Vec<Family> {
     for (bi, book) in books.iter().enumerate() {
         flats.extend(flatten(book, bi, book_periods[bi].as_ref().map(|x| &x.1)));
     }
+    // a sheet without a figure so far does not say what its days hold; its neighbours do
+    for i in 0..flats.len() {
+        let bare = |f: &Flat| f.cross.as_ref().is_some_and(|c| c.measures == ["Value"]);
+        if !bare(&flats[i])
+            || flats[i]
+                .rows
+                .iter()
+                .any(|r| r.last().is_some_and(|x| !x.value.is_blank()))
+        {
+            continue;
+        }
+        let text = flats.iter().any(|f| {
+            f.rest == flats[i].rest && f.cross.as_ref().is_some_and(|c| c.measures == ["Status"])
+        });
+        if text {
+            if let Some(c) = &mut flats[i].cross {
+                c.measures = vec!["Status".into()];
+            }
+            if let Some(h) = flats[i].fields.iter_mut().rfind(|h| h.name == "Value") {
+                h.name = "Status".into();
+            }
+        }
+    }
     // files that differ only by their period hold the same lists
     let book_key: Vec<String> = (0..books.len())
         .map(|i| match &book_periods[i] {

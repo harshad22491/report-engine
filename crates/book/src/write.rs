@@ -102,6 +102,7 @@ fn step<'r>(
         book: &books[0],
         options,
         samples: BTreeMap::new(),
+        forms: vec![],
     };
 
     // which list the first record belongs to; all records of that list go with it
@@ -184,6 +185,7 @@ fn step<'r>(
     match to {
         Some(i) => {
             job.samples = samples(&books[0], &places, i);
+            job.forms = measure_forms(&books[0], &places, i);
             if places[i].flat.cross.is_none() {
                 if let Some(k) = label_field(&places, region, i) {
                     // the parts under one label row each; one label at a time
@@ -260,6 +262,52 @@ fn label_field(places: &[Place], region: &Region, i: usize) -> Option<usize> {
     region.fields.iter().position(|f| {
         f.derived && (f.heading.starts_with("Section") || f.heading.starts_with("Date"))
     })
+}
+/// A formula that shows an error while its cells are still blank.
+fn risky(f: &str) -> bool {
+    f.contains('/') && !f.to_ascii_uppercase().contains("IF")
+}
+fn measure_forms(book: &Book, places: &[Place], i: usize) -> Vec<Option<(String, u32, u32)>> {
+    let own = &places[i];
+    let Some(x) = &own.flat.cross else {
+        return vec![];
+    };
+    let order =
+        || std::iter::once(own).chain(places.iter().rev().filter(|p| !std::ptr::eq(*p, own)));
+    (0..x.measures.len())
+        .map(|m| {
+            let k = own
+                .fields
+                .iter()
+                .position(|f| *f == Some(x.entity.len() + 1 + m))?;
+            order().find_map(|p| {
+                let y = p.flat.cross.as_ref()?;
+                let j = p.fields[k]?.checked_sub(y.entity.len() + 1)?;
+                let sheet = &book.sheets[p.flat.sheet];
+                let cells = || {
+                    y.days
+                        .iter()
+                        .filter_map(|b| (*b.cols.get(j)?).map(|c| p.flat.table.cols[c].c))
+                        .flat_map(|c| {
+                            p.flat
+                                .table
+                                .body
+                                .iter()
+                                .filter_map(move |l| sheet.get(l.r, c).map(|x| (l.r, c, x)))
+                        })
+                        .filter(|x| !x.2.value.is_blank() || x.2.formula.is_some())
+                };
+                let (all, with) = (
+                    cells().count(),
+                    cells().filter(|x| x.2.formula.is_some()).count(),
+                );
+                if with * 2 <= all || with == 0 {
+                    return None;
+                }
+                cells().find_map(|(r, c, x)| Some((x.formula.as_ref()?.to_string(), r, c)))
+            })
+        })
+        .collect()
 }
 fn samples(book: &Book, places: &[Place], i: usize) -> BTreeMap<u32, Value> {
     let mut out = BTreeMap::new();
@@ -370,6 +418,8 @@ struct Job<'a> {
     options: &'a Options,
     /// What the same columns hold on the other sheets, for a sheet that is still empty.
     samples: BTreeMap<u32, Value>,
+    /// For each measure of a list with days across: the formula most of its cells hold, and where one stands.
+    forms: Vec<Option<(String, u32, u32)>>,
 }
 impl Job<'_> {
     fn sheet_part(&self, i: usize) -> String {
@@ -967,6 +1017,13 @@ impl Job<'_> {
                 if blank(c) {
                     let keep = column_formula(sheet, &recent, c)
                         .or_else(|| ready(sheet, first, c, t.body.is_empty()));
+                    let day = flat.cross.as_ref().is_some_and(|x| {
+                        x.days
+                            .iter()
+                            .flat_map(|b| b.cols.iter().flatten())
+                            .any(|j| t.cols[*j].c == c)
+                    });
+                    let keep = keep.filter(|f| !day || !risky(&f.0));
                     let x = match keep {
                         Some((f, r0)) => CellX {
                             attrs: style_attr(look),
@@ -1301,10 +1358,27 @@ impl Job<'_> {
                     continue;
                 };
                 let c = flat.table.cols[*col].c;
+                let have = s.cell(row, c).cloned();
+                let form = self.forms.get(m).cloned().flatten();
+                if let (Some((f, r0, c0)), true) =
+                    (form, have.as_ref().is_none_or(|x| x.is_empty()))
+                {
+                    let f = formula::shift(&f, row as i64 - r0 as i64, c as i64 - c0 as i64);
+                    let style = have.as_ref().and_then(|x| x.style()).unwrap_or(0);
+                    s.put(
+                        row,
+                        c,
+                        CellX {
+                            attrs: style_attr(style),
+                            inner: format!("<f>{}</f>", escape(&f)),
+                        },
+                    );
+                    self.cached(&mut s, row, c, &v.value);
+                    continue;
+                }
                 if v.value.is_blank() {
                     continue;
                 }
-                let have = s.cell(row, c).cloned();
                 if have.as_ref().is_some_and(|x| x.has_formula()) {
                     self.cached(&mut s, row, c, &v.value);
                     continue;
@@ -1434,6 +1508,9 @@ impl Job<'_> {
                     };
                     y.inner = format!("<f>{}</f>", escape(&formula::shift(&text, 0, by)));
                     y.attrs = style_attr(x.style().unwrap_or(0));
+                    if *r > head && risky(&text) && flat.table.body.iter().any(|l| l.r == *r) {
+                        y.inner = String::new();
+                    }
                 } else if *r > head || *r < top {
                     y.inner = String::new();
                     y.attrs = style_attr(x.style().unwrap_or(0));
@@ -1704,9 +1781,42 @@ impl Job<'_> {
         for l in &f.table.body {
             for c in x.days.iter().flat_map(|b| b.cols.iter().flatten()) {
                 let c = f.table.cols[*c].c;
-                if s.cell(l.r, c).is_some_and(|x| !x.has_formula()) {
+                let bad = self.book.sheets[f.sheet]
+                    .get(l.r, c)
+                    .and_then(|x| x.formula.as_ref())
+                    .is_some_and(|f| risky(f));
+                if s.cell(l.r, c).is_some_and(|x| !x.has_formula() || bad) {
                     s.clear(l.r, c);
                 }
+            }
+        }
+        // results of the old days are not results of the new ones
+        let after = f.table.head.map_or(0, |h| h.1);
+        let rows: Vec<u32> = s.rows.range(after + 1..).map(|r| *r.0).collect();
+        for r in rows {
+            let with: Vec<(u32, String, u32)> = s.rows[&r]
+                .cells
+                .iter()
+                .filter(|(_, x)| x.inner.contains("<v") || x.inner.contains(":v>"))
+                .filter_map(|(c, x)| {
+                    formula_of(&x.inner).map(|f| {
+                        (
+                            *c,
+                            x.inner[f.at.0..f.at.1].to_string(),
+                            x.style().unwrap_or(0),
+                        )
+                    })
+                })
+                .collect();
+            for (c, inner, style) in with {
+                s.put(
+                    r,
+                    c,
+                    CellX {
+                        attrs: style_attr(style),
+                        inner,
+                    },
+                );
             }
         }
     }
