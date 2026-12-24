@@ -14,6 +14,10 @@ pub(crate) trait Wire: Send {
     fn database(&self) -> Option<String> {
         None
     }
+    /// Every date marker is a `?` with its own value, instead of numbered ones.
+    fn questions(&self) -> bool {
+        self.dialect() == Dialect::MySql
+    }
     fn catalog(&mut self) -> Result<Catalog>;
     /// `dates` holds one value per marker for `?` dialects, and always [from, to] for numbered ones.
     /// `declared`: name, type and key of each column when the caller knows them (a table read).
@@ -116,8 +120,9 @@ impl<W: Wire> Source for Reader<W> {
             return Err(Error::Refused("the first date is after the last".into()));
         }
         let dialect = self.wire.dialect();
-        let c = guard::check(sql, dialect, self.wire.database().as_deref())?;
-        let dates: Vec<NaiveDate> = if dialect == Dialect::MySql {
+        let questions = self.wire.questions();
+        let c = guard::check_as(sql, dialect, self.wire.database().as_deref(), questions)?;
+        let dates: Vec<NaiveDate> = if questions {
             let pick = |m: &Marker| if *m == Marker::From { from } else { to };
             c.markers.iter().map(pick).collect()
         } else {
@@ -322,6 +327,7 @@ fn render(
 pub(crate) fn is_binary(declared: &str) -> bool {
     let d = declared.to_ascii_lowercase();
     [
+        "rowversion",
         "binary",
         "varbinary",
         "image",

@@ -465,6 +465,15 @@ const SYSTEM: &[&str] = &[
 
 /// Check a statement. `database`: the one we are connected to; names may only start with that one.
 pub fn check(sql: &str, dialect: Dialect, database: Option<&str>) -> Result<Checked> {
+    check_as(sql, dialect, database, dialect == Dialect::MySql)
+}
+/// As `check`; `questions`: write every date marker as `?` (MySQL, and all ODBC drivers).
+pub(crate) fn check_as(
+    sql: &str,
+    dialect: Dialect,
+    database: Option<&str>,
+    questions: bool,
+) -> Result<Checked> {
     let no = |why: String| Err(Error::Refused(why));
     if sql.len() > LONGEST {
         return no("the statement is too long".into());
@@ -647,6 +656,7 @@ pub fn check(sql: &str, dialect: Dialect, database: Option<&str>) -> Result<Chec
             out.push_str(&sql[from..x.at]);
             let n = if m == Marker::From { 1 } else { 2 };
             match dialect {
+                _ if questions => out.push('?'),
                 Dialect::Sqlite => out.push_str(&format!("?{n}")),
                 Dialect::SqlServer => out.push_str(&format!("@P{n}")),
                 Dialect::Postgres => out.push_str(&format!("CAST(${n} AS date)")),

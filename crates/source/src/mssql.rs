@@ -93,17 +93,22 @@ fn said(e: tiberius::error::Error) -> Error {
     use tiberius::error::{Error as E, IoErrorKind};
     match &e {
         E::Server(t) => match t.code() {
-            18456 | 18452 | 18470 | 18486 | 18487 | 18488 | 4060 | 916 => Error::Login(t.message().into()),
+            18456 | 18452 | 18470 | 18486 | 18487 | 18488 | 4060 | 916 => {
+                Error::Login(t.message().into())
+            }
             1222 | 1205 => Error::Locked(t.message().into()),
             207 | 208 => Error::Unknown(t.message().into()),
-            229 | 230 | 262 | 297 | 300 => Error::Database(format!("no permission: {}", t.message())),
+            229 | 230 | 262 | 297 | 300 => {
+                Error::Database(format!("no permission: {}", t.message()))
+            }
             _ => Error::Database(t.message().into()),
         },
-        E::Io { kind: IoErrorKind::TimedOut, message } => Error::Timeout(message.clone()),
+        E::Io {
+            kind: IoErrorKind::TimedOut,
+            message,
+        } => Error::Timeout(message.clone()),
         E::Tls(m) if m.to_lowercase().contains("certificate") => Error::Certificate(m.clone()),
-        E::Tls(m) => Error::Open(format!(
-            "the encrypted connection failed ({m}). A server from before 2016 may only know old encryption: use the ODBC driver"
-        )),
+        E::Tls(m) => Error::OldEncryption(m.clone()),
         _ => Error::Database(e.to_string()),
     }
 }
@@ -278,7 +283,7 @@ fn put(f: &mut Filler, v: &ColumnData) {
         F64(Some(n)) => return f.num(*n),
         Bit(Some(b)) => Value::Bool(*b),
         String(Some(s)) => return f.text(s),
-        Guid(Some(g)) => return f.text(&g.to_string()),
+        Guid(Some(g)) => return f.text(&g.to_string().to_uppercase()),
         Binary(Some(_)) => return f.text("(file)"),
         Numeric(Some(n)) => {
             return if n.scale() == 0 {

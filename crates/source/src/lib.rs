@@ -17,6 +17,8 @@ mod folder;
 pub mod guard;
 #[cfg(feature = "mssql")]
 mod mssql;
+#[cfg(feature = "odbc")]
+mod odbc;
 mod reader;
 mod sqlite;
 #[cfg(any(feature = "mssql", feature = "odbc"))]
@@ -39,6 +41,8 @@ pub enum Error {
     /// The server shows a certificate nobody vouches for (its own, as most office servers do).
     /// Ask the person whether to trust it, then add `trust=yes`.
     Certificate(String),
+    /// The server only knows encryption from before 2016 (TLS 1.0): the ODBC driver is needed.
+    OldEncryption(String),
     /// Signing in failed.
     Login(String),
     /// The guard refused a statement.
@@ -60,6 +64,11 @@ impl std::fmt::Display for Error {
         match self {
             Error::Open(s) => write!(f, "could not open: {s}"),
             Error::Certificate(s) => write!(f, "the server's certificate is not known: {s}"),
+            Error::OldEncryption(s) => write!(
+                f,
+                "the encrypted connection failed ({s}); the server may only know old encryption, \
+                 which needs the \"ODBC Driver 17 for SQL Server\" on this PC"
+            ),
             Error::Login(s) => write!(f, "could not sign in: {s}"),
             Error::Refused(s) => write!(f, "refused, only reading is allowed: {s}"),
             Error::Timeout(s) => write!(f, "took too long: {s}"),
@@ -263,16 +272,32 @@ pub trait Source: Send {
 /// Open a database server by its parts.
 pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
     match a.scheme.as_str() {
+        #[cfg(feature = "odbc")]
+        "mssql" if a.options.contains_key("driver") => Ok(Box::new(odbc::open(a)?)),
         #[cfg(feature = "mssql")]
-        "mssql" => Ok(Box::new(mssql::open(a)?)),
+        "mssql" => match mssql::open(a) {
+            // the encryption is too old for this client; the driver on the PC may know it
+            #[cfg(feature = "odbc")]
+            Err(Error::OldEncryption(m)) => match odbc::open(a) {
+                Ok(s) => Ok(Box::new(s)),
+                Err(Error::Open(_)) => Err(Error::OldEncryption(m)),
+                Err(e) => Err(e),
+            },
+            r => Ok(Box::new(r?)),
+        },
         s => Err(Error::Open(format!("this build cannot read {s} databases"))),
     }
 }
 
 /// Open anything: a SQLite file, a CSV or XLSX file, a folder of them, or an address:
-/// `mssql://user:password@SERVER\\INSTANCE/Database?trust=yes`, `postgres://...`, `mysql://...`.
+/// `mssql://user:password@SERVER\\INSTANCE/Database?trust=yes`, `postgres://...`, `mysql://...`,
+/// `odbc:Driver={...};Server=...`.
 pub fn open(place: &str) -> Result<Box<dyn Source>> {
     let place = place.trim();
+    #[cfg(feature = "odbc")]
+    if let Some(s) = place.strip_prefix("odbc:") {
+        return Ok(Box::new(odbc::open_string(s)?));
+    }
     if place.contains("://") {
         return open_address(&Address::parse(place)?);
     }
