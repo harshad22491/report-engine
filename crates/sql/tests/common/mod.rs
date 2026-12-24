@@ -913,6 +913,8 @@ pub fn script(db: &Database, d: Dialect) -> Vec<String> {
                     (Dialect::Postgres, "nvarchar(50)") => "text",
                     (Dialect::MySql8 | Dialect::MySql57, "bit") => "tinyint(1)",
                     (Dialect::MySql8 | Dialect::MySql57, "float") => "double",
+                    // NVARCHAR is another character set there, which texts cannot be compared across.
+                    (Dialect::MySql8 | Dialect::MySql57, "nvarchar(50)") => "varchar(50)",
                     (_, t) => t,
                 };
                 format!("{} {ty}", d.name(&c.name))
@@ -963,6 +965,8 @@ pub fn ordered(db: &Database, rule: &RowRule) -> bool {
     let t = eval::typed::table_index(db, &rule.table).unwrap();
     !rule.group_by.is_empty() || db.tables[t].columns.iter().any(|c| c.primary_key)
 }
+/// What servers say about a statement beyond their limits.
+const TOO_LARGE: [&str; 1] = ["too many CTEs"];
 /// Runs many cases. `load` puts a database in place, `ask` runs one statement on it.
 pub fn compare<C>(
     dialect: Dialect,
@@ -978,13 +982,16 @@ pub fn compare<C>(
     };
     let (cases, most) = (env("RE_CASES", 4000), env("RE_SHOW", 3) as usize);
     let mut seed = env("RE_SEED", 1);
-    let (mut run, mut skipped, mut rows, mut full) = (0, 0, 0, 0);
+    let (mut run, mut skipped, mut rows, mut full, mut large) = (0, 0, 0, 0, 0);
     let mut wrong = vec![];
     while run < cases && wrong.len() < most {
         seed += 1;
         let db = random_db(&mut Rng::new(seed), keys);
         let ctx = Ctx::new(&db);
         let mut con = load(&db);
+        if seed % 25 == 0 {
+            println!("seed {seed}: {run} cases, {} differ", wrong.len());
+        }
         for k in 0..40 {
             let case_seed = seed * 1000 + k;
             let Ok(case) = random_case(&ctx, dialect, case_seed) else {
@@ -995,6 +1002,11 @@ pub fn compare<C>(
             rows += case.want.len();
             full += !case.want.is_empty() as usize;
             let why = match ask(&mut con, &case) {
+                // A limit of the server on the size of a statement: nothing wrong is shown.
+                Err(e) if TOO_LARGE.iter().any(|t| e.contains(t)) => {
+                    large += 1;
+                    None
+                }
                 Err(e) => Some(format!("the database says: {e}")),
                 Ok(g) => difference(&case, &g, ordered(&db, &case.rule)),
             };
@@ -1004,7 +1016,7 @@ pub fn compare<C>(
         }
     }
     println!(
-        "{dialect:?}: {run} cases ({full} with rows, {rows} rows), {} differ; {skipped} rules made no sense",
+        "{dialect:?}: {run} cases ({full} with rows, {rows} rows), {} differ; {skipped} rules made no sense, {large} too large for the server",
         wrong.len()
     );
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n\n"));

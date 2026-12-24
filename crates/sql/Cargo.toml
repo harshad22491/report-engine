@@ -9,3 +9,9 @@ eval = { path = "../eval" }
 chrono.workspace = true
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
+# tests/live.rs only
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "chrono", "native-tls"] }
+tokio = { version = "1", features = ["net", "rt"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+postgres = "0.19"
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }

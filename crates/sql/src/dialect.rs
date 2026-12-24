@@ -126,7 +126,8 @@ impl Dialect {
             ),
             Postgres => match fixed {
                 Some(k) if k < 0 => S::new(6, format!("{} - {}", x.wrap(6), -k)),
-                _ => S::new(6, format!("{} + {}", x.wrap(6), n.wrap(7))),
+                Some(k) => S::new(6, format!("{} + {k}", x.wrap(6))),
+                None => S::new(6, format!("{} + CAST({} AS int)", x.wrap(6), n.s)),
             },
             Sqlite => {
                 let f = if with_time { "datetime" } else { "date" };
@@ -245,7 +246,8 @@ impl Dialect {
         if num == Num::Int {
             return S::atom(match self {
                 SqlServer => format!("CAST({} AS varchar(20))", x.s),
-                MySql8 | MySql57 => format!("CAST({} AS CHAR)", x.s),
+                // Not CAST: its text would clash with the collation of a column.
+                MySql8 | MySql57 => format!("CONCAT({})", x.s),
                 Postgres | Sqlite => format!("CAST({} AS text)", x.s),
             });
         }
@@ -263,7 +265,7 @@ impl Dialect {
                 strip(format!("printf('%.6f', ROUND({}, 6) + 0.0)", x.s)).s
             )),
             MySql8 | MySql57 => S::atom(format!(
-                "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM CAST(CAST({} AS DECIMAL(38, 6)) AS CHAR)))",
+                "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM CONCAT(CAST({} AS DECIMAL(38, 6)))))",
                 x.s
             )),
         }
@@ -391,7 +393,7 @@ impl Dialect {
             SqlServer => format!("CAST(CAST({} AS int) AS varchar(8))", x.s),
             Sqlite => format!("CAST(CAST({} AS INTEGER) AS text)", x.s),
             Postgres => format!("CAST(CAST({} AS int) AS text)", x.s),
-            _ => format!("CAST(CAST({} AS SIGNED) AS CHAR)", x.s),
+            _ => format!("CONCAT(CAST({} AS SIGNED))", x.s),
         };
         let day = if self == SqlServer {
             format!("TRY_CONVERT(date, {text}, 112)")

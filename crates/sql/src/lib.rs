@@ -1,6 +1,7 @@
 //! A rule as one SELECT for the company's own database, whose answer equals `eval`'s, and as plain English.
 pub mod dialect;
 mod explain;
+mod simple;
 mod write;
 use chrono::{NaiveDate, Weekday};
 pub use dialect::Dialect;
@@ -34,6 +35,9 @@ impl Default for Opts {
 /// One SELECT with exactly two parameters, the first and the last report date, both included.
 /// Bind them as dates. They are `@P1`, `@P2` for SQL Server, `$1`, `$2` for PostgreSQL,
 /// `?1`, `?2` for SQLite (as `yyyy-mm-dd`) and two `?` in that order for MySQL.
+///
+/// MySQL refuses to compare texts of two collations: run `SET collation_connection =
+/// @@collation_database` first. It also takes accents away (`e` is `é`), which `eval` does not.
 #[derive(Clone, Debug)]
 pub struct Query {
     pub sql: String,
@@ -63,7 +67,8 @@ pub fn select_with(
 ) -> Result<Query, String> {
     let exprs: Vec<Expr> = fields.iter().map(|f| f.1.clone()).collect();
     let headings: Vec<String> = fields.iter().map(|f| f.0.clone()).collect();
-    let (rule_t, fields_t) = eval::typed::compile(ctx.db, rule, &exprs)?;
+    let (mut rule_t, mut fields_t) = eval::typed::compile(ctx.db, rule, &exprs)?;
+    simple::rule(ctx, &mut rule_t, &mut fields_t);
     let about = vec![
         explain_rows(rule),
         "The two parameters are the first and the last report date, both included.".to_string(),

@@ -164,7 +164,7 @@ impl<'a> Vector<'a> {
         match self {
             Vector::Num(v) => match ty {
                 Ty::Bool => Value::Bool(v[i] != 0.0),
-                Ty::Int => Value::Int(v[i] as i64),
+                Ty::Int if v[i].abs() < 9.2e18 => Value::Int(v[i] as i64),
                 _ => Value::Num(v[i]),
             },
             Vector::Text(v) => Value::text(rtrim(v[i].as_deref().unwrap())),

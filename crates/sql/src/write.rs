@@ -386,6 +386,14 @@ impl<'c, 'a> Writer<'c, 'a> {
         })
     }
     fn case(&self, whens: Vec<(String, String)>, otherwise: &TExpr, other: S) -> S {
+        let (never, always) = (truth(false).s, truth(true).s);
+        let mut whens: Vec<_> = whens.into_iter().filter(|(p, _)| *p != never).collect();
+        if let Some(i) = whens.iter().position(|(p, _)| *p == always) {
+            whens.truncate(i + 1);
+        }
+        while whens.last().is_some_and(|(_, v)| *v == other.s) {
+            whens.pop();
+        }
         if whens.is_empty() {
             return other;
         }
@@ -417,6 +425,9 @@ impl<'c, 'a> Writer<'c, 'a> {
     }
     fn cast(&self, x: &TExpr, to: Ty, fr: &Fr) -> Res<S> {
         let d = self.d;
+        if nothing(&self.val(x, fr)?) || x.ty == Ty::Text && self.forms(x, fr) == [false; 3] {
+            return Ok(S::atom(d.null(to)));
+        }
         Ok(match (x.ty, to) {
             (Ty::Text, Ty::Date) => d.text_day(&self.val(x, fr)?, self.forms(x, fr)),
             (Ty::Text, Ty::DateTime) => {
@@ -469,7 +480,8 @@ impl<'c, 'a> Writer<'c, 'a> {
     // ---- numbers ----
     fn to_float(&self, x: (S, Num)) -> S {
         // SQLite keeps 5.0 in a decimal column as the whole number 5, and 5 / 2 is 2 there.
-        if matches!(x.1, Num::Float { .. }) && self.d != Sqlite {
+        // PostgreSQL divides exactly, and a float beside an exact number would make it a float.
+        if matches!(x.1, Num::Float { .. }) && !matches!(self.d, Sqlite | Postgres) {
             return x.0;
         }
         match self.d {
@@ -520,12 +532,9 @@ impl<'c, 'a> Writer<'c, 'a> {
                 }
             }
             Node::Const(Value::Null) => (
-                S::atom(self.d.null(e.ty)),
-                if e.ty == Ty::Num {
-                    Num::Dec(1, 0)
-                } else {
-                    Num::Int
-                },
+                // As whole number it changes the type of nothing around it.
+                S::atom(self.d.null(Ty::Int)),
+                Num::Int,
             ),
             Node::Const(v) => number_literal(v)?,
             Node::Outer(x) => self.num(x, fr.parent.expect("a frame around"))?,
@@ -587,7 +596,7 @@ impl<'c, 'a> Writer<'c, 'a> {
                     .iter()
                     .map(|(k, v)| {
                         let (s, n) = match v {
-                            Value::Null => (S::atom(self.d.null(e.ty)), Num::Int),
+                            Value::Null => (S::atom(self.d.null(Ty::Int)), Num::Int),
                             v => number_literal(v)?,
                         };
                         kind = Some(widest(kind, n));
@@ -628,8 +637,14 @@ impl<'c, 'a> Writer<'c, 'a> {
                 x.wrap(6),
                 x.wrap(5)
             );
-            let s = if places >= 0 {
-                format!("ROUND({nudged}, {places})")
+            let s = if places == 0 {
+                format!("ROUND({nudged})")
+            } else if places > 0 {
+                let p = 10i64.pow(places.min(15) as u32);
+                return (
+                    S::new(7, format!("ROUND(({nudged}) * {p}) / {p}.0")),
+                    Num::Float { clean: places <= 6 },
+                );
             } else {
                 let p = 10i64.pow(places.unsigned_abs() as u32);
                 return (
@@ -659,8 +674,10 @@ impl<'c, 'a> Writer<'c, 'a> {
             }
             Func::Div => {
                 let a = self.num(&args[0], fr)?;
-                let b = self.num(&args[1], fr)?;
-                let bk = b.1;
+                let mut b = self.num(&args[1], fr)?;
+                if self.d == Postgres && matches!(b.1, Num::Float { .. }) {
+                    b = self.to_exact(b);
+                }
                 let zero = self.num_key(b.clone());
                 let top = self.to_float(a);
                 let kind = if self.d == Postgres {
@@ -681,11 +698,6 @@ impl<'c, 'a> Writer<'c, 'a> {
                         top.wrap(7),
                         b.0.wrap(8)
                     ))
-                };
-                let kind = if matches!(bk, Num::Float { .. }) {
-                    FLOAT
-                } else {
-                    kind
                 };
                 (s, kind)
             }
@@ -933,7 +945,14 @@ impl<'c, 'a> Writer<'c, 'a> {
                     _ => format!("LOCATE({lit}, {})", x.s),
                 };
                 let n = sep.chars().count();
-                S::atom(if f == Func::Before {
+                S::atom(if f == Func::Before && d == SqlServer {
+                    // No CASE: SQL Server works out LEFT(x, -1) of constants, and stops.
+                    if n == 1 {
+                        format!("LEFT({}, CHARINDEX({lit}, {} + {lit}) - 1)", x.s, x.wrap(7))
+                    } else {
+                        format!("LEFT({}, ISNULL(NULLIF({at}, 0) - 1, LEN({})))", x.s, x.s)
+                    }
+                } else if f == Func::Before {
                     let cut = match d {
                         Sqlite => format!("SUBSTR({}, 1, {at} - 1)", x.s),
                         _ => format!("LEFT({}, {at} - 1)", x.s),
@@ -1225,6 +1244,18 @@ impl<'c, 'a> Writer<'c, 'a> {
         ))
     }
     fn compare(&self, a: &TExpr, op: Op, b: &TExpr, want: bool, fr: &Fr) -> Res<S> {
+        match (nothing(&self.val(a, fr)?), nothing(&self.val(b, fr)?)) {
+            (false, false) => {}
+            (true, true) => return Ok(truth((op == Op::Eq) == want)),
+            (gone, _) => {
+                let other = if gone { b } else { a };
+                return match op {
+                    Op::Eq => self.blank(other, want, fr),
+                    Op::Ne => self.blank(other, !want, fr),
+                    _ => Ok(truth(!want)),
+                };
+            }
+        }
         let op = if want {
             op
         } else {
@@ -1694,8 +1725,10 @@ impl<'c, 'a> Writer<'c, 'a> {
                     ""
                 };
                 let (value, kind) = self.fold_value(f, value, kind);
-                let query = self.has_query(of, &child);
-                let s = if foreign(&value.s, &child) || query && d == SqlServer {
+                // SQL Server takes neither a query nor columns of both rows inside an aggregate.
+                let mut mixed = self.has_query(of, &child);
+                walk(of, &mut |n| mixed |= matches!(n, Node::Outer(_)));
+                let s = if foreign(&value.s, &child) || mixed && d == SqlServer {
                     if d == MySql57 {
                         return Err(
                             "MySQL 5.7 cannot fold a value that is not of the folded table".into(),
@@ -1969,6 +2002,10 @@ impl<'c, 'a> Writer<'c, 'a> {
             }
         } else {
             fr.date = Some(self.to_param());
+            if d == Postgres {
+                // It must know the type of every parameter, so every parameter has to be used.
+                wheres.push(format!("{} IS NOT NULL", self.from_param().s));
+            }
         }
         for k in 0..=rule.joins.len() {
             if place_at == Some(k) {
@@ -2233,7 +2270,14 @@ impl<'c, 'a> Writer<'c, 'a> {
                         Num::Float { .. } => Num::Float { clean: true },
                         n => n,
                     };
-                    (self.num_key((s, n)), kind)
+                    let key = self.num_key((s, n));
+                    // MySQL makes two groups of 0 and -0.
+                    match n {
+                        Num::Float { .. } if d.mysql() => {
+                            (S::new(6, format!("{} + 0", key.wrap(6))), kind)
+                        }
+                        _ => (key, kind),
+                    }
                 }
             };
             lines.push(format!("    {} AS {name}", v.s));
@@ -2497,6 +2541,13 @@ fn foreign(value: &str, child: &Fr) -> bool {
                 value.contains(&format!("{alias}."))
             }
         })
+}
+/// `NULL` or `CAST(NULL AS ...)`.
+fn nothing(s: &S) -> bool {
+    s.s == "NULL"
+        || s.s
+            .strip_prefix("CAST(NULL AS ")
+            .is_some_and(|t| !t.contains([' ', '|', '=']))
 }
 fn truth(b: bool) -> S {
     S::new(4, if b { "1 = 1" } else { "1 = 0" })
