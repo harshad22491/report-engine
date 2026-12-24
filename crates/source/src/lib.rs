@@ -11,6 +11,7 @@
 //! Every statement, also the ones this crate writes itself, goes through [`guard`].
 //! In a SELECT the two dates are `:from` and `:to` (`@from`/`@to`, `$1`/`$2`, `@P1`/`@P2` work too),
 //! in every dialect and as often as wanted.
+mod access;
 pub mod addr;
 pub mod convert;
 mod folder;
@@ -302,7 +303,12 @@ pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
     }
 }
 
-/// Open anything: a SQLite file, a CSV or XLSX file, a Tally XML export, a folder of them, or
+/// Open a Microsoft Access file that has a password.
+pub fn open_access(path: &Path, password: &str) -> Result<Box<dyn Source>> {
+    Ok(Box::new(access::open(path, password)?))
+}
+
+/// Open anything: a SQLite or Microsoft Access file, a CSV or XLSX file, a Tally XML export, a folder of them, or
 /// an address:
 /// `mssql://user:password@SERVER\\INSTANCE/Database?trust=yes`, `postgres://...`, `mysql://...`,
 /// `tally://localhost:9000/Company`, `odbc:Driver={...};Server=...`.
@@ -327,7 +333,13 @@ pub fn open(place: &str) -> Result<Box<dyn Source>> {
         if n == 0 || head.starts_with(b"SQLite format 3") {
             return Ok(Box::new(sqlite::open(path)?));
         }
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+        if access::is_one(path) {
+            return Ok(Box::new(access::open(path, "")?));
+        }
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
             let b = std::fs::read(path)
                 .map_err(|e| Error::Open(format!("{}: {}", path.display(), e.kind())))?;
             return Ok(Box::new(tally::open(path, &folder::decode(&b))?));
