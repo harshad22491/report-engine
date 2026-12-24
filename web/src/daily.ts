@@ -253,7 +253,7 @@ class DayView {
         await run(false);
       } catch (e) {
         if (!(e instanceof Refused) || !e.missing) throw e;
-        const yes = await ask({ title: 'Make the workbook with blanks?', text: `${e.message} You can fill them until ${day(d.until)} and make it again.`, ok: 'Make it anyway' });
+        const yes = await ask({ title: 'Make the workbook with blanks?', text: `${e.message} ${d.door === 'closed' ? "They can still be added, with a reason, and the workbook made again." : `You can fill them until ${day(d.until)} and make it again.`}`, ok: 'Make it anyway' });
         if (yes) await run(true);
       }
     });

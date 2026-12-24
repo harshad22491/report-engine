@@ -230,7 +230,7 @@ impl DataSide {
         }
         let off: Vec<String> = when.days_off.iter().map(ToString::to_string).collect();
         let dialect = self.source()?.dialect();
-        let about = json!([format!("{dialect:?}"), rule, exprs, off]).to_string();
+        let about = json!([env!("CARGO_PKG_VERSION"), format!("{dialect:?}"), rule, exprs, off]).to_string();
         let key = auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(about.as_bytes()));
         if let Some(q) = self.queries.get(&key) {
             return self.usable(q.clone());

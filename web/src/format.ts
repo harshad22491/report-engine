@@ -92,9 +92,9 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
   const where = d.heading ? `${d.heading}${d.row ? ` (${d.row})` : ''}` : (d.row ?? '');
   switch (e.kind) {
     case 'save': case 'lateEntry': case 'adminEntry': {
-      const how = e.kind === 'save' ? 'entered' : e.kind === 'lateEntry' ? 'entered late' : 'added after the date closed';
+      const how = e.kind === 'lateEntry' ? ', as a late entry' : e.kind === 'adminEntry' ? ', after the date had closed' : '';
       const was = d.before == null ? '' : `, in place of ${v(d.before)} from the database`;
-      return `${where}: ${how} ${v(d.after)}${was}`;
+      return `${where}: ${v(d.after)}${was}${how}`;
     }
     case 'correction': return `${where}: corrected from ${v(d.before)} to ${v(d.after)}`;
     case 'rowAdded': return 'Added a row by hand';

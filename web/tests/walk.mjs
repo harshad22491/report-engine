@@ -34,7 +34,9 @@ const browser = await chromium.launch();
 const wrong = [];
 try {
   const page = await (await browser.newContext({ viewport: { width: 1366, height: 860 }, acceptDownloads: true })).newPage();
-  page.on('console', (m) => { if (m.type() === 'error') wrong.push(m.text()); });
+  page.on('console', (m) => {
+    // Answers like "two values are still blank" are part of the work.
+    if (m.type() === 'error' && !/status of (409|422)/.test(m.text())) wrong.push(m.text()); });
   page.on('pageerror', (e) => wrong.push(String(e)));
   page.on('request', (r) => { if (!r.url().startsWith(address.split('/').slice(0, 3).join('/')) && !/^(blob|data):/.test(r.url())) wrong.push('asked for ' + r.url()); });
   const look = async (name, dark = false) => {
@@ -105,6 +107,11 @@ try {
   await look('5-mistakes', true);
   await page.locator('nav a', { hasText: 'Daily' }).first().click();
   await page.locator('#date').waitFor();
+  if (process.env.REPORT) {
+    await page.locator('#pick').selectOption({ label: process.env.REPORT });
+    await page.locator('h1').waitFor();
+    await page.waitForTimeout(1500);
+  }
   if (fourth) {
     const [y, m, d] = fourth.split('-');
     await page.locator('#date').fill(`${d}/${m}/${y}`);
@@ -122,9 +129,13 @@ try {
   console.log(`${await page.locator('table.grid tbody tr').count()} rows, ${n} cells to type`);
   if (n) {
     const kind = await boxes.first().getAttribute('inputmode');
-    await boxes.first().fill(kind === 'decimal' || kind === 'numeric' ? '7' : 'Checked by hand');
+    const date = (await boxes.first().getAttribute('placeholder')) === 'dd/mm/yyyy';
+    await boxes.first().fill(date ? '27/10/2026' : kind === 'decimal' || kind === 'numeric' ? '7' : 'Checked by hand');
     await look('7-typing');
     await page.keyboard.press('Control+s');
+    // A closed date asks why.
+    const why = page.locator('dialog input, dialog textarea').first();
+    if (await why.waitFor({ timeout: 1500 }).then(() => true, () => false)) { await why.fill('Came late'); await look('7-why'); await page.keyboard.press('Enter'); }
     await page.locator('button.saved').first().waitFor();
     check(true, 'a typed value is saved and locked');
     await look('8-saved');
@@ -142,7 +153,7 @@ try {
     check(true, 'Generate gives back ' + got.suggestedFilename());
   } else wrong.push('Generate gave no file: ' + (await page.locator('.note, [role=alert]').allTextContents()).join(' | '));
   await look('10-generated');
-  await page.locator('nav a', { hasText: 'History' }).first().click();
+  await page.evaluate(() => { location.hash = '#/history'; });
   await page.waitForTimeout(600);
   await look('11-history', true);
 } catch (e) {

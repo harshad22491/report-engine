@@ -33,7 +33,7 @@ test('a share never hides a wrong cell', () => {
 });
 test('history reads as sentences', () => {
   const e = (kind: string, detail: any) => eventText({ id: 1, at: '', by: 'a', kind, detail }, D);
-  assert.equal(e('save', { heading: 'REMARK', row: 'D-1', after: 'ok', before: null }), 'REMARK (D-1): entered ok');
+  assert.equal(e('save', { heading: 'REMARK', row: 'D-1', after: 'ok', before: null }), 'REMARK (D-1): ok');
   assert.equal(e('correction', { heading: 'QTY', row: 'D-1', before: 5, after: 6 }), 'QTY (D-1): corrected from 5 to 6');
   assert.equal(e('generate', { rows: 12, missing: 1 }), 'Generated the workbook, 12 rows, with 1 value still blank');
 });
