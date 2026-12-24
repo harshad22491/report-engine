@@ -38,9 +38,7 @@ pub fn hits(db: &Db, reg: &Reg) -> Hits {
             if f.known.is_some() {
                 return vec![];
             }
-            let mut k: Vec<Key> = f.keys.iter().copied().filter(|k| *k != BLANK).collect();
-            k.sort_unstable();
-            k.dedup();
+            let k: Vec<Key> = f.usual().into_iter().map(|x| x.0).collect();
             let step = (k.len() / 150).max(1);
             k.into_iter().step_by(step).collect()
         })
@@ -90,8 +88,9 @@ pub fn candidates(db: &Db, reg: &Reg, hits: &Hits) -> Vec<usize> {
             } else {
                 0.0
             };
+            // numbers that go up with the lines name them; a count goes up and down
             let v = s
-                * (1.0 - dense * 0.8)
+                * (1.0 - dense * 0.8 * (1.0 - reg.f[*f].climbs()))
                 * (reg.f[*f].distinct as f32).log2().clamp(0.3, 8.0)
                 * if reg.f[*f].is == Is::Number { 0.6 } else { 1.0 };
             best[*f] = best[*f].max(v);
@@ -130,6 +129,30 @@ pub fn candidates(db: &Db, reg: &Reg, hits: &Hits) -> Vec<usize> {
     lists.dedup_by_key(|x| x.1);
     v.extend(lists.into_iter().take(5).map(|x| x.1));
     v
+}
+
+/// Tables that hold texts and codes of the workbook, and those one step before them.
+pub fn near(db: &Db, reg: &Reg, hits: &Hits) -> Vec<f32> {
+    let own: Vec<bool> = (0..db.n())
+        .map(|t| {
+            hits[t]
+                .iter()
+                .any(|(f, _, s)| reg.f[*f].is == Is::Text && *s > 0.6 && reg.f[*f].distinct > 3)
+        })
+        .collect();
+    (0..db.n())
+        .map(|t| match own[t] {
+            true => 9.0,
+            false
+                if links::out_of(db, t)
+                    .iter()
+                    .any(|l| l.cost < 12.0 && own[l.to]) =>
+            {
+                5.0
+            }
+            _ => 0.0,
+        })
+        .collect()
 }
 
 fn useful(db: &Db, reg: &Reg, hits: &Hits, t: usize, depth: usize) -> bool {

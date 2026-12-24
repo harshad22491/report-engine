@@ -140,7 +140,7 @@ impl Col {
         (0..self.dict.len()).map(|i| self.dict.get(i))
     }
     /// The key of every different value; two values may share one.
-    pub fn different(&self) -> impl Iterator<Item = Key> + '_ {
+    pub fn different(&self) -> impl ExactSizeIterator<Item = Key> + '_ {
         (0..self.dict.len()).map(|i| match self.keys.get(i) {
             Some(k) => *k,
             None => key(&self.dict.get(i)),

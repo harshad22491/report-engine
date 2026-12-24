@@ -66,7 +66,6 @@ pub fn better(best: &mut Option<Cand>, c: Cand) -> bool {
 /// What is asked of a computed column: the values of one field on the anchored lines.
 #[derive(Clone)]
 pub struct Goal<'r> {
-    pub f: usize,
     pub fld: &'r Fld,
     pub y: Vec<Value>,
     pub keys: Vec<Key>,
@@ -110,7 +109,6 @@ impl<'a, 'd> Lab<'a, 'd> {
         }
         order.sort_unstable();
         Goal {
-            f,
             fld,
             y,
             keys,
@@ -391,25 +389,37 @@ impl<'a, 'd> Lab<'a, 'd> {
 
 /// Lookups from every node, wide this time: the anchored lines are few.
 pub fn widen(db: &Db, frame: &mut Frame, depth: usize, most: usize, dear: f32) {
+    // the cheapest way on first, and tables that hold what the workbook shows before others
+    let near = db.near.read().unwrap();
+    let bonus = |t: usize| near.get(t).copied().unwrap_or(0.0);
+    let mut open: Vec<(f32, usize, &links::Link)> = vec![];
     let mut at = 0;
-    while at < frame.nodes.len() {
-        let (table, d, spent) = (
-            frame.nodes[at].table,
-            frame.nodes[at].depth,
-            frame.nodes[at].cost,
-        );
-        if d < depth {
-            let back = frame.nodes[at].link.as_ref().map(|l| l.from);
-            for l in links::out_of(db, table) {
-                if frame.nodes.len() >= most || spent + l.cost > dear {
-                    break;
+    loop {
+        while at < frame.nodes.len() {
+            let x = &frame.nodes[at];
+            if x.depth < depth {
+                let back = x.link.as_ref().map(|l| l.from);
+                for l in links::out_of(db, x.table) {
+                    if x.cost + l.cost > dear {
+                        break;
+                    }
+                    if Some(l.to) != back || x.depth == 0 {
+                        let step = x.depth as f32 * 6.0;
+                        open.push((x.cost + l.cost + step - bonus(l.to), at, l));
+                    }
                 }
-                if Some(l.to) == back && d > 0 {
-                    continue;
-                }
-                frame.follow(db, at, l);
             }
+            at += 1;
         }
-        at += 1;
+        if frame.nodes.len() >= most {
+            break;
+        }
+        let Some(i) =
+            (0..open.len()).min_by(|a, b| open[*a].0.total_cmp(&open[*b].0).then(a.cmp(b)))
+        else {
+            break;
+        };
+        let (_, from, l) = open.remove(i);
+        frame.follow(db, from, l);
     }
 }

@@ -166,8 +166,62 @@ fn shelved<K: std::hash::Hash + Eq, T>(
     Some(s.kept.entry(k).or_insert(x).clone())
 }
 
+/// The time a search may take. Every stage asks now and then whether its share is used up.
+pub struct Timer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+    until: std::sync::atomic::AtomicU64,
+}
+impl Timer {
+    fn new() -> Timer {
+        Timer {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+            until: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+    pub fn ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.start.elapsed().as_millis() as u64;
+        #[cfg(target_arch = "wasm32")]
+        0
+    }
+    pub fn left(&self) -> u64 {
+        let u = self.until.load(std::sync::atomic::Ordering::Relaxed);
+        if u == u64::MAX {
+            u
+        } else {
+            u.saturating_sub(self.ms())
+        }
+    }
+    pub fn late(&self) -> bool {
+        self.left() == 0
+    }
+    /// Runs `f` with at most this much time, and never more than is left.
+    pub fn within<R>(&self, ms: u64, f: impl FnOnce() -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
+        let old = self.until.load(Relaxed);
+        self.until
+            .store(old.min(self.ms().saturating_add(ms)), Relaxed);
+        let r = f();
+        self.until.store(old, Relaxed);
+        r
+    }
+    /// Runs `f` with this share of the time left.
+    pub fn share<R>(&self, part: f64, f: impl FnOnce() -> R) -> R {
+        let l = self.left();
+        if l == u64::MAX {
+            return f();
+        }
+        self.within((l as f64 * part) as u64, f)
+    }
+}
+
 pub struct Db<'a> {
     pub raw: &'a Store,
+    pub time: Timer,
+    /// How much closer a table counts because it holds texts the workbook shows.
+    pub(crate) near: std::sync::RwLock<Vec<f32>>,
     heads: Vec<Vec<OnceLock<Arc<Head>>>>,
     multi: Mutex<Shelf<(usize, Vec<usize>), Index>>,
     keyed: Mutex<Shelf<String, Keyed>>,
@@ -180,6 +234,8 @@ impl<'a> Db<'a> {
     pub fn new(raw: &'a Store) -> Self {
         Db {
             raw,
+            time: Timer::new(),
+            near: Default::default(),
             heads: raw
                 .tables
                 .iter()

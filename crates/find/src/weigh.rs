@@ -19,6 +19,8 @@ struct Lines<'k> {
     y: Vec<f64>,
     filled: usize,
     tol: f64,
+    /// Only rows with this word in this column.
+    only: Option<(&'k Cat, u8)>,
 }
 impl<'k> Lines<'k> {
     fn new(k: &'k KidSet, g: &Goal, at: &[usize]) -> Option<Lines<'k>> {
@@ -27,6 +29,7 @@ impl<'k> Lines<'k> {
         let filled = y.iter().filter(|v| **v != 0.0).count();
         let tol = 0.5 / pow10(g.fld.dec) * 1.0001;
         (filled >= 5).then(|| Lines {
+            only: None,
             k,
             at,
             filled,
@@ -47,7 +50,10 @@ impl<'k> Lines<'k> {
         (x - self.y[i]).abs() <= self.tol + self.y[i].abs() * 1e-10
     }
     fn rows(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
-        self.k.kids.of(self.at[i]).filter(|j| self.k.ok[*j])
+        self.k
+            .kids
+            .of(self.at[i])
+            .filter(|j| self.k.ok[*j] && self.only.is_none_or(|(c, w)| c.ids[*j] == w))
     }
 }
 /// A long list, to find one word in.
@@ -149,6 +155,87 @@ pub fn words(
     out
 }
 
+/// One kind of thing out of many, whose rows then count differently: kilos of one group, returns taken off.
+fn within(l: &Lines, ms: &[&Measure], out: &mut Vec<Way>) {
+    // the word must be there on every line with a figure, and say more than most
+    let mut words: Vec<(f64, &Cat, u8)> = vec![];
+    for c in l.k.cats.iter().filter(|c| c.values.len() > 2) {
+        let mut on = vec![0usize; c.values.len()];
+        let mut rows = vec![0usize; c.values.len()];
+        for i in (0..l.y.len()).filter(|i| l.y[*i] != 0.0) {
+            let mut seen = vec![false; c.values.len()];
+            for j in l.rows(i) {
+                let w = c.ids[j] as usize;
+                rows[w] += 1;
+                on[w] += !std::mem::replace(&mut seen[w], true) as usize;
+            }
+        }
+        let all = rows.iter().sum::<usize>().max(1) as f64;
+        for w in 0..c.values.len() {
+            let share = rows[w] as f64 / all;
+            if on[w] * 100 >= l.filled * 96 && share < 0.6 && !c.values[w].is_blank() {
+                words.push((share + c.cost as f64 * 0.01, c, w as u8));
+            }
+        }
+    }
+    words.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let ms: Vec<&Measure> = ms.iter().filter(|m| !m.count).take(4).copied().collect();
+    for (_, c, w) in words.into_iter().take(14) {
+        let part = Lines {
+            k: l.k,
+            at: l.at.clone(),
+            y: l.y.clone(),
+            filled: l.filled,
+            tol: l.tol,
+            only: Some((c, w)),
+        };
+        let rows: Vec<usize> = (0..l.y.len()).flat_map(|i| part.rows(i)).collect();
+        // columns that still tell these rows apart, each split once
+        let mut few: Vec<&Cat> = vec![];
+        for x in l.k.cats.iter().filter(|x| x.values.len() <= 30) {
+            let split = |x: &Cat| {
+                let mut m: Map<u32, u32> = Map::default();
+                rows.iter().fold(0u64, |h, j| {
+                    let n = m.len() as u32;
+                    h.rotate_left(7) ^ mix(3, *m.entry(x.ids[*j] as u32).or_insert(n) as u64)
+                })
+            };
+            let first = rows.first().map(|j| x.ids[*j]);
+            if rows.iter().any(|j| Some(x.ids[*j]) != first)
+                && !few.iter().any(|f| split(f) == split(x))
+            {
+                few.push(x);
+            }
+            if few.len() == 7 {
+                break;
+            }
+        }
+        if few.is_empty() {
+            continue;
+        }
+        let small = Small::new(&part, &ms, &few);
+        for mi in 0..ms.len() {
+            let mut one = |p: &[usize]| {
+                let cs: Vec<&Cat> = p.iter().map(|i| few[*i]).collect();
+                match solve(&part, &small, mi, ms[mi], p, few.len(), &cs) {
+                    Ok(Some(w)) => {
+                        let good = w.2 > 0.93;
+                        out.push(w);
+                        good
+                    }
+                    _ => false,
+                }
+            };
+            let n = few.len();
+            let mut done = (0..n).any(|i| one(&[i]));
+            done = done || (0..n).any(|i| (i + 1..n).any(|j| one(&[i, j])));
+            if done || (0..n).any(|i| (i + 1..n).any(|j| (j + 1..n).any(|h| one(&[i, j, h])))) {
+                return;
+            }
+        }
+    }
+}
+
 pub fn weights(db: &Db, k: &KidSet, ms: &[Measure], g: &Goal, at: &[usize]) -> Vec<Way> {
     let Some(l) = Lines::new(k, g, at) else {
         return vec![];
@@ -199,10 +286,13 @@ pub fn weights(db: &Db, k: &KidSet, ms: &[Measure], g: &Goal, at: &[usize]) -> V
         picks.push((0..n).collect());
     }
     for (mi, m) in ms.iter().enumerate() {
+        if db.time.late() {
+            break;
+        }
         let mut pairs: Vec<Vec<usize>> = vec![];
         for p in &picks {
             let cs: Vec<&Cat> = p.iter().map(|i| few[*i]).collect();
-            match solve(&l, &small, mi, m, p, &cs) {
+            match solve(&l, &small, mi, m, p, few.len(), &cs) {
                 Ok(Some(w)) => out.push(w),
                 Ok(None) => {}
                 Err(()) => {
@@ -216,13 +306,16 @@ pub fn weights(db: &Db, k: &KidSet, ms: &[Measure], g: &Goal, at: &[usize]) -> V
         }
         for p in &pairs {
             let cs: Vec<&Cat> = p.iter().map(|i| few[*i]).collect();
-            if let Ok(Some(w)) = solve(&l, &small, mi, m, p, &cs) {
+            if let Ok(Some(w)) = solve(&l, &small, mi, m, p, few.len(), &cs) {
                 out.push(w);
             }
         }
         if out.iter().filter(|o| o.2 > 0.93).count() > 2 {
             break;
         }
+    }
+    if !out.iter().any(|o| o.2 > 0.93) && !db.time.late() {
+        within(&l, &ms, &mut out);
     }
     best(out)
 }
@@ -356,14 +449,9 @@ fn solve(
     mi: usize,
     m: &Measure,
     pick: &[usize],
+    all: usize,
     cs: &[&Cat],
 ) -> Result<Option<Way>, ()> {
-    let all =
-        l.k.cats
-            .iter()
-            .filter(|c| c.values.len() <= 14)
-            .take(8)
-            .count();
     let mut cells: Map<u32, usize> = Map::default();
     let mut names: Vec<u32> = vec![];
     let mut a: Vec<Vec<(usize, f64)>> = Vec::with_capacity(l.y.len());
@@ -541,6 +629,11 @@ fn say(l: &Lines, m: &Measure, cs: &[&Cat], names: &[u32], w: &[f64]) -> Option<
     let mut preds = vec![];
     let mut of = m.expr.clone();
     let mut cost = l.k.cost + m.cost + 3.0;
+    if let Some((c, w)) = l.only {
+        let keep: Vec<bool> = (0..c.values.len()).map(|i| i == w as usize).collect();
+        preds.push(one_of(c, &keep));
+        cost += c.cost + 2.0;
+    }
     let mut whole = 1.0;
     for c in 0..k {
         let mut kinds: Vec<f64> = u[c].iter().flatten().copied().collect();

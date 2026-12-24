@@ -418,6 +418,7 @@ fn over_of(db: &Db, l: &links::Link, alias: &str) -> Option<Over> {
 /// so what belongs to a line also hangs on the date.
 pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Vec<KidSet> {
     let mut plan: Vec<(Over, Pred, f32)> = vec![];
+    let grouped = scope.group.is_some();
     let near: Vec<usize> = (0..scope.frame.nodes.len())
         .filter(|i| scope.frame.nodes[*i].depth <= 1 && scope.frame.nodes[*i].cost < 9.0)
         .take(9)
@@ -441,6 +442,16 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                     continue;
                 };
                 let cost = node.cost * 1.5 + l.cost + 2.0;
+                // in a group every row has a number of its own: rows tied to it belong to the first one only
+                let one = |c: &Expr| match c {
+                    Expr::Col { column, .. } => db
+                        .find_col(node.table, column)
+                        .is_some_and(|c| db.distinct(node.table, c) * 10 > db.rows(node.table) * 9),
+                    _ => false,
+                };
+                if grouped && i == 0 && over.on.iter().any(|o| one(&o.1)) {
+                    continue;
+                }
                 let had = plan.len();
                 for (d, joins, far) in dates_of(db, l.from) {
                     windows(&mut plan, &over, &d, joins, monthly, cost + far);
@@ -448,7 +459,7 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                 if plan.len() == had {
                     plan.push((over.clone(), Pred::True, cost));
                 }
-                if i > 0 {
+                if i > 0 && !(grouped && node.cost < 7.0) {
                     continue;
                 }
                 // rows below these: they name the line through the row above them
@@ -480,6 +491,9 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                                 vec![col(&up.alias, db.name(l.from, c))],
                             ));
                         }
+                    }
+                    for (d, _, _) in dates_of(db, m.from).into_iter().filter(|d| d.1.is_empty()) {
+                        own.push(d);
                     }
                     for d in own {
                         let from = plan.len();
@@ -676,6 +690,9 @@ fn build(db: &Db, scope: &Scope, plan: &[Plan]) -> Vec<KidSet> {
     for part in plan.chunks(8) {
         let most = (left / 5).clamp(12_000, 300_000);
         let sets = par(part.len(), |i| {
+            if db.time.late() {
+                return None;
+            }
             let (over, base, cost) = &part[i];
             let mut k = scope.some_kids(db, over, base, most)?;
             if k.frame.n == 0 {
@@ -895,6 +912,9 @@ pub fn sum_with_filter(
             cost: k.cost + m.cost + if scale == 1.0 { 0.0 } else { 3.0 },
         };
         if falls && h0 < 0.995 {
+            if scale != 1.0 && x0.iter().zip(y).all(|(x, y)| x * scale > y * 200.0) {
+                continue;
+            }
             let under = x0
                 .iter()
                 .zip(y)
@@ -1015,7 +1035,10 @@ pub fn numbers(
     goals: &[(&Goal, Vec<usize>)],
     deep: bool,
 ) -> Vec<(usize, Expr, f32, f64)> {
-    let got = par(sets.len(), |si| {
+    let one = |si: usize| {
+        if lab.db.time.late() {
+            return vec![];
+        }
         let k = &sets[si];
         let mut out: Vec<(usize, Expr, f32, f64)> = vec![];
         let plain = k.some(lab.db, false);
@@ -1032,7 +1055,20 @@ pub fn numbers(
                 .iter()
                 .map(|l| number(&g.y[lines[*l]]).unwrap_or(0.0))
                 .collect();
-            let few: Vec<usize> = (0..at.len()).step_by((at.len() / 36).max(1)).collect();
+            // a first look at few lines, and not at millions of rows
+            let mut few: Vec<usize> = (0..at.len()).step_by((at.len() / 36).max(1)).collect();
+            let size = |i: &usize| k.kids.of(at[*i]).len();
+            if few.iter().map(size).sum::<usize>() > 9_000 {
+                few.sort_by_key(size);
+                let mut sum = 0;
+                let mut n = 0;
+                few.retain(|i| {
+                    sum += size(i);
+                    n += 1;
+                    n <= 12 || sum <= 9_000
+                });
+                few.sort_unstable();
+            }
             let (fa, fy): (Vec<usize>, Vec<f64>) = few.iter().map(|i| (at[*i], y[*i])).unzip();
             for m in ms {
                 if m.count && g.fld.dec > 0 {
@@ -1136,8 +1172,25 @@ pub fn numbers(
             }
         }
         out
-    });
-    got.into_iter().flatten().collect()
+    };
+    // the nearest tables first; when they answer everything the far ones need not be asked
+    let mut got: Vec<(usize, Expr, f32, f64)> = vec![];
+    let mut from = 0;
+    while from < sets.len() {
+        let to = (from + 12).min(sets.len());
+        got.extend(par(to - from, |i| one(from + i)).into_iter().flatten());
+        from = to;
+        let known = |gi: usize| got.iter().any(|x| x.0 == gi && x.3 >= 0.985);
+        if goals
+            .iter()
+            .enumerate()
+            .all(|(gi, g)| g.0.fld.distinct < 6 || known(gi))
+            && goals.iter().any(|g| g.0.fld.distinct >= 6)
+        {
+            break;
+        }
+    }
+    got
 }
 pub fn scaled(e: Expr, k: f64) -> Expr {
     if k == 1.0 {

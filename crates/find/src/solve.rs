@@ -401,6 +401,9 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .collect();
             for deep in [false, true] {
                 let c: Vec<weigh::Way> = par(sets.len(), |i| {
+                    if self.full.db.time.late() {
+                        return vec![];
+                    }
                     weigh::weights(
                         self.full.db,
                         &sets[i],
@@ -422,6 +425,136 @@ impl<'a, 'd> Bench<'a, 'd> {
     }
 
     /// The best rule for a column on the lines of `on`.
+    /// Conditions of one figure tried on the others.
+    pub fn share(&self, open: &[usize], best: &mut [Option<Cand>]) {
+        let mut all: Vec<Pred> = vec![];
+        for &f in open {
+            if let Some(c) = best[f].as_ref().filter(|c| settled(c)) {
+                for p in crate::rows::literals(&c.expr) {
+                    if !all.contains(&p) {
+                        all.push(p);
+                    }
+                }
+            }
+        }
+        all.truncate(24);
+        for &f in open {
+            let Some(old) = best[f].clone().filter(|c| c.fit.all() > 0.8) else {
+                continue;
+            };
+            let have = crate::rows::literals(&old.expr);
+            let more: Vec<(Expr, f32)> = all
+                .iter()
+                .filter(|p| !have.contains(p))
+                .filter_map(|p| Some((narrower(&bare(&old.expr), p)?, old.cost + 3.0)))
+                .collect();
+            if more.is_empty() {
+                continue;
+            }
+            let g = self.full.goal(f);
+            let got = par(more.len(), |i| {
+                self.full.weigh(&g, more[i].0.clone(), more[i].1)
+            });
+            for c in got {
+                let right = |c: &Cand| c.fit.m + c.fit.held_m;
+                let now = best[f].as_ref().map_or(0, right);
+                if right(&c) >= now + 3 && c.fit.held_m >= old.fit.held_m {
+                    best[f] = Some(c);
+                }
+            }
+        }
+    }
+    /// A rule that is right up to some date and wrong from there on: what holds since? The rule for the time
+    /// since is fitted on its first dates and proven on its last.
+    pub fn turned(&mut self, f: usize, old: &Cand) -> Option<Cand> {
+        let g = self.full.goal(f);
+        let ok = self
+            .full
+            .same(&g, &self.full.scope.eval(self.full.db, &old.expr));
+        let mut by: std::collections::BTreeMap<chrono::NaiveDate, (usize, usize)> =
+            Default::default();
+        for (i, d) in self.full.scope.frame.day.iter().enumerate() {
+            let e = by.entry((*d)?).or_default();
+            // a blank or a nought agrees by itself
+            if !g.y[i].is_blank() && number(&g.y[i]) != Some(0.0) {
+                e.0 += ok[i] as usize;
+                e.1 += !ok[i] as usize;
+            }
+        }
+        let days: Vec<(chrono::NaiveDate, (usize, usize))> = by.into_iter().collect();
+        let (right, wrong) = days
+            .iter()
+            .fold((0, 0), |a, d| (a.0 + d.1 .0, a.1 + d.1 .1));
+        let (mut r, mut w) = (0, 0);
+        let mut best = (0, 0, 0, 0);
+        for i in 0..days.len() {
+            if r + (wrong - w) > best.0 {
+                best = (r + wrong - w, i, r, w);
+            }
+            r += days[i].1 .0;
+            w += days[i].1 .1;
+        }
+        let (_, cut, r, w) = best;
+        let (r2, w2) = (right - r, wrong - w);
+        if self.timed {
+            eprintln!(
+                "    turn at {cut} of {}: {r} right {w} wrong, then {r2} and {w2}",
+                days.len()
+            );
+        }
+        if cut < 6
+            || days.len() - cut < 6
+            || r + w < 24
+            || r2 + w2 < 24
+            || r * 100 < (r + w) * 70
+            || r2 * 100 > (r2 + w2) * 60
+        {
+            return None;
+        }
+        let from = days[cut].0;
+        let mut part = |days: &[(chrono::NaiveDate, (usize, usize))]| {
+            let (first, last) = (days[0].0, days[days.len() - 1].0);
+            let test = days[days.len() * 2 / 3].0;
+            let own = (self.full.held.clone(), self.small.held.clone(), self.again);
+            for lab in [&mut self.full, &mut self.small] {
+                lab.held = lab
+                    .scope
+                    .frame
+                    .day
+                    .iter()
+                    .map(|d| d.is_some_and(|d| d >= test))
+                    .collect();
+            }
+            self.again = false;
+            let on = (0..ok.len())
+                .map(|i| self.full.scope.frame.day[i].is_some_and(|d| d >= first && d <= last))
+                .collect();
+            let new = self.solve(f, on, 1);
+            (self.full.held, self.small.held, self.again) = own;
+            if self.timed {
+                let c = new.as_ref();
+                eprintln!(
+                    "    from {first} to {last}: {:?} {:?}",
+                    c.map(|c| (c.fit.rate(), c.fit.held())),
+                    c.map(|c| crate::explain::expr(&c.expr, &[]))
+                );
+            }
+            new.filter(settled)
+        };
+        let new = part(&days[cut..])?;
+        let old = &if r * 100 < (r + w) * 95 {
+            part(&days[..cut])?
+        } else {
+            old.clone()
+        };
+        let since = cmp_pred(Expr::ReportDate, Op::Ge, Expr::Const(Value::Date(from)));
+        let e = Expr::Case {
+            when: vec![(since, new.expr)],
+            otherwise: Box::new(old.expr.clone()),
+        };
+        Some(self.full.weigh(&g, e, old.cost + new.cost + 8.0))
+    }
+
     pub fn solve(&self, f: usize, on: Vec<bool>, depth: usize) -> Option<Cand> {
         let g = self.full.goal_on(f, on.clone());
         if g.probe.is_empty() {
@@ -437,8 +570,9 @@ impl<'a, 'd> Bench<'a, 'd> {
         let mut watch = Watch::new(self.timed);
         let mut partial: Vec<(Expr, f32)> = vec![];
         let ok = |b: &Option<Cand>| {
-            b.as_ref()
-                .is_some_and(|c| settled(c) && c.fit.all() >= self.bar)
+            self.full.db.time.late()
+                || b.as_ref()
+                    .is_some_and(|c| settled(c) && c.fit.all() >= self.bar)
         };
 
         // 1. a column of the row or of a lookup
@@ -523,6 +657,9 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .collect();
             for deep in [false, true] {
                 let mut c: Vec<weigh::Way> = par(self.sets.len().min(24), |i| {
+                    if db.time.late() {
+                        return vec![];
+                    }
                     let k = &self.sets[i];
                     if k.cost > if deep { 12.0 } else { 20.0 } {
                         return vec![];
@@ -608,6 +745,9 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .take(260)
                 .collect();
             let c: Vec<weigh::Way> = par(self.sets.len(), |i| {
+                if db.time.late() {
+                    return vec![];
+                }
                 weigh::joined(db, &self.sets[i], &s, &train)
             })
             .into_iter()
@@ -626,7 +766,8 @@ impl<'a, 'd> Bench<'a, 'd> {
             if ok(&best) {
                 return best;
             }
-            if let Some(c) = text::assemble(&s, &s.probe, &self.words) {
+            let words: Vec<&Word> = self.words.iter().collect();
+            if let Some(c) = text::assemble(&s, &s.probe, &words) {
                 self.judge(&g, vec![c], &mut best);
                 if ok(&best) {
                     return best;
@@ -772,7 +913,32 @@ impl<'a, 'd> Bench<'a, 'd> {
         .filter(|x| seen.insert(x.2.iter().fold(1, |h, b| mix(h, *b as u64))))
         .collect();
         let text = g.fld.is == Is::Text;
+        // only what occurs in the texts can be a piece of them
+        let written: Vec<(usize, String)> = s
+            .probe
+            .iter()
+            .map(|i| (*i, show(&s.y[*i]).to_uppercase()))
+            .collect();
+        let near: Vec<&Word> = self
+            .words
+            .iter()
+            .filter(|w| {
+                text && written
+                    .iter()
+                    .filter(|(i, t)| {
+                        let p = show(&w.v[*i]).to_uppercase();
+                        let p = p.trim().trim_start_matches('0');
+                        !p.is_empty() && t.contains(p)
+                            || matches!(&w.v[*i], Value::Date(_) | Value::DateTime(_))
+                    })
+                    .nth(2)
+                    .is_some()
+            })
+            .collect();
         let mut found: Vec<(f32, Expr, Vec<(Expr, f32)>, f32)> = par(sw.len(), |si| {
+            if db.time.late() {
+                return None;
+            }
             let (e, ids, cost, pick) = &sw[si];
             let words: Vec<Word> = match pick {
                 Some(p) if text => self.pick_words(*p),
@@ -786,8 +952,9 @@ impl<'a, 'd> Bench<'a, 'd> {
                     .filter(|i| s.on[*i] && !small.held[*i] && ids[*i] == kind)
                     .take(24)
                     .collect();
-                let near = text::assemble(s, &at, &words);
-                let (e, c) = near.or_else(|| text::assemble(s, &at, &self.words))?;
+                let own: Vec<&Word> = words.iter().collect();
+                let got = text::assemble(s, &at, &own);
+                let (e, c) = got.or_else(|| text::assemble(s, &at, &near))?;
                 Some(judge(small, s, e, c))
             };
             let k = kinds(small, s, ids, e, *cost, &xs, &more)?;
@@ -870,7 +1037,7 @@ fn kinds(
     let mut own: Vec<Way> = vec![];
     // kind, word or number of a rule (own ones after `xs`), lines right, lines
     let mut how: Vec<(Key, Result<Value, usize>, usize, usize)> = vec![];
-    let (mut hit, mut price) = (0usize, cost + 2.0);
+    let (mut hit, mut price, mut seen) = (0usize, cost + 2.0, 0usize);
     let mut used: Vec<usize> = vec![];
     let word = 1.0 + (g.fld.distinct as f32).max(2.0).log2();
     for (k, at) in &by {
@@ -901,6 +1068,10 @@ fn kinds(
         hit += b.0;
         price += b.2;
         how.push((*k, b.1, b.0, at.len()));
+        seen += at.len();
+        if (hit + total - seen) * 100 < total * 60 {
+            return None;
+        }
     }
     if hit * 100 < total * 60 {
         return None;
@@ -1017,6 +1188,40 @@ fn kinds(
             .map(|i| (way(i).0.clone(), way(i).1))
             .collect(),
     })
+}
+
+/// The same total over fewer rows, when the condition is about the rows it adds up.
+fn narrower(e: &Expr, p: &Pred) -> Option<Expr> {
+    match e {
+        Expr::Agg {
+            f,
+            of,
+            over,
+            filter,
+        } => {
+            let mut used = vec![];
+            pred_aliases(p, &mut used);
+            let own = match over {
+                Some(o) => used
+                    .iter()
+                    .all(|a| *a == "child" || o.joins.iter().any(|j| j.alias == *a)),
+                None => true,
+            };
+            own.then(|| Expr::Agg {
+                f: *f,
+                of: of.clone(),
+                over: over.clone(),
+                filter: and(vec![filter.clone(), p.clone()]),
+            })
+        }
+        Expr::Call { f, args } if !args.is_empty() => {
+            let first = narrower(&args[0], p)?;
+            let mut a = vec![first];
+            a.extend(args[1..].iter().cloned());
+            Some(call(*f, a))
+        }
+        _ => None,
+    }
 }
 
 /// Without the rounding and blanking put around it.

@@ -1,5 +1,5 @@
 //! What counts as "the same value": normalised keys and the comparison of a book cell with a computed one.
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, Timelike};
 use model::Value;
 
 pub type Key = u64;
@@ -62,7 +62,9 @@ pub fn date_key(d: NaiveDate) -> Key {
 pub fn text_number(s: &str) -> Option<f64> {
     let s = s.trim();
     let b = s.as_bytes();
-    if b.is_empty() || b.len() > 15 {
+    // zeros in front do not count: keys of eighteen places are common
+    let zeros = b.iter().take_while(|c| **c == b'0').count();
+    if b.is_empty() || b.len() - zeros > 15 || b.len() > 40 {
         return None;
     }
     let mut dot = false;
@@ -273,14 +275,8 @@ pub fn show(v: &Value) -> String {
         }
         Value::Text(t) => t.trim().to_string(),
         Value::Date(d) => d.format("%Y-%m-%d").to_string(),
-        Value::DateTime(t) => day_or_time(t),
-    }
-}
-fn day_or_time(t: &NaiveDateTime) -> String {
-    if t.time().num_seconds_from_midnight() == 0 {
-        t.date().format("%Y-%m-%d").to_string()
-    } else {
-        t.format("%Y-%m-%d %H:%M:%S").to_string()
+        // a rule that needs text of a moment gets its day, here and wherever rules are run
+        Value::DateTime(t) => t.date().format("%Y-%m-%d").to_string(),
     }
 }
 

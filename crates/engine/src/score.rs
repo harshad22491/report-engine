@@ -139,11 +139,12 @@ fn nothing(heading: &str) -> FieldFinding {
 }
 pub fn score(
     dir: &Path,
-    verbose: bool,
+    opts: &find::Opts,
     only: Option<String>,
     given: Option<String>,
     progress: find::Progress,
 ) -> Result<(), String> {
+    let verbose = opts.verbose;
     let path = |p: &str| dir.join(p).to_string_lossy().to_string();
     let answers: Answers = serde_json::from_slice(
         &std::fs::read(path("exam/answers.json")).map_err(|e| e.to_string())?,
@@ -163,7 +164,7 @@ pub fn score(
         regions.retain(|r| books.contains(&r.workbook));
     }
     let findings = match given {
-        None => find::find_in(&store, &regions, &find::Opts { verbose }, progress),
+        None => find::find_in(&store, &regions, opts, progress),
         Some(p) => {
             let all: Vec<Finding> =
                 serde_json::from_slice(&std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?)

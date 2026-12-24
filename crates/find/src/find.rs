@@ -21,7 +21,10 @@ macro_rules! say {
 pub struct Opts {
     /// Print what is tried (to tune the finder, never in the product).
     pub verbose: bool,
+    /// How long the whole search may take; ten minutes when nothing is said. What is found by then is returned.
+    pub minutes: Option<f64>,
 }
+/// Told when a report begins, and what came of it when it ends.
 pub type Progress<'p> = &'p (dyn Fn(&str, f32) + Sync);
 
 pub fn find(db: &Database, regions: &[Region], opts: &Opts, progress: Progress) -> Vec<Finding> {
@@ -31,16 +34,201 @@ pub fn find(db: &Database, regions: &[Region], opts: &Opts, progress: Progress) 
 pub fn find_in(db: &Store, regions: &[Region], opts: &Opts, progress: Progress) -> Vec<Finding> {
     say!(opts, "tables packed in {} MB", db.bytes() >> 20);
     let db = Db::new(db);
-    regions
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            progress(&r.id, i as f32 / regions.len() as f32);
-            let f = region(&db, r, opts);
+    let end = (opts.minutes.unwrap_or(10.0).max(0.01) * 60_000.0) as u64;
+    let mut out: Vec<Option<Finding>> = vec![None; regions.len()];
+    let mut jobs: Vec<Job> = jobs(regions);
+    // short reports first: what they do not need goes to the long ones
+    jobs.sort_by(|a, b| a.work.total_cmp(&b.work));
+    let (mut done, all) = (0, jobs.len().max(1));
+    // reports that ran out of time get what is left in the end
+    for round in 0..2 {
+        if jobs.is_empty() {
+            break;
+        }
+        let mut again = vec![];
+        let mut work: f64 = jobs.iter().map(|j| j.work).sum();
+        for (k, mut job) in jobs.into_iter().enumerate() {
+            let left = end.saturating_sub(db.time.ms());
+            let share = (left as f64 * (job.work / work).min(1.0)) as u64;
+            work -= job.work;
+            if round == 1 && share < job.had * 3 / 2 {
+                continue;
+            }
+            let part = |k: usize| (k as f32 / all as f32).min(1.0);
+            let r = job.all.as_ref().unwrap_or(&regions[job.of[0]]);
+            progress(&r.id, part(if round == 0 { k } else { done }));
+            let from = db.time.ms();
+            let (f, late) = db.time.within(share, || {
+                let f = region(&db, r, opts);
+                (f, db.time.late())
+            });
             db.tidy();
-            f
+            done += (round == 0) as usize;
+            let took = db.time.ms() - from;
+            progress(&told(&f, took, late), part(done));
+            if job.all.is_some() && !clear(&f) {
+                // the lists are not one after all: each for itself
+                let lists: Vec<Job> = job.of.iter().map(|i| Job::one(regions, *i)).collect();
+                for (i, f) in job.of.iter().zip(apart(regions, &job.of, &f)) {
+                    out[*i] = Some(f);
+                }
+                again.extend(lists);
+                continue;
+            }
+            if round == 1 {
+                let old: usize = job
+                    .of
+                    .iter()
+                    .map(|i| out[*i].as_ref().map_or(0, rules_in))
+                    .sum();
+                if rules_in(&f) * job.of.len() < old {
+                    continue;
+                }
+            }
+            for (i, f) in job.of.iter().zip(apart(regions, &job.of, &f)) {
+                out[*i] = Some(f);
+            }
+            if late {
+                job.had = share;
+                again.push(job);
+            }
+        }
+        jobs = again;
+    }
+    out.into_iter()
+        .zip(regions)
+        .map(|(f, r)| {
+            f.unwrap_or_else(|| Finding {
+                region: r.id.clone(),
+                ..Default::default()
+            })
         })
         .collect()
+}
+/// One list to explain, or several with the same headings taken as one.
+struct Job {
+    of: Vec<usize>,
+    all: Option<Region>,
+    work: f64,
+    /// The time it had and used up.
+    had: u64,
+}
+impl Job {
+    fn one(regions: &[Region], i: usize) -> Job {
+        Job {
+            of: vec![i],
+            all: None,
+            work: effort(&regions[i]),
+            had: 0,
+        }
+    }
+}
+fn effort(r: &Region) -> f64 {
+    let own = r
+        .fields
+        .iter()
+        .filter(|f| !f.derived && f.formula.as_ref().is_none_or(|x| x.1 < 0.5))
+        .count();
+    (own + 2) as f64 * (r.rows.len().min(1200) as f64 + 60.0).sqrt()
+}
+/// Blocks of one workbook with the same headings are one long list: thirty days next to each other need one
+/// search, not thirty, and a rule shows better on all of them.
+fn jobs(regions: &[Region]) -> Vec<Job> {
+    let head = |r: &Region| -> Vec<(String, bool)> {
+        r.fields
+            .iter()
+            .map(|f| (f.heading.trim().to_uppercase(), f.derived))
+            .collect()
+    };
+    let mut by: Vec<(Vec<usize>, Vec<(String, bool)>)> = vec![];
+    for (i, r) in regions.iter().enumerate() {
+        let h = head(r);
+        let same = by.iter_mut().find(|(of, k)| {
+            let o = &regions[of[0]];
+            *k == h && o.workbook == r.workbook && o.layout == r.layout
+        });
+        match same {
+            Some(b) => b.0.push(i),
+            None => by.push((vec![i], h)),
+        }
+    }
+    let mut out = vec![];
+    for (of, _) in by {
+        let n: usize = of.iter().map(|i| regions[*i].rows.len()).sum();
+        if of.len() < 3 || n / of.len() > 400 {
+            out.extend(of.into_iter().map(|i| Job::one(regions, i)));
+            continue;
+        }
+        let mut all = regions[of[0]].clone();
+        all.rows = of
+            .iter()
+            .flat_map(|i| regions[*i].rows.iter().cloned())
+            .collect();
+        all.id = format!("{} and {} like it", all.id, of.len() - 1);
+        out.push(Job {
+            work: effort(&all),
+            of,
+            all: Some(all),
+            had: 0,
+        });
+    }
+    out
+}
+fn rules_in(f: &Finding) -> usize {
+    let rule = |s: &&FieldFinding| matches!(s.source, Source::Rule(_) | Source::RuleThenTyped(_));
+    f.fields.iter().filter(rule).count()
+}
+/// Its rows are known and some column has a rule.
+fn clear(f: &Finding) -> bool {
+    f.rowset.is_some() && f.score.rows_found * 10 >= f.score.rows * 9 && rules_in(f) > 0
+}
+/// What was found for several lists as one, for each of them.
+fn apart(regions: &[Region], of: &[usize], f: &Finding) -> Vec<Finding> {
+    if of.len() == 1 {
+        return vec![f.clone()];
+    }
+    let mut out: Vec<Finding> = of
+        .iter()
+        .map(|i| Finding {
+            region: regions[*i].id.clone(),
+            mistakes: vec![],
+            ..f.clone()
+        })
+        .collect();
+    let mut home: std::collections::HashMap<&str, usize> = Default::default();
+    for (k, i) in of.iter().enumerate() {
+        for c in regions[*i].rows.iter().flat_map(|r| &r.cells) {
+            if !c.at.is_empty() {
+                home.entry(&c.at).or_insert(k);
+                if let Some((sheet, _)) = c.at.rsplit_once('!') {
+                    home.entry(sheet).or_insert(k);
+                }
+            }
+        }
+    }
+    for m in &f.mistakes {
+        out[home.get(m.at.as_str()).copied().unwrap_or(0)]
+            .mistakes
+            .push(m.clone());
+    }
+    out
+}
+/// One line about a finished report.
+fn told(f: &Finding, ms: u64, late: bool) -> String {
+    format!(
+        "{}: {} of {} columns have a rule, {} of {} rows found, {} s{}",
+        f.region,
+        rules_in(f),
+        f.fields.len(),
+        f.score.rows_found,
+        f.score.rows,
+        ms.div_ceil(1000),
+        if late {
+            ", stopped: its time was up"
+        } else {
+            ""
+        }
+    )
 }
 
 struct Answer<'a, 'd> {
@@ -48,6 +236,8 @@ struct Answer<'a, 'd> {
     /// Best rule per field, worked out on the shape's lines.
     best: Vec<Option<Cand>>,
     total: f32,
+    /// The shape on every line, when it was solved on a part of them.
+    whole: Option<Shape<'a, 'd>>,
 }
 
 pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
@@ -82,11 +272,15 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
     }
     let clock = Clock::new(opts.verbose);
     let mut hits = anchor::hits(db, &reg);
-    let given = names::given(db, &mut reg, &hits);
+    let given = db.time.share(0.1, || names::given(db, &mut reg, &hits));
     if let Some((f, n)) = &given {
         say!(opts, "  names {} {:?}", reg.f[*f].heading, n);
         hits = anchor::hits(db, &reg);
     }
+    if db.time.share(0.15, || names::pieces(db, &mut reg, &hits)) {
+        hits = anchor::hits(db, &reg);
+    }
+    *db.near.write().unwrap() = anchor::near(db, &reg, &hits);
     clock.lap("hits");
     if opts.verbose {
         for (i, f) in reg.f.iter().enumerate() {
@@ -111,10 +305,15 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
     }
     let cand = candidates(db, &reg, &hits);
     clock.lap("candidates");
-    let anchors: Vec<Anchor> = par(cand.len(), |i| anchor(db, &reg, &hits, cand[i]))
+    let anchors: Vec<Anchor> = db.time.share(0.35, || {
+        par(cand.len(), |i| {
+            // the likeliest is always tried
+            (i == 0 || !db.time.late()).then(|| anchor(db, &reg, &hits, cand[i]))?
+        })
         .into_iter()
         .flatten()
-        .collect();
+        .collect()
+    });
     clock.lap("anchors");
     let n = reg.n() as f32;
     let mut order: Vec<(f32, usize)> = anchors
@@ -160,7 +359,12 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
         .collect();
     order.sort_by(|a, b| b.0.total_cmp(&a.0));
     let open: Vec<usize> = (0..reg.f.len())
-        .filter(|f| reg.f[*f].known.is_none() && !reg.f[*f].derived && special(&reg, *f).is_none())
+        .filter(|f| {
+            let x = &reg.f[*f];
+            // a name over a block belongs to the lines under it as much as a column does
+            let own = !x.derived || Some(*f) != reg.day && x.is == Is::Text && x.distinct > 1;
+            !x.helper && x.known.is_none() && own && special(&reg, *f).is_none()
+        })
         .filter(|f| {
             // one column alone, while tuning
             let only = std::env::var("FIND_ONLY").ok().filter(|_| opts.verbose);
@@ -170,11 +374,15 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
     let mut answers: Vec<Answer> = vec![];
     let top = order.first().map_or(0.0, |x| x.0);
     let mut shapes: Vec<(f64, Shape)> = vec![];
+    let (began, room) = (db.time.ms(), db.time.left());
     for (q, i) in order
         .iter()
         .filter(|x| x.0 > 0.0 && x.0 >= top * 0.35)
         .take(6)
     {
+        if !shapes.is_empty() && db.time.ms() - began > room / 4 {
+            break;
+        }
         if let Some(s) = rows::single(db, &reg, &anchors[*i]) {
             let f1 = 2.0 * s.found as f64 / (s.found + s.extra + reg.n()) as f64;
             if f1 < 0.2 && reg.day.is_some() {
@@ -202,7 +410,12 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
     }
     shapes.sort_by(|a, b| b.0.total_cmp(&a.0));
     if let Some((_, s)) = shapes.into_iter().next() {
-        answers.push(solve_all(db, &reg, s, &open, &hits, opts));
+        // the rest may be needed to try many rows to a line
+        let part = if s.sure { 0.9 } else { 0.55 };
+        answers.push(
+            db.time
+                .share(part, || solve_all(db, &reg, s, &open, &hits, opts)),
+        );
         clock.lap("columns");
     }
     // many rows to a line?
@@ -226,16 +439,21 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
         let mut plans = rows::plans(db, &reg, &anchors, false);
         plans.truncate(48);
         clock.lap("plans");
-        let mut tried: Vec<(f64, usize, Pred)> = par(plans.len(), |i| {
-            rows::group_filter(db, &reg, &plans[i], &numbers)
-                .map(|(p, v)| (v + plans[i].quality * 0.5, i, p))
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut tried: Vec<(f64, usize, Pred, Vec<Pred>)> = db.time.share(0.4, || {
+            par(plans.len(), |i| {
+                if db.time.late() {
+                    return None;
+                }
+                rows::group_filter(db, &reg, &plans[i], &numbers)
+                    .map(|(p, v, some)| (v + plans[i].quality * 0.5, i, p, some))
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        });
         tried.sort_by(|a, b| b.0.total_cmp(&a.0));
         clock.lap("group filters");
-        for (v, i, p) in tried.iter().take(4) {
+        for (v, i, p, _) in tried.iter().take(4) {
             say!(
                 opts,
                 "  plan {} {:?} by {:?} value {:.1} filter {}",
@@ -250,10 +468,15 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
                 explain::pred(p, &[])
             );
         }
-        if let Some((_, i, p)) = tried.first() {
+        if let Some((_, i, p, some)) = tried.first() {
+            let p = &rows::sieve(db, &reg, &plans[*i], p, some).unwrap_or(p.clone());
             if let Some(s) = rows::grouped(db, &reg, &plans[*i], p, 1200) {
                 say!(opts, "  group found {} extra {}", s.found, s.extra);
-                answers.push(solve_all(db, &reg, s, &open, &hits, opts));
+                let mut a = solve_all(db, &reg, s, &open, &hits, opts);
+                if reg.n() > 1200 {
+                    a.whole = rows::grouped(db, &reg, &plans[*i], p, usize::MAX);
+                }
+                answers.push(a);
                 clock.lap("group columns");
             }
         }
@@ -358,7 +581,19 @@ fn solve_all<'a, 'd>(
             b.bar = level - 0.005;
             b.again = false;
         }
-        for &f in open {
+        for (at, &f) in open.iter().enumerate() {
+            // every column gets its share of the time, twice over while others need less
+            if pass > 0 && db.time.late() {
+                break;
+            }
+            let more = open[at + 1..]
+                .iter()
+                .filter(|f| !best[**f].as_ref().is_some_and(settled))
+                .count();
+            let slice = match db.time.left() {
+                u64::MAX => u64::MAX,
+                l => l / (more as u64 + 1) * if more > 0 { 2 } else { 1 },
+            };
             let done = best[f].as_ref().is_some_and(settled);
             let below = |c: &Cand| {
                 let n = (c.fit.n + c.fit.held_n) as f64;
@@ -368,17 +603,20 @@ fn solve_all<'a, 'd>(
                 continue;
             }
             let mut c = None;
-            if pass > 0 && reg.f[f].is == Is::Number {
-                let s = sums.get_or_insert_with(|| kids::running(db, &b.small.scope, &shape.rule));
-                let mut w = Watch::new(b.timed);
-                c = b.solve_running(f, s);
-                w.lap("running");
-            }
-            if !c.as_ref().is_some_and(settled) || pass == 2 {
-                if let Some(d) = b.solve(f, all.clone(), pass) {
-                    better(&mut c, d);
+            db.time.within(slice, || {
+                if pass > 0 && reg.f[f].is == Is::Number {
+                    let s =
+                        sums.get_or_insert_with(|| kids::running(db, &b.small.scope, &shape.rule));
+                    let mut w = Watch::new(b.timed);
+                    c = b.solve_running(f, s);
+                    w.lap("running");
                 }
-            }
+                if !c.as_ref().is_some_and(settled) || pass == 2 {
+                    if let Some(d) = b.solve(f, all.clone(), pass) {
+                        better(&mut c, d);
+                    }
+                }
+            });
             if let Some(c) = c {
                 if settled(&c) && !done {
                     b.learn(&c);
@@ -396,6 +634,31 @@ fn solve_all<'a, 'd>(
                     explain::expr(&c.expr, &[])
                 ))
             ));
+        }
+    }
+    let on_time = !db.time.late();
+    // a condition the neighbours have may be missed where few rows tell
+    b.share(open, &mut best);
+    // ways of working change on a date
+    let mut news = false;
+    for &f in open.iter().filter(|_| on_time) {
+        if let Some(old) = best[f].clone().filter(|c| !settled(c) && c.fit.all() > 0.3) {
+            if let Some(c) = b.turned(f, &old).filter(settled) {
+                b.learn(&c);
+                best[f] = Some(c);
+                news = true;
+                clock.lap(&format!("turned {}", reg.f[f].heading));
+            }
+        }
+    }
+    if news {
+        let s = kids::running(db, &b.small.scope, &shape.rule);
+        for &f in open {
+            if reg.f[f].is == Is::Number && !best[f].as_ref().is_some_and(settled) {
+                if let Some(c) = b.solve_running(f, &s) {
+                    better(&mut best[f], c);
+                }
+            }
         }
     }
     if opts.verbose {
@@ -416,7 +679,12 @@ fn solve_all<'a, 'd>(
         .map(|c| c.worth().max(0.0) / (c.fit.n.max(1) as f32))
         .sum::<f32>()
         * covered.min(1.0);
-    Answer { shape, best, total }
+    Answer {
+        shape,
+        best,
+        total,
+        whole: None,
+    }
 }
 
 fn plain_finding(f: &Fld, source: Source, confidence: f64) -> FieldFinding {
@@ -486,7 +754,7 @@ fn special(reg: &Reg, f: usize) -> Option<Source> {
                     hit * 10 >= starts.len() * 9 && changes * 10 <= starts.len() * 12 + 10
                 };
                 let mut o: Vec<usize> = (0..reg.f.len())
-                    .filter(|i| *i != f && reg.f[*i].distinct > 1)
+                    .filter(|i| *i != f && reg.f[*i].distinct > 1 && !reg.f[*i].helper)
                     .collect();
                 o.sort_by_key(|i| (!reg.f[*i].derived, *i));
                 o.into_iter()
@@ -519,7 +787,7 @@ fn beyond_chance(fl: &Fld, x: &[Value], line: &[usize], fit: &Fit) -> f64 {
 fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opts) -> Finding {
     let n = reg.n();
     let Some(mut a) = best else {
-        for (i, f) in reg.f.iter().enumerate() {
+        for (i, f) in reg.f.iter().enumerate().filter(|x| !x.1.helper) {
             let s = f
                 .known
                 .clone()
@@ -539,8 +807,32 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
     // which rows a report has comes first: figures beside the wrong rows prove nothing
     let f1 = 2.0 * a.shape.found as f64 / (a.shape.found + a.shape.extra + n) as f64;
     // rows picked by hand from a table that has them all are known too, though no rule picks them
-    let one_each = !a.shape.daily && !a.shape.group && a.shape.found * 100 >= n * 95;
+    // unless the row was chosen by the one number it is then said to explain
+    let told_by = a
+        .best
+        .iter()
+        .zip(&reg.f)
+        .filter(|(c, _)| c.as_ref().is_some_and(settled))
+        .map(|(_, f)| {
+            if f.is == Is::Text && f.distinct > 3 {
+                2
+            } else {
+                1
+            }
+        })
+        .sum::<usize>();
+    let one_each = !a.shape.daily && !a.shape.group && a.shape.found * 100 >= n * 95 && told_by > 1;
     let rows_known = a.shape.sure || f1 >= 0.8 || one_each;
+    // how right the rules of this workbook usually are: the rest of it is slips of people
+    let mut r: Vec<f64> = a
+        .best
+        .iter()
+        .flatten()
+        .filter(|c| settled(c) && c.worth() > 60.0)
+        .map(|c| c.fit.all())
+        .collect();
+    r.sort_by(|a, b| a.total_cmp(b));
+    let usual = if r.len() >= 3 { r[r.len() / 2] } else { 0.0 };
     let mut rules: Vec<Expr> = vec![];
     let mut shown: Vec<(usize, Expr, f64)> = vec![];
     if let Some(d) = reg.day.filter(|_| a.shape.group || a.shape.daily) {
@@ -549,28 +841,26 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
             c.expr = Expr::ReportDate;
         }
     }
-    for (i, f) in reg.f.iter().enumerate() {
+    for (i, f) in reg.f.iter().enumerate().filter(|x| !x.1.helper) {
         if let Some(s) = f.known.clone().or_else(|| special(reg, i)) {
             out.fields.push(plain_finding(f, s, 0.98));
             continue;
         }
-        if f.derived {
+        // a name over a block with a rule goes on like any column
+        let ruled = a.best[i]
+            .as_ref()
+            .is_some_and(|c| settled(c) && f.is == Is::Text);
+        if f.derived && !ruled {
             let day = Some(i) == reg.day;
             let mut ff = plain_finding(f, Source::Rule(Expr::ReportDate), 0.98);
             ff.explain = "The report date.".into();
             if !day {
-                // an entity across the top, or the month of the sheet
-                match a.best[i].clone() {
-                    Some(c) => ff.source = Source::Rule(c.expr),
-                    None => {
-                        ff.source = Source::Unsure {
-                            best: None,
-                            why: "Taken from the layout of the sheet.".into(),
-                        };
-                        ff.confidence = 0.0;
-                        ff.explain = "Taken from the layout of the sheet.".into();
-                    }
-                }
+                ff.source = Source::Unsure {
+                    best: None,
+                    why: "Taken from the layout of the sheet.".into(),
+                };
+                ff.confidence = 0.0;
+                ff.explain = "Taken from the layout of the sheet.".into();
             }
             out.fields.push(ff);
             continue;
@@ -599,7 +889,28 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
             held_matched: c.fit.held_m,
             ..Default::default()
         };
-        let (source, confidence, text) = if !rows_known && all >= 0.5 && k > 0.35 {
+        let (source, confidence, text) = if rows_known
+            && all >= 0.75
+            && all < usual - 0.035
+            && k > 0.35
+            && c.worth() > 0.0
+            && !(all < 0.9 && plain(&c.expr))
+        {
+            let why = format!(
+                "The nearest thing in the database, {words}, is right on {:.0}% of the rows, while the other \
+                 columns of this report are right on {:.0}%: something is missing in it.",
+                all * 100.0,
+                usual * 100.0
+            );
+            (
+                Source::Unsure {
+                    best: Some(c.expr.clone()),
+                    why: why.clone(),
+                },
+                all * 0.5,
+                why,
+            )
+        } else if !rows_known && all >= 0.5 && k > 0.35 {
             let why =
                 format!("Looks like {words}, but which rows this report has is not clear yet.");
             (
@@ -630,10 +941,18 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
         {
             (Source::RuleThenTyped(c.expr.clone()), 0.5 * (all + held), format!("The database gives a first value, {words}; people change it on about {:.0}% of the rows.", (1.0 - all) * 100.0))
         } else if all >= 0.5 && k > 0.35 && c.worth() > 0.0 {
+            let why = if all > 0.95 {
+                format!("The database gives {words}, but the values differ too little to tell a rule from luck.")
+            } else {
+                format!("The nearest thing in the database, {words}, is right on only {:.0}% of the rows.", all * 100.0)
+            };
             (
-                Source::Unsure { best: Some(c.expr.clone()), why: format!("The nearest thing in the database, {words}, is right on only {:.0}% of the rows.", all * 100.0) },
+                Source::Unsure {
+                    best: Some(c.expr.clone()),
+                    why: why.clone(),
+                },
                 all * 0.5,
-                format!("Not certain. The nearest thing in the database, {words}, is right on only {:.0}% of the rows.", all * 100.0),
+                format!("Not certain. {why}"),
             )
         } else {
             let why = "Typed by people: nothing in the database gives these values.".to_string();
@@ -725,9 +1044,22 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
     let mut r: Vec<f64> = shown.iter().map(|s| s.2).collect();
     r.sort_by(|a, b| a.total_cmp(b));
     let level = r.get(r.len() / 2).copied().unwrap_or(1.0);
-    wrong_cells(db, reg, &a.shape, &shown, level - 0.012, &mut out);
-    wrong_rows(reg, &a.shape, &mut out);
+    // the rules were found on some of the lines; what is wrong shows on all of them
+    let whole = a.whole.take().unwrap_or(a.shape);
+    let done = wrong_lines(db, reg, &whole, &shown, &mut out);
+    wrong_cells(db, reg, &whole, &shown, level - 0.012, &done, &mut out);
+    wrong_rows(reg, &whole, &done, &mut out);
     out
+}
+/// A column of the row or of a lookup, at most written another way: what people correct by hand.
+fn plain(e: &Expr) -> bool {
+    match e {
+        Expr::Col { .. } => true,
+        Expr::Call { args, .. } => {
+            args.iter().any(plain) && args.iter().all(|a| plain(a) || matches!(a, Expr::Const(_)))
+        }
+        _ => false,
+    }
 }
 /// A total that is often off lacks a condition; it is not a figure people correct by hand.
 fn adds_up(e: &Expr) -> bool {
@@ -865,6 +1197,7 @@ fn wrong_cells(
     s: &Shape,
     rules: &[(usize, Expr, f64)],
     bar: f64,
+    done: &Told,
     out: &mut Finding,
 ) {
     let lab = &s.lab;
@@ -882,6 +1215,9 @@ fn wrong_cells(
                 continue;
             }
             let r = lab.line[i];
+            if done.records.contains(&r) {
+                continue;
+            }
             let above = if i > 0 && lab.line[i - 1] + 1 == r {
                 Some(&x[i - 1])
             } else {
@@ -912,7 +1248,154 @@ fn wrong_cells(
     }
 }
 
-fn wrong_rows(reg: &Reg, s: &Shape, out: &mut Finding) {
+/// Lines whose mistake is told already, and rows that are not missing but written under another name.
+#[derive(Default)]
+struct Told {
+    records: std::collections::HashSet<usize>,
+    missing: std::collections::HashSet<usize>,
+}
+
+/// When most figures of a line are off at once, the figures are right and the line's date or name is wrong.
+fn wrong_lines(
+    db: &Db,
+    reg: &Reg,
+    s: &Shape,
+    rules: &[(usize, Expr, f64)],
+    out: &mut Finding,
+) -> Told {
+    let mut told = Told::default();
+    let Some(day) = reg.day.filter(|_| s.sure && s.daily) else {
+        return told;
+    };
+    let lab = &s.lab;
+    // figures that say something about the line: not its date, not its name
+    let mut off: Map<u64, (usize, usize)> = Map::default();
+    for (f, e, _) in rules.iter().filter(|r| reg.f[r.0].is == Is::Number) {
+        let x = lab.scope.eval(db, e);
+        let same = lab.same(&lab.goal(*f), &x);
+        for (l, r) in lab.line.iter().enumerate() {
+            let o = off.entry(*r as u64).or_default();
+            o.0 += !same[l] as usize;
+            o.1 += 1;
+        }
+    }
+    let odd = |r: usize| {
+        off.get(&(r as u64))
+            .is_some_and(|o| o.0 >= 2 && o.0 * 2 >= o.1)
+    };
+    let strange: std::collections::HashSet<usize> = s.strange.iter().copied().collect();
+    let keys: Vec<usize> = (0..reg.f.len())
+        .filter(|f| *f != day && s.missing.iter().any(|m| !m.0[*f].is_blank()))
+        .collect();
+    let key_of = |r: usize| -> Vec<Key> { keys.iter().map(|f| reg.f[*f].keys[r]).collect() };
+    let missing: Vec<(Vec<Key>, chrono::NaiveDate)> = s
+        .missing
+        .iter()
+        .map(|(v, d)| (keys.iter().map(|f| key(&v[*f])).collect(), *d))
+        .collect();
+    let mut say = |f: usize, r: usize, x: Value, why: String, kind: MistakeKind| {
+        out.mistakes.push(Mistake {
+            at: reg.at(f, r).to_string(),
+            heading: reg.f[f].heading.clone(),
+            in_book: reg.f[f].y[r].clone(),
+            expected: x,
+            kind,
+            explain: why,
+            confidence: 0.85,
+        });
+    };
+    // the date: its neighbours on the sheet share another one
+    if !reg.f[day].derived {
+        for r in 1..reg.n().saturating_sub(1) {
+            let (Some(a), Some(b)) = (reg.d[r - 1], reg.d[r + 1]) else {
+                continue;
+            };
+            let near = reg.sheet(r - 1) == reg.sheet(r) && reg.sheet(r) == reg.sheet(r + 1);
+            if !near {
+                continue;
+            }
+            let k = key_of(r);
+            // the line the database has on the neighbours' day
+            let open = |d: chrono::NaiveDate| {
+                (0..missing.len()).find(|m| missing[*m].1 == d && missing[*m].0 == k)
+            };
+            let bad = strange.contains(&r) || odd(r);
+            let other = |d: chrono::NaiveDate| reg.d[r] != Some(d);
+            let a = match (open(a), open(b)) {
+                _ if a == b && other(a) && (bad || open(a).is_some()) => a,
+                (Some(_), None) if other(a) && bad => a,
+                (None, Some(_)) if other(b) && bad => b,
+                _ => continue,
+            };
+            told.records.insert(r);
+            told.missing.extend(open(a));
+            say(
+                day,
+                r,
+                Value::Date(a),
+                format!(
+                    "The rows next to it are of {}, and the figures of this row belong to that day too.",
+                    a.format("%d/%m/%Y")
+                ),
+                MistakeKind::WrongDay,
+            );
+        }
+    }
+    // the name: the database has a line that day which nobody wrote, and this one it does not have
+    if let [f] = keys[..] {
+        let own = reg.f[f].of.unwrap_or(f);
+        let mut twice: Map<Key, Vec<usize>> = Map::default();
+        for r in 0..reg.n() {
+            if let Some(d) = reg.d[r] {
+                twice
+                    .entry(mix(date_key(d), reg.f[f].keys[r]))
+                    .or_default()
+                    .push(r);
+            }
+        }
+        for r in 0..reg.n() {
+            let Some(d) = reg.d[r].filter(|_| !told.records.contains(&r)) else {
+                continue;
+            };
+            let double = twice
+                .get(&mix(date_key(d), reg.f[f].keys[r]))
+                .is_some_and(|t| t.len() > 1);
+            if !(strange.contains(&r) || double && odd(r)) {
+                continue;
+            }
+            // how the workbook writes the lines that are missing that day
+            let open: Vec<(usize, Value)> = (0..missing.len())
+                .filter(|m| missing[*m].1 == d && !told.missing.contains(m))
+                .filter_map(|m| {
+                    let i = (0..reg.n()).find(|i| reg.f[f].keys[*i] == missing[m].0[0])?;
+                    Some((m, reg.f[own].y[i].clone()))
+                })
+                .collect();
+            let y = &reg.f[own].y[r];
+            let above = (r > 0).then(|| &reg.f[own].y[r - 1]);
+            let judged: Vec<_> = open
+                .iter()
+                .map(|(_, x)| mistakes::judge(&reg.f[own], y, x, above, double))
+                .collect();
+            use MistakeKind::*;
+            let slips: Vec<usize> = (0..open.len())
+                .filter(|i| matches!(judged[*i].0, Typo | DigitsSwapped))
+                .collect();
+            let i = match (&slips[..], open.len()) {
+                ([i], _) => *i,
+                (_, 1) => 0,
+                _ => continue,
+            };
+            told.missing.insert(open[i].0);
+            told.records.insert(r);
+            let (kind, why, _) = judged[i].clone();
+            say(own, r, open[i].1.clone(), why, kind);
+        }
+    }
+    told
+}
+
+fn wrong_rows(reg: &Reg, s: &Shape, done: &Told, out: &mut Finding) {
     if !s.sure {
         return;
     }
@@ -967,7 +1450,7 @@ fn wrong_rows(reg: &Reg, s: &Shape, out: &mut Finding) {
     }
     // name a missing row by the field that tells rows apart best
     let mut by: Vec<usize> = (0..reg.f.len())
-        .filter(|f| !reg.f[*f].derived && Some(*f) != reg.day)
+        .filter(|f| !reg.f[*f].derived && !reg.f[*f].helper && Some(*f) != reg.day)
         .collect();
     by.sort_by_key(|f| {
         std::cmp::Reverse((
@@ -975,7 +1458,12 @@ fn wrong_rows(reg: &Reg, s: &Shape, out: &mut Finding) {
             reg.f[*f].is == Is::Text,
         ))
     });
-    for (v, d) in &s.missing {
+    for (_, (v, d)) in s
+        .missing
+        .iter()
+        .enumerate()
+        .filter(|m| !done.missing.contains(&m.0))
+    {
         let Some(f) = by.iter().find(|f| !v[**f].is_blank()) else {
             continue;
         };

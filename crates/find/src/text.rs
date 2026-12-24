@@ -123,7 +123,7 @@ pub fn part_of(g: &Goal, words: &[Word], need: f64) -> Vec<(Expr, f32)> {
 }
 
 /// `y` as pieces one after another: columns, numbers padded with zeros, fixed text between them.
-pub fn assemble(g: &Goal, lines: &[usize], words: &[Word]) -> Option<(Expr, f32)> {
+pub fn assemble(g: &Goal, lines: &[usize], words: &[&Word]) -> Option<(Expr, f32)> {
     let mut y: Vec<(usize, Vec<char>)> = lines
         .iter()
         .map(|i| (*i, up(&g.y[*i])))
@@ -187,6 +187,16 @@ pub fn assemble(g: &Goal, lines: &[usize], words: &[Word]) -> Option<(Expr, f32)
             }
         } else {
             ways.push(f(w.expr.clone(), 0.0, &|x| x.clone()));
+            // a long key with zeros in front, written as the number it is
+            if v.iter()
+                .any(|v| matches!(v, Value::Text(t) if t.starts_with('0')))
+                && v.iter().all(|v| v.is_blank() || number(v).is_some())
+            {
+                let e = call(Func::ToNumber, vec![w.expr.clone()]);
+                ways.push(f(call(Func::ToText, vec![e]), 1.0, &|x| {
+                    apply(Func::ToNumber, &[x.clone()])
+                }));
+            }
             for k in 1..=4 {
                 ways.push(f(
                     call(Func::Left, vec![w.expr.clone(), konst(k)]),
@@ -197,7 +207,8 @@ pub fn assemble(g: &Goal, lines: &[usize], words: &[Word]) -> Option<(Expr, f32)
             if v.iter()
                 .all(|v| v.is_blank() || number(v).is_some_and(|x| x.fract() == 0.0 && x >= 0.0))
             {
-                for k in 2..=8 {
+                let most = y.iter().map(|y| y.1.len()).max().unwrap_or(0).min(12);
+                for k in 2..=most {
                     ways.push(f(
                         call(
                             Func::PadLeft,

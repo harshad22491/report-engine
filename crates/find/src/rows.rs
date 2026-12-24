@@ -706,14 +706,8 @@ fn path(f: &Frame, n: &Node) -> Vec<(usize, String)> {
     out
 }
 
-/// The rows behind every record under a plan.
-pub fn grouped<'a, 'd>(
-    db: &'a Db<'d>,
-    reg: &'a Reg<'a>,
-    p: &Plan,
-    filter: &Pred,
-    most: usize,
-) -> Option<Shape<'a, 'd>> {
+/// The rows a plan covers, each with the key of its group; the frame they are looked up from, and the date's place in it.
+fn members(db: &Db, reg: &Reg, p: &Plan, filter: &Pred) -> (Frame, Vec<Key>, Frame) {
     let covered: BTreeSet<NaiveDate> = reg.d.iter().flatten().copied().collect();
     let off = offs(&covered);
     let n = db.rows(p.table);
@@ -770,6 +764,124 @@ pub fn grouped<'a, 'd>(
             }
         })
         .collect();
+    (frame, k, probe)
+}
+
+/// Which rows stand behind the groups people list, when the plan makes many groups they do not.
+/// `some`: conditions that some of the figures share.
+pub fn sieve(db: &Db, reg: &Reg, p: &Plan, filter: &Pred, some: &[Pred]) -> Option<Pred> {
+    let (frame, k, _) = members(db, reg, p, filter);
+    let used: Set<Key> = (0..reg.n())
+        .filter_map(|r| {
+            let d = date_key(reg.d[r]?);
+            Some(p.by.iter().fold(d, |h, (f, ..)| mix(h, reg.f[*f].keys[r])))
+        })
+        .collect();
+    // enough of both kinds
+    let step = (frame.n / 30_000).max(1);
+    let keep: Vec<usize> = (0..frame.n)
+        .filter(|i| k[*i] != BLANK && i % step == 0)
+        .collect();
+    let good: Vec<bool> = keep.iter().map(|i| used.contains(&k[*i])).collect();
+    let keys: Vec<Key> = keep.iter().map(|i| k[*i]).collect();
+    let frame = frame.pick(&keep);
+    let groups = |on: &dyn Fn(usize) -> bool| count_groups(&keys, &good, on);
+    let (all, strangers) = groups(&|_| true);
+    if strangers == 0 || all == 0 {
+        return None;
+    }
+    let scope = Scope { frame, group: None };
+    let join = |q: Vec<Pred>| {
+        let mut v = vec![filter.clone()];
+        v.extend(q);
+        and(v)
+    };
+    // enough of both kinds to learn from
+    let mut kept: Vec<Pred> = vec![];
+    let mut on = vec![true; keys.len()];
+    if strangers * 100 > all * 6 {
+        if let Some((_, q)) = best(db, &scope, &keys, &good, (all, strangers)) {
+            on = scope.test(db, &q);
+            kept.push(q);
+        }
+    }
+    // what some figures leave out may be left out of the lines too
+    let (_, mut extra) = groups(&|i| on[i]);
+    for q in some {
+        let t = scope.test(db, q);
+        let (hit, e) = groups(&|i| on[i] && t[i]);
+        if e * 10 < extra * 9 && hit * 1000 >= all * 990 {
+            on.iter_mut().zip(&t).for_each(|(a, b)| *a &= b);
+            kept.push(q.clone());
+            extra = e;
+        }
+    }
+    (!kept.is_empty()).then(|| join(kept))
+}
+/// The filter that keeps the rows of listed groups and leaves out the others.
+fn best(
+    db: &Db,
+    scope: &Scope,
+    keys: &[Key],
+    good: &[bool],
+    (all, strangers): (usize, usize),
+) -> Option<(f64, Pred)> {
+    let frame = &scope.frame;
+    let mut days: Vec<NaiveDate> = frame.day.iter().flatten().copied().collect();
+    days.sort_unstable();
+    days.dedup();
+    let cut = (days.len() >= 4).then(|| days[days.len() - days.len() / 4]);
+    let train: Vec<bool> = frame
+        .day
+        .iter()
+        .map(|d| cut.is_none() || *d < cut)
+        .collect();
+    let mut best: Option<(f64, Pred)> = None;
+    for facts in [
+        Facts::new(db, frame, 9.0, false).near(),
+        Facts::new(db, frame, 9.0, false),
+    ] {
+        let (preds, _) = facts.filter(&train, good, 1);
+        let n = preds.len();
+        if n == 0 {
+            continue;
+        }
+        let pred = and(preds);
+        let on = scope.test(db, &pred);
+        let (hit, extra) = count_groups(keys, good, &|i| on[i]);
+        let f1 = 2.0 * hit as f64 / (hit + extra + all) as f64 - n as f64 * 0.002;
+        // it must take the strangers away and keep the others
+        if hit * 100 >= all * 95
+            && extra * 3 < strangers
+            && best.as_ref().is_none_or(|b| f1 > b.0 + 0.004)
+        {
+            best = Some((f1, pred));
+        }
+    }
+    best
+}
+/// Groups people list and groups they do not, among the rows that are `on`.
+fn count_groups(keys: &[Key], good: &[bool], on: &dyn Fn(usize) -> bool) -> (usize, usize) {
+    let (mut a, mut b): (Set<Key>, Set<Key>) = Default::default();
+    for i in (0..keys.len()).filter(|i| on(*i)) {
+        if good[i] {
+            a.insert(keys[i]);
+        } else {
+            b.insert(keys[i]);
+        }
+    }
+    (a.len(), b.len())
+}
+
+/// The rows behind every record under a plan.
+pub fn grouped<'a, 'd>(
+    db: &'a Db<'d>,
+    reg: &'a Reg<'a>,
+    p: &Plan,
+    filter: &Pred,
+    most: usize,
+) -> Option<Shape<'a, 'd>> {
+    let (frame, k, probe) = members(db, reg, p, filter);
     let ix = Index::new(&k);
     let mut line = vec![];
     let mut start = vec![0u32];
@@ -894,7 +1006,12 @@ fn follow_like(db: &Db, f: &mut Frame, like: &Frame, node: usize) -> usize {
 }
 
 /// Rows of the group that the records do not count: the filter all measures share, from the first measure that fits.
-pub fn group_filter(db: &Db, reg: &Reg, p: &Plan, goals: &[usize]) -> Option<(Pred, f64)> {
+pub fn group_filter(
+    db: &Db,
+    reg: &Reg,
+    p: &Plan,
+    goals: &[usize],
+) -> Option<(Pred, f64, Vec<Pred>)> {
     let s = grouped(db, reg, p, &Pred::True, 70)?;
     let set = kids::group_set(db, &s.lab.scope)?;
     let g: Vec<Goal> = goals.iter().map(|f| s.lab.goal(*f)).collect();
@@ -925,12 +1042,19 @@ pub fn group_filter(db: &Db, reg: &Reg, p: &Plan, goals: &[usize]) -> Option<(Pr
         .sum();
     // conditions that every measure shares belong to the rows
     let mut shared = good[0].1.clone();
-    for g in &good[1..] {
+    let mut some: Vec<Pred> = vec![];
+    for g in &good {
         shared.retain(|p| g.1.contains(p));
+        for p in &g.1 {
+            if !some.contains(p) {
+                some.push(p.clone());
+            }
+        }
     }
-    Some((and(shared), value))
+    some.retain(|p| !shared.contains(p));
+    Some((and(shared), value, some))
 }
-fn literals(e: &Expr) -> Vec<Pred> {
+pub fn literals(e: &Expr) -> Vec<Pred> {
     match e {
         Expr::Agg { filter, .. } => match filter {
             Pred::All(v) => v.clone(),

@@ -1,5 +1,5 @@
 //! engine inspect --db X
-//! engine find  --db X --books DIR --out result.json [--rows N] [-v]
+//! engine find  --db X --books DIR --out result.json [--rows N] [--minutes N] [-v]
 //!              --rows: read at most N rows of each table; every table cut short is named in a warning
 //! engine run   --result result.json --db X --report R --from 2026-10-01 --to 2026-10-31
 //! engine run   --result result.json --db X --report R --keys lines.json --to 2026-10-31
@@ -133,7 +133,7 @@ fn day(s: &str) -> Res<NaiveDate> {
 
 const HELP: &str = "\
 engine inspect --db PLACE                      tables and columns
-engine find --db PLACE --books DIR --out FILE  find the rules by itself  [--rows N] [-v]
+engine find --db PLACE --books DIR --out FILE  find the rules by itself  [--rows N] [--minutes N] [-v]
 engine run --result FILE --db PLACE --report R --from D --to D
                                                the lines of a report for these dates, as JSON
                                                [--keys LINES.json] where people choose the rows
@@ -165,6 +165,14 @@ fn run_written(a: &[String], f: &Finding) -> Res<()> {
     );
     Ok(())
 }
+fn minutes(a: &[String]) -> Res<Option<f64>> {
+    arg(a, "--minutes")
+        .map(|n| {
+            n.parse()
+                .map_err(|_| format!("{n} is no number of minutes"))
+        })
+        .transpose()
+}
 fn go(a: &[String]) -> Res<()> {
     let verbose = a.iter().any(|x| x == "-v");
     let quiet = |_: &str, _: f32| {};
@@ -191,7 +199,11 @@ fn go(a: &[String]) -> Res<()> {
             let db = load_store(&need(a, "--db")?, most.transpose()?)?;
             let regions = load_books(&need(a, "--books")?)?;
             let tell = |s: &str, p: f32| eprintln!("{:>3.0}% {s}", p * 100.0);
-            let f = find::find_in(&db, &regions, &find::Opts { verbose }, &tell);
+            let opts = find::Opts {
+                verbose,
+                minutes: minutes(a)?,
+            };
+            let f = find::find_in(&db, &regions, &opts, &tell);
             for f in &f {
                 println!(
                     "\n{}  ({} of {} rows found, {} extra)",
@@ -261,7 +273,11 @@ fn go(a: &[String]) -> Res<()> {
         Some("score") => {
             let dir = a.get(1).ok_or("which company folder?")?;
             let given = arg(a, "--result");
-            score::score(Path::new(dir), verbose, arg(a, "--report"), given, &quiet)?;
+            let opts = find::Opts {
+                verbose,
+                minutes: minutes(a)?,
+            };
+            score::score(Path::new(dir), &opts, arg(a, "--report"), given, &quiet)?;
         }
         None | Some("help" | "--help" | "-h") => println!("{HELP}\n\n{}", prove::HELP),
         Some(x) => return Err(format!("no command {x}\n\n{HELP}\n\n{}", prove::HELP)),

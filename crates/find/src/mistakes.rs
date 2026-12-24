@@ -104,7 +104,14 @@ pub fn judge(
     }
     if let (Some(a), Some(b)) = (number(y), number(x)) {
         let (p, q) = (plain(a, f.dec.max(decimals(a)).min(4)), plain(b, f.dec));
-        let shift = |k: f64| (a - b * k).abs() <= 0.51 / pow10(f.dec) * k.max(1.0) && b != 0.0;
+        // rounded away behind the point, but only when enough figures are left to know it by
+        let left = digits(&p).iter().skip_while(|c| **c == '0').count();
+        let shift = |k: f64| {
+            let gap = (a - b * k).abs();
+            a != 0.0
+                && b != 0.0
+                && (gap < 1e-6 * a.abs() || left >= 3 && gap <= 0.51 / pow10(f.dec) * k.max(1.0))
+        };
         if [10.0, 100.0, 1000.0, 0.1, 0.01, 0.001]
             .iter()
             .any(|k| shift(*k))

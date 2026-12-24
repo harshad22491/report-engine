@@ -18,6 +18,10 @@ pub struct Fld {
     pub filled: usize,
     pub distinct: usize,
     pub derived: bool,
+    /// Not a column of the workbook but a piece of one, to find rows by.
+    pub helper: bool,
+    /// The column it is a piece of.
+    pub of: Option<usize>,
     /// Bits a value of this column carries.
     pub bits: Vec<f32>,
     /// Settled without looking at the database.
@@ -35,12 +39,38 @@ pub struct Reg<'a> {
     pub held: Vec<bool>,
 }
 
+impl Fld {
+    /// The different values, without those written so seldom that they are likely slips.
+    pub fn usual(&self) -> Vec<(Key, usize)> {
+        let mut n: std::collections::BTreeMap<Key, (usize, usize)> = Default::default();
+        for (i, k) in self.keys.iter().enumerate().filter(|k| *k.1 != BLANK) {
+            n.entry(*k).or_insert((0, i)).0 += 1;
+        }
+        let least = self.filled / n.len().max(1) / 8;
+        n.into_iter()
+            .filter(|x| x.1 .0 > least)
+            .map(|x| (x.0, x.1 .1))
+            .collect()
+    }
+    /// 1 for numbers that differ from line to line and grow down the sheet.
+    pub fn climbs(&self) -> f32 {
+        let x: Vec<f64> = self.y.iter().filter_map(number).collect();
+        if x.len() < 8 || self.distinct * 10 < x.len() * 3 {
+            return 0.0;
+        }
+        let up = x.windows(2).filter(|w| w[0] <= w[1]).count() as f32 / (x.len() - 1) as f32;
+        ((up - 0.7) * 5.0).clamp(0.0, 1.0)
+    }
+}
 impl<'a> Reg<'a> {
     pub fn n(&self) -> usize {
         self.rec.len()
     }
     pub fn at(&self, f: usize, r: usize) -> &str {
-        &self.raw.rows[self.rec[r]].cells[f].at
+        self.raw.rows[self.rec[r]]
+            .cells
+            .get(f)
+            .map_or("", |c| &c.at)
     }
     pub fn sheet(&self, r: usize) -> &str {
         self.raw.rows[self.rec[r]]
@@ -223,6 +253,8 @@ impl Fld {
             dec,
             distinct,
             derived,
+            helper: false,
+            of: None,
             bits,
             known: None,
         }

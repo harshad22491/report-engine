@@ -241,6 +241,9 @@ pub fn combine(lab: &Lab, g: &Goal, pool: &[Num], three: bool) -> Vec<(Expr, f32
     }
     let mut rows: Vec<(Expr, f32)> = crate::base::par(nums.len(), |i| {
         let mut out = vec![];
+        if lab.db.time.late() {
+            return out;
+        }
         let (p, v) = nums[i];
         for (q, w) in &nums[i + 1..] {
             for o in OPS {
@@ -271,6 +274,9 @@ pub fn combine(lab: &Lab, g: &Goal, pool: &[Num], three: bool) -> Vec<(Expr, f32
         few.truncate(64);
         rows = crate::base::par(few.len(), |i| {
             let mut out: Vec<(Expr, f32)> = vec![];
+            if lab.db.time.late() {
+                return out;
+            }
             let (p, v) = few[i];
             for (jj, (q, w)) in few[i + 1..].iter().enumerate() {
                 for o in OPS {
