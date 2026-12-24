@@ -148,6 +148,7 @@ pub fn round(x: f64, decimals: i32) -> f64 {
         r
     }
 }
+/// Digits with at most one point and one sign in front, read to six decimals.
 pub fn parse_num(s: &str) -> Option<f64> {
     let t = s.trim_matches(' ');
     let u = t.strip_prefix(['+', '-']).unwrap_or(t);
@@ -159,10 +160,11 @@ pub fn parse_num(s: &str) -> Option<f64> {
             _ => return None,
         }
     }
-    if digits == 0 || dots > 1 || digits > 28 {
+    if digits == 0 || dots > 1 || u.split('.').next().unwrap_or("").len() > 22 {
         return None;
     }
-    t.parse().ok()
+    let x: f64 = t.parse().ok()?;
+    Some(if x.abs() < 1e9 { num_key(x) / 1e6 } else { x })
 }
 /// As a person writes it: up to six decimals, no zeros at the end.
 pub fn num_text(x: f64) -> String {

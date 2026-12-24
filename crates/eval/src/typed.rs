@@ -249,6 +249,7 @@ pub struct Scope<'p> {
     pub groups: Option<(&'p [Expr], &'p [TExpr], &'p Scope<'p>)>,
 }
 
+/// Exact name first, then in any case.
 pub fn table_index(db: &Database, name: &str) -> Res<usize> {
     db.tables
         .iter()
