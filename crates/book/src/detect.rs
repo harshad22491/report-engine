@@ -570,7 +570,7 @@ fn head_at(g: &Grid, r: u32, c1: u32, c2: u32, open: Option<&Open>) -> Option<He
         !body.is_empty()
             && ((clash * 2 > typed && clash > 0 && (gap || style || o.same(g, r)))
                 || (style && gap && sure)
-                || (style && o.same(g, r))
+                || o.same(g, r)
                 || known)
     } else if single {
         style && body.len() >= 2 && l.labels == 1
@@ -696,7 +696,8 @@ fn climb(g: &Grid, h: &Head, taken: impl Fn(u32) -> bool) -> u32 {
 
 struct Open {
     head: Head,
-    names: Vec<(u32, String)>,
+    /// First and last heading row as written.
+    names: [Vec<(u32, String)>; 2],
     class: Vec<Class>,
     rows: Vec<u32>,
 }
@@ -720,16 +721,17 @@ impl Open {
     }
     /// The row repeats this list's own headings.
     fn same(&self, g: &Grid, r: u32) -> bool {
-        let n = self
-            .names
-            .iter()
-            .filter(|(c, t)| {
-                g.sheet
-                    .get(r, *c)
-                    .is_some_and(|x| text::norm(&txt(&x.value)) == *t)
-            })
-            .count();
-        n >= 2 && n * 10 >= self.names.len() * 7
+        self.names.iter().any(|names| {
+            let n = names
+                .iter()
+                .filter(|(c, t)| {
+                    g.sheet
+                        .get(r, *c)
+                        .is_some_and(|x| text::norm(&txt(&x.value)) == *t)
+                })
+                .count();
+            n >= 2 && n * 10 >= names.len() * 7
+        })
     }
 }
 
@@ -769,7 +771,8 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
                 let differs = (c1..=c2).any(|c| {
                     matches!(o.class(c), Class::Num | Class::Date)
                         && g.sheet.get(r, c).is_some_and(|x| label(&x.value))
-                }) || l.styled * 2 >= l.labels;
+                }) || l.styled * 2 >= l.labels
+                    || o.same(g, r);
                 if !differs && !(c1 > o.head.c2 || c2 < o.head.c1) {
                     continue;
                 }
@@ -789,16 +792,19 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
                     })
                 };
                 h.top = climb(g, &h, blocked);
-                let body = below(g, h.bottom, h.c1, h.c2, 60);
+                // only the first rows: another list may follow soon
+                let body = below(g, h.bottom, h.c1, h.c2, 8);
                 let prof = profile(g, &body, h.c1, h.c2);
-                let names = (h.c1..=h.c2)
-                    .filter_map(|c| {
-                        g.sheet
-                            .get(h.bottom, c)
-                            .filter(|x| !x.value.is_blank())
-                            .map(|x| (c, text::norm(&txt(&x.value))))
-                    })
-                    .collect();
+                let names = [h.top, h.bottom].map(|r| {
+                    (h.c1..=h.c2)
+                        .filter_map(|c| {
+                            g.sheet
+                                .get(r, c)
+                                .filter(|x| !x.value.is_blank())
+                                .map(|x| (c, text::norm(&txt(&x.value))))
+                        })
+                        .collect()
+                });
                 let new = Open {
                     names,
                     class: prof.class,
@@ -835,6 +841,11 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
     // headings without rows count only when they look like headings and no other list starts right under them
     let empty = |i: usize| {
         let o = &done[i].head;
+        let most = out.iter().map(|t| t.body.len()).max().unwrap_or(0);
+        // two notes under each other beside a real list
+        if out[i].body.len() == 1 && most >= 5 && look(g, o.top, o.c1, o.c2).styled == 0 && o.c2 - o.c1 < 3 {
+            return true;
+        }
         out[i].body.is_empty()
             && (look(g, o.top, o.c1, o.c2).styled == 0
                 || done.iter().any(|n| {
