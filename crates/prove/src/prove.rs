@@ -1287,7 +1287,8 @@ fn quote(s: &str) -> String {
     if s.is_empty() {
         "(empty)".into()
     } else {
-        format!("\"{}\"", short(s))
+        // whole: two long texts may differ at their very end
+        format!("\"{}\"", s.replace(['\t', '\n', '\r'], " "))
     }
 }
 fn tell_line(reg: &Reg, l: usize, keys: &[usize], m: &mut Mask) -> String {

@@ -1,5 +1,6 @@
 //! Makes the work folder: everything the analyst may see, as plain text, without the dates kept aside.
 use crate::ask::{mask_of, save_mask, short};
+use crate::hint;
 use crate::join::{groups, together};
 use crate::mask::{amounts, Mask};
 use crate::values::{of_field, read, Values};
@@ -169,8 +170,11 @@ pub fn open(a: &[String]) -> Res<()> {
         vec![]
     };
 
-    w.write("schema.md", &schema(&data, &left, &mut m))?;
-    let dialect = source::open(&db).map_err(text)?.dialect();
+    let mut source = source::open(&db).map_err(text)?;
+    let dialect = source.dialect();
+    let kept = yes_no_columns(source.as_mut(), &data);
+    drop(source);
+    w.write("schema.md", &schema(&data, &left, &kept, &mut m))?;
     w.write(".claude/skills/setup-company/SKILL.md", SKILL)?;
     w.write(".claude/settings.json", &settings(&w, &books, &db)?)?;
     let pages = Pages {
@@ -312,7 +316,28 @@ fn range(cells: &[&Value], amount: bool, m: &mut Mask) -> Option<String> {
     Some(format!("{} to {}", m.value(a, amount), m.value(z, amount)))
 }
 
-fn schema(db: &Database, left: &[String], m: &mut Mask) -> String {
+/// (table, column) and how it keeps yes and no, where that is not 1 and 0.
+type YesNo = HashMap<(String, String), String>;
+fn yes_no_columns(s: &mut dyn source::Source, db: &Database) -> YesNo {
+    let mut out = HashMap::new();
+    if s.dialect() != source::Dialect::Sqlite {
+        return out;
+    }
+    let any = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+    for t in &db.tables {
+        for c in t.columns.iter().filter(|c| c.kind == Kind::Bool) {
+            let from = hint::table(s.dialect(), &t.name);
+            let how = hint::yes_no(s, &from, &c.name, (any, any));
+            let mut v: Vec<&str> = how.values().map(String::as_str).collect();
+            v.sort_by_key(|v| std::cmp::Reverse(*v));
+            if v.iter().any(|v| !["0", "1"].contains(v)) {
+                out.insert((t.name.clone(), c.name.clone()), v.join(" and "));
+            }
+        }
+    }
+    out
+}
+fn schema(db: &Database, left: &[String], kept: &YesNo, m: &mut Mask) -> String {
     let mut out = String::from("One line per column: name, type, KEY, share filled, different values, then all values with their count (up to 8) or the range or examples.\n");
     let mut empty = vec![];
     for t in &db.tables {
@@ -337,6 +362,10 @@ fn schema(db: &Database, left: &[String], m: &mut Mask) -> String {
                 range(&cells, am, m).unwrap_or_else(|| samples(&cells, 4, am, m))
             } else {
                 samples(&cells, 4, am, m)
+            };
+            let what = match kept.get(&(t.name.clone(), c.name.clone())) {
+                Some(k) => format!("{what}; a statement has to write {k}"),
+                None => what,
             };
             out += &format!(
                 "{}{} | {}{} | {}% | {distinct} | {what}\n",

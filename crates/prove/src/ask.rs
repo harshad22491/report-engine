@@ -1,4 +1,5 @@
 //! Questions of the analyst: one guarded SELECT, and which columns hold a value. Short answers.
+use crate::hint;
 use crate::mask::{amount_column, Mask};
 use crate::values::{of_field, Values};
 use crate::work::{aside, Work};
@@ -7,6 +8,7 @@ use chrono::NaiveDate;
 use find::cell::{clean, key, Key, BLANK};
 use find::reg::Reg;
 use model::Value;
+use std::collections::HashMap;
 use std::io::Write;
 
 /// Longest text shown in one cell of an answer.
@@ -95,8 +97,9 @@ pub fn ask(a: &[String]) -> Res<()> {
     }
     let far = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
     let from = from.unwrap_or(far);
+    let real = m.undo_sql(&sql);
     let r = s
-        .select(&m.undo_sql(&sql), from, to.unwrap_or(from))
+        .select(&real, from, to.unwrap_or(from))
         .map_err(|e| problem(&e, &mut m, &sql))?;
     let scaled: Vec<bool> = r
         .table
@@ -112,14 +115,30 @@ pub fn ask(a: &[String]) -> Res<()> {
         .map(|(c, s)| format!("{}{}", c.name, if *s { "*" } else { "" }))
         .collect();
     println!("{}", head.join("\t"));
+    // yes and no as a statement has to write them
+    let yes_no: Vec<HashMap<bool, String>> = r
+        .table
+        .columns
+        .iter()
+        .map(
+            |c| match c.cells.iter().any(|v| matches!(v, Value::Bool(_))) {
+                true => {
+                    let whole = format!("({})", real.trim().trim_end_matches(';'));
+                    hint::yes_no(s.as_mut(), &whole, &c.name, (from, to.unwrap_or(from)))
+                }
+                false => HashMap::new(),
+            },
+        )
+        .collect();
     for i in 0..r.table.rows {
         let line: Vec<String> = r
             .table
             .columns
             .iter()
-            .zip(&scaled)
-            .map(|(c, s)| match &c.cells[i] {
+            .zip(scaled.iter().zip(&yes_no))
+            .map(|(c, (s, yes_no))| match &c.cells[i] {
                 Value::Null => "NULL".into(),
+                Value::Bool(b) if yes_no.contains_key(b) => yes_no[b].clone(),
                 v => short(&m.value(v, *s)),
             })
             .collect();
@@ -130,8 +149,15 @@ pub fn ask(a: &[String]) -> Res<()> {
         None => format!("{} rows", r.table.rows),
     };
     println!("({cut}, {:.1} s)", r.seconds);
-    if r.table.rows == 0 && sql.contains('\'') {
-        println!("Nothing found. Texts can be padded with spaces (compare trim(x)), and dates can have a time in them.");
+    if r.table.rows == 0 {
+        let bytes = std::fs::read(w.private.join("values.bin")).ok();
+        let values = bytes.and_then(|b| Values::load(&b).ok());
+        let why = values.map(|v| hint::nothing_found(s.as_mut(), &v, &real, &sql));
+        match why.filter(|w| !w.is_empty()) {
+            Some(w) => println!("Nothing found. {}", w.join("\n  ")),
+            None if sql.contains('\'') => println!("Nothing found. Texts can be padded with spaces (compare trim(x)), and dates can have a time in them."),
+            None => {}
+        }
     }
     save_mask(&w, &mut m)
 }

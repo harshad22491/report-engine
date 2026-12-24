@@ -1,5 +1,6 @@
 //! What some rows have in common that the others have not. Rows a SELECT gives and the workbook lacks are
 //! forgotten lines when they are few and have nothing in common, and a missing filter when they have.
+use crate::hint;
 use crate::mask::Mask;
 use crate::values::Values;
 use chrono::NaiveDate;
@@ -212,21 +213,12 @@ fn fetch(
     column: &str,
     lits: &[String],
 ) -> Option<Fetched> {
-    use source::Dialect::*;
     let d = s.dialect();
-    let name = |n: &str| match d {
-        SqlServer => format!("[{}]", n.replace(']', "]]")),
-        MySql => format!("`{}`", n.replace('`', "``")),
-        _ => format!("\"{}\"", n.replace('"', "\"\"")),
-    };
-    let whole = match d {
-        Sqlite => name(table),
-        _ => table.split('.').map(name).collect::<Vec<_>>().join("."),
-    };
+    let whole = hint::table(d, table);
     let text = lits.iter().any(|l| l.starts_with('\''));
-    let c = match text && d == Sqlite {
-        true => format!("TRIM({})", name(column)),
-        false => name(column),
+    let c = match text && d == source::Dialect::Sqlite {
+        true => format!("TRIM({})", hint::name(d, column)),
+        false => hint::name(d, column),
     };
     *s.limits() = source::Limits {
         rows: 5000,

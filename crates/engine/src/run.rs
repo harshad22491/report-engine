@@ -46,13 +46,18 @@ pub fn rows(
         );
     }
     let mut rows = eval::rows(db, rule, &fields, period, &opts)?;
+    number_lines(f, &mut rows);
+    Ok(rows)
+}
+/// 1, 2, 3 down the lines, where the report counts them.
+pub fn number_lines(f: &Finding, rows: &mut [eval::Row]) {
     for (i, c) in f.fields.iter().enumerate() {
         if let Source::RunningNumber { restart } = &c.source {
             let by = restart
                 .as_ref()
                 .and_then(|r| f.fields.iter().position(|x| x.heading == *r));
             let (mut k, mut last) = (0, None);
-            for r in &mut rows {
+            for r in rows.iter_mut() {
                 let now = match (restart, by) {
                     (None, _) => None,
                     (Some(_), Some(b)) if !matches!(r.values[b], Value::Null) => {
@@ -66,12 +71,11 @@ pub fn rows(
             }
         }
     }
-    Ok(rows)
 }
 /// A line of a report as people type it: some headings with values.
 pub type Typed = serde_json::Map<String, serde_json::Value>;
 
-fn read(v: &serde_json::Value) -> Value {
+pub fn read(v: &serde_json::Value) -> Value {
     match v {
         serde_json::Value::String(s) => match s.parse::<NaiveDate>() {
             Ok(d) => Value::Date(d),

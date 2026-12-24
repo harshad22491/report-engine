@@ -125,10 +125,23 @@ struct Total {
     near: usize,
 }
 
+fn nothing(heading: &str) -> FieldFinding {
+    FieldFinding {
+        heading: heading.into(),
+        source: Source::Unsure {
+            best: None,
+            why: "not among the given findings".into(),
+        },
+        confidence: 0.0,
+        score: Score::default(),
+        explain: String::new(),
+    }
+}
 pub fn score(
     dir: &Path,
     verbose: bool,
     only: Option<String>,
+    given: Option<String>,
     progress: find::Progress,
 ) -> Result<(), String> {
     let path = |p: &str| dir.join(p).to_string_lossy().to_string();
@@ -149,7 +162,25 @@ pub fn score(
             .collect();
         regions.retain(|r| books.contains(&r.workbook));
     }
-    let findings = find::find_in(&store, &regions, &find::Opts { verbose }, progress);
+    let findings = match given {
+        None => find::find_in(&store, &regions, &find::Opts { verbose }, progress),
+        Some(p) => {
+            let all: Vec<Finding> =
+                serde_json::from_slice(&std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?)
+                    .map_err(|e| format!("{p}: {e}"))?;
+            let of = |r: &Region| {
+                let f = all.iter().find(|f| f.region == r.id).cloned();
+                let known = f.is_some();
+                let mut f = f.unwrap_or_default();
+                f.region = r.id.clone();
+                if !known {
+                    f.fields = r.fields.iter().map(|x| nothing(&x.heading)).collect();
+                }
+                f
+            };
+            regions.iter().map(of).collect()
+        }
+    };
     let seconds = start.elapsed().as_secs_f32();
     let (tables, rows) = (
         store.tables.len(),
@@ -270,7 +301,11 @@ pub fn score(
             from: r.exam[0],
             to: r.exam[1],
         };
-        let made = match run::rows(&db, f, period, dates) {
+        let made = match &f.sql {
+            Some(_) => crate::written::rows(&path("db.sqlite"), f, period),
+            None => run::rows(&db, f, period, dates),
+        };
+        let made = match made {
             Ok(m) => m,
             Err(e) => {
                 println!("  rows: {e}");
@@ -322,7 +357,12 @@ pub fn score(
             }
         }
         let (want, have) = (r.exam_rows.len(), pairs.len());
-        let extra = made.len().saturating_sub(have);
+        let by_people = f.sql.as_ref().is_some_and(|s| s.rows_by_people);
+        let extra = if by_people {
+            0
+        } else {
+            made.len() - have.min(made.len())
+        };
         let pass = have * 100 >= want * 98 && extra * 100 <= want * 2;
         rows_pass += pass as usize;
         found_all += have;
@@ -384,7 +424,12 @@ pub fn score(
                         -1
                     }
                 }
-                _ if derived && f.rowset.is_some() && matches!(ff.source, Source::Rule(_)) => 1,
+                _ if derived
+                    && (f.rowset.is_some() || f.sql.is_some())
+                    && matches!(ff.source, Source::Rule(_)) =>
+                {
+                    1
+                }
                 _ => 0,
             };
             match verdict {

@@ -7,6 +7,7 @@
 pub mod alarm;
 pub mod ask;
 pub mod def;
+pub mod hint;
 pub mod join;
 pub mod look;
 pub mod mask;
@@ -34,7 +35,13 @@ ask, where and prove run inside the work folder, or take --work DIR.";
 
 /// Runs the subcommands of this crate; `None` when the first word is not one of them.
 pub fn cli(a: &[String]) -> Option<Res<()>> {
-    let r = match a.first().map(String::as_str)? {
+    let first = a.first().map(String::as_str)?;
+    let help = a[1..].iter().any(|x| x == "--help" || x == "-h");
+    let r = match first {
+        "setup" | "open" | "ask" | "where" | "prove" if help => {
+            println!("{HELP}");
+            Ok(())
+        }
         "setup" => {
             print!("{}", open::how());
             Ok(())

@@ -667,6 +667,7 @@ dependencies = [
  "find",
  "model",
  "prove",
+ "rusqlite",
  "serde",
  "serde_json",
  "source",

@@ -17,3 +17,5 @@ eval = { path = "../eval" }
 find = { path = "../find" }
 prove = { path = "../prove" }
 source = { path = "../source", default-features = false }
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }

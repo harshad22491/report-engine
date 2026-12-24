@@ -5,10 +5,13 @@
 //! engine run   --result result.json --db X --report R --keys lines.json --to 2026-10-31
 //!              for reports whose rows people choose: lines.json is a list of {heading: typed value}, the
 //!              engine finds each line's row by them and fills the other columns
-//! engine score COMPANY_DIR [-v] [--report WORDS]
+//!              (a written SELECT looks for them among the rows of --from to --to)
+//! engine score COMPANY_DIR [-v] [--report WORDS] [--result FILE]
+//!              --result: mark these findings (`prove --out FILE`) instead of finding them
 //! engine setup|open|ask|where|prove: set up with an analyst, see crates/prove
 mod run;
 mod score;
+mod written;
 use chrono::NaiveDate;
 use model::*;
 use std::collections::BTreeSet;
@@ -128,6 +131,40 @@ fn day(s: &str) -> Res<NaiveDate> {
         .map_err(|_| format!("{s} is no date like 2026-10-31"))
 }
 
+const HELP: &str = "\
+engine inspect --db PLACE                      tables and columns
+engine find --db PLACE --books DIR --out FILE  find the rules by itself  [--rows N] [-v]
+engine run --result FILE --db PLACE --report R --from D --to D
+                                               the lines of a report for these dates, as JSON
+                                               [--keys LINES.json] where people choose the rows
+engine score COMPANY_DIR                       marks on a practice company  [--report R] [--result FILE] [-v]";
+
+/// A report with a written SELECT.
+fn run_written(a: &[String], f: &Finding) -> Res<()> {
+    let place = need(a, "--db")?;
+    let period = Period {
+        from: day(&need(a, "--from")?)?,
+        to: day(&need(a, "--to")?)?,
+    };
+    let by_people = f.sql.as_ref().is_some_and(|s| s.rows_by_people);
+    let out = match arg(a, "--keys") {
+        Some(k) => {
+            let text = std::fs::read(&k).map_err(|e| format!("{k}: {e}"))?;
+            let lines: Vec<run::Typed> =
+                serde_json::from_slice(&text).map_err(|e| format!("{k}: {e}"))?;
+            written::chosen(&place, f, &lines, period)?
+        }
+        None if by_people => {
+            return Err("people choose the rows of this report: give them with --keys".into())
+        }
+        None => run::json(f, &written::rows(&place, f, period)?),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
 fn go(a: &[String]) -> Res<()> {
     let verbose = a.iter().any(|x| x == "-v");
     let quiet = |_: &str, _: f32| {};
@@ -193,6 +230,9 @@ fn go(a: &[String]) -> Res<()> {
                         .find(|f| f.region.to_lowercase().contains(&r.to_lowercase()))
                 })
                 .ok_or(format!("no report {r}"))?;
+            if f.sql.is_some() {
+                return run_written(a, f);
+            }
             let db = load_db(&need(a, "--db")?, Some(&run::needs(f)))?;
             if let Some(k) = arg(a, "--keys") {
                 let lines: Vec<run::Typed> =
@@ -220,11 +260,11 @@ fn go(a: &[String]) -> Res<()> {
         }
         Some("score") => {
             let dir = a.get(1).ok_or("which company folder?")?;
-            score::score(Path::new(dir), verbose, arg(a, "--report"), &quiet)?;
+            let given = arg(a, "--result");
+            score::score(Path::new(dir), verbose, arg(a, "--report"), given, &quiet)?;
         }
-        _ => println!(
-            "engine inspect|find|run|score; see the first lines of crates/engine/src/main.rs"
-        ),
+        None | Some("help" | "--help" | "-h") => println!("{HELP}\n\n{}", prove::HELP),
+        Some(x) => return Err(format!("no command {x}\n\n{HELP}\n\n{}", prove::HELP)),
     }
     Ok(())
 }
