@@ -1,0 +1,649 @@
+//! Everything the screens do, without a server, a file or a clock: the local app and the page in the
+//! browser both call `Desk::call`. Who asks and what time it is come from outside.
+pub mod day;
+pub mod decide;
+pub mod proof;
+pub mod say;
+pub mod store;
+pub mod text;
+pub mod wire;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use model::*;
+use proof::{Checked, Habit, Shown, Verdict};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use store::{Event, Op, Search, Store, StoreError};
+use wire::DateStyle;
+
+/// The data side: the company's database and its workbooks.
+pub trait Engine {
+    /// Rows for these dates (both included), with these expressions as columns.
+    fn rows(&mut self, rule: &RowRule, exprs: &[Expr], period: Period)
+        -> Result<Vec<Made>, String>;
+    /// The list as it stands in the old workbook, with all its rows.
+    fn region(&mut self, id: &str) -> Result<Arc<Region>, String>;
+    /// The company's own workbook with these days filled in: its file name and its bytes.
+    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String>;
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Made {
+    /// The report date the row is for.
+    pub day: Option<NaiveDate>,
+    pub cells: Vec<Value>,
+}
+/// One day of a report, ready for the workbook. Cells follow the region's fields;
+/// None: leave the cell to the workbook (its formula, or nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillDay {
+    pub day: NaiveDate,
+    pub rows: Vec<Vec<Option<Value>>>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Filled {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// Anything the person should know about the file.
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Actor {
+    pub name: String,
+    pub admin: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Now {
+    pub at: DateTime<Utc>,
+    /// The day it is where the office is.
+    pub today: NaiveDate,
+}
+pub enum Reply {
+    Json(Json),
+    File(Filled),
+}
+/// Why something was not done, in words for the person.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refusal {
+    /// Something in the request is wrong. `cells` points at the values that are.
+    Wrong {
+        say: String,
+        cells: Json,
+    },
+    /// Only an administrator may.
+    NotAllowed(String),
+    NotFound(String),
+    /// Somebody was faster, or the date is closed.
+    Conflict(String),
+    /// Typed values are missing; the person may decide to go on.
+    Missing {
+        say: String,
+        count: usize,
+    },
+    Broken(String),
+}
+impl Refusal {
+    pub fn wrong(s: impl Into<String>) -> Self {
+        Refusal::Wrong {
+            say: s.into(),
+            cells: Json::Null,
+        }
+    }
+    pub fn status(&self) -> u16 {
+        match self {
+            Refusal::Wrong { .. } => 400,
+            Refusal::NotAllowed(_) => 403,
+            Refusal::NotFound(_) => 404,
+            Refusal::Conflict(_) => 409,
+            Refusal::Missing { .. } => 422,
+            Refusal::Broken(_) => 500,
+        }
+    }
+    pub fn json(&self) -> Json {
+        match self {
+            Refusal::Wrong { say, cells } => json!({"error": say, "cells": cells}),
+            Refusal::Missing { say, count } => json!({"error": say, "missing": count}),
+            Refusal::NotAllowed(s)
+            | Refusal::NotFound(s)
+            | Refusal::Conflict(s)
+            | Refusal::Broken(s) => json!({"error": s}),
+        }
+    }
+}
+impl From<StoreError> for Refusal {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Taken { heading, .. } => Refusal::Conflict(format!(
+                "Somebody else has just saved “{heading}” for one of these rows. Nothing of yours was saved. Reload to see it."
+            )),
+            StoreError::Broken(s) => Refusal::Broken(s),
+        }
+    }
+}
+pub type Answer<T> = Result<T, Refusal>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Company {
+    pub name: String,
+    pub dates: DateStyle,
+    /// Typed values of a date may be entered for this many days after it.
+    pub late_days: u32,
+}
+impl Default for Company {
+    fn default() -> Self {
+        Company {
+            name: String::new(),
+            dates: DateStyle::DayFirst,
+            late_days: 3,
+        }
+    }
+}
+/// Everything kept about one report between runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub id: String,
+    pub title: String,
+    pub workbook: String,
+    pub layout: Layout,
+    pub fields: Vec<Field>,
+    pub finding: Finding,
+    pub habits: Vec<Habit>,
+    /// Beside each column with a rule: how it compares with the old file.
+    pub checked: Vec<Option<Checked>>,
+    pub only_in_book: Vec<Shown>,
+    pub only_in_db: Vec<String>,
+    /// Why the comparison could not be made, if so.
+    pub trouble: Option<String>,
+    pub key: Vec<Expr>,
+    /// The column that holds the report date.
+    pub day_field: Option<usize>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub rows: usize,
+}
+
+pub struct Desk<S: Store> {
+    pub store: S,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Ask {
+    report: String,
+    heading: String,
+    day: Option<NaiveDate>,
+    before: Option<i64>,
+    dates: Option<DateStyle>,
+    late_days: Option<u32>,
+    name: Option<String>,
+}
+pub(crate) fn args<T: serde::de::DeserializeOwned>(j: &Json) -> Answer<T> {
+    T::deserialize(j).map_err(|e| Refusal::wrong(format!("The request was not understood: {e}")))
+}
+
+impl<S: Store> Desk<S> {
+    pub fn new(store: S) -> Self {
+        Desk { store }
+    }
+    /// One door for every screen.
+    pub fn call(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        method: &str,
+        a: &Json,
+    ) -> Answer<Reply> {
+        let q: Ask = args(a)?;
+        Ok(Reply::Json(match method {
+            "status" => self.status(who, now)?,
+            "proof" => self.proof(&q.report)?,
+            "column" => self.column(&q.report, &q.heading)?,
+            "decide" => self.decide(engine, who, now, a, true)?,
+            "try_rule" => self.decide(engine, who, now, a, false)?,
+            "mistakes" => self.mistakes()?,
+            "mistakes_file" => return self.mistakes_file().map(Reply::File),
+            "day" => self.day(engine, who, now, &q.report, q.day)?,
+            "save" => self.save(engine, who, now, a)?,
+            "correct" => self.correct(engine, who, now, a)?,
+            "add_row" => self.add_row(engine, who, now, a)?,
+            "leave_out" => self.leave_out(engine, who, now, a)?,
+            "refresh" => self.refresh(engine, who, now, a)?,
+            "generate" => return self.generate(engine, who, now, a).map(Reply::File),
+            "history" => {
+                let limit = 200;
+                let events = self.store.events(&Search {
+                    report: Some(q.report).filter(|r| !r.is_empty()),
+                    day: q.day,
+                    before: q.before,
+                    limit,
+                })?;
+                json!({"more": events.len() == limit, "events": events.iter().map(event_json).collect::<Vec<_>>()})
+            }
+            "settings" => {
+                admin(who)?;
+                let mut c = self.company()?;
+                let was = json!(c);
+                if let Some(n) = q.name {
+                    c.name = n.trim().chars().take(80).collect();
+                }
+                c.dates = q.dates.unwrap_or(c.dates);
+                if let Some(d) = q.late_days {
+                    if d > 366 {
+                        return Err(Refusal::wrong("Late entry can be at most 366 days."));
+                    }
+                    c.late_days = d;
+                }
+                self.store.write(vec![
+                    Op::Doc("company".into(), json!(c)),
+                    log(
+                        who,
+                        now,
+                        "settings",
+                        None,
+                        None,
+                        json!({"before": was, "after": c}),
+                    ),
+                ])?;
+                json!(c)
+            }
+            _ => {
+                return Err(Refusal::NotFound(format!(
+                    "There is no action called {method}."
+                )))
+            }
+        }))
+    }
+
+    pub fn company(&self) -> Answer<Company> {
+        Ok(match self.store.doc("company")? {
+            Some(j) => serde_json::from_value(j).unwrap_or_default(),
+            None => Company::default(),
+        })
+    }
+    pub fn report_ids(&self) -> Answer<Vec<String>> {
+        let ids = self.store.doc("reports")?.unwrap_or(Json::Null);
+        Ok(serde_json::from_value(ids).unwrap_or_default())
+    }
+    pub fn report(&self, id: &str) -> Answer<Report> {
+        let j = self
+            .store
+            .doc(&format!("report/{id}"))?
+            .ok_or_else(|| Refusal::NotFound("This report is not set up here.".into()))?;
+        serde_json::from_value(j).map_err(|e| {
+            Refusal::Broken(format!(
+                "The saved set-up of this report cannot be read: {e}"
+            ))
+        })
+    }
+
+    /// Keep what the finder said. Decisions people made earlier stay.
+    pub fn install(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        db: &Database,
+        findings: Vec<Finding>,
+        mut progress: impl FnMut(&str),
+    ) -> Answer<()> {
+        let mut ops = vec![];
+        let mut ids = vec![];
+        let titles = titles(&findings);
+        for (f, title) in findings.into_iter().zip(titles) {
+            progress(&title);
+            let region = engine.region(&f.region).map_err(Refusal::Broken)?;
+            if region.fields.iter().all(|x| x.derived) || region.rows.is_empty() {
+                continue;
+            }
+            let r = build(engine, &region, f, title, db);
+            ids.push(r.id.clone());
+            ops.push(Op::Doc(format!("report/{}", r.id), json!(r)));
+        }
+        for old in self.store.docs("report/")? {
+            if !ids.iter().any(|i| old == format!("report/{i}")) {
+                ops.push(Op::DropDoc(old));
+            }
+        }
+        let n = ids.len();
+        ops.push(Op::Doc("reports".into(), json!(ids)));
+        ops.push(log(who, now, "setup", None, None, json!({ "reports": n })));
+        Ok(self.store.write(ops)?)
+    }
+
+    fn status(&self, who: &Actor, now: Now) -> Answer<Json> {
+        let c = self.company()?;
+        let mut reports = vec![];
+        for id in self.report_ids()? {
+            let r = self.report(&id)?;
+            let e = self.effective(&r)?;
+            let mut n: BTreeMap<&str, usize> = BTreeMap::new();
+            for (i, col) in e.columns.iter().enumerate() {
+                if !r.fields[i].derived {
+                    *n.entry(col.word()).or_default() += 1;
+                }
+            }
+            reports.push(json!({
+                "id": r.id, "title": r.title, "workbook": r.workbook, "from": r.from, "to": r.to,
+                "rows": r.rows, "columns": n, "mistakes": r.finding.mistakes.len(),
+                "rows_ready": e.rows_from_db(),
+            }));
+        }
+        Ok(json!({
+            "company": c, "user": {"name": who.name, "admin": who.admin},
+            "today": now.today, "reports": reports,
+        }))
+    }
+
+    fn proof(&self, id: &str) -> Answer<Json> {
+        let r = self.report(id)?;
+        let e = self.effective(&r)?;
+        let decisions = self.decisions(id)?;
+        let c = self.company()?;
+        let rows_said = r.finding.rowset.as_ref().map(|rule| {
+            let shown = e.rule.as_ref().unwrap_or(rule);
+            say::Speaker {
+                rule: shown,
+                dates: c.dates,
+            }
+            .rows()
+        });
+        let columns: Vec<_> = (0..r.fields.len())
+            .map(|i| self.column_json(&r, &e, &decisions, i, false))
+            .collect();
+        Ok(json!({
+            "id": r.id, "title": r.title, "workbook": r.workbook, "layout": layout_words(&r.layout),
+            "from": r.from, "to": r.to, "rows": r.rows,
+            "rowset": {
+                "verdict": proof::rows_verdict(&r.finding), "explain": rows_said,
+                "score": r.finding.score, "used": e.rows_from_db(),
+                "filter": e.rule.as_ref().or(r.finding.rowset.as_ref()).map(|x| text::pred(&x.filter)),
+                "only_in_book": r.only_in_book, "only_in_db": r.only_in_db,
+                "decision": decisions.get("").map(|d| d.json()),
+            },
+            "columns": columns, "trouble": r.trouble,
+        }))
+    }
+    fn column_json(
+        &self,
+        r: &Report,
+        e: &decide::Effective,
+        decisions: &decide::Decisions,
+        i: usize,
+        full: bool,
+    ) -> Json {
+        let f = &r.fields[i];
+        let ff = r.finding.fields.iter().find(|x| x.heading == f.heading);
+        let d = decisions.get(&f.heading);
+        let verdict = ff.map_or(Verdict::Typed, proof::verdict);
+        let mut j = json!({
+            "heading": f.heading, "letter": f.letter, "derived": f.derived,
+            "kind": r.habits[i].kind, "percent": f.percent, "decimals": f.decimals,
+            "filled": r.habits[i].filled,
+            "verdict": verdict, "explain": ff.map(|x| x.explain.clone()).unwrap_or_default(),
+            "confidence": ff.map(|x| x.confidence), "score": ff.map(|x| x.score),
+            "used": e.columns[i].word(), "decision": d.map(|d| d.json()),
+        });
+        if full {
+            let source = d.and_then(|d| d.source.as_ref()).or(ff.map(|x| &x.source));
+            let rule = source.and_then(decide::expr_of);
+            let mut checked = r.checked[i].clone();
+            if let Some(c) = d.and_then(|d| d.checked.clone()) {
+                checked = Some(c);
+            }
+            let joins = e
+                .rule
+                .as_ref()
+                .or(r.finding.rowset.as_ref())
+                .map(|x| &x.joins);
+            let extra = json!({
+                "rule": rule.map(text::expr),
+                "lookups": joins.map(|j| j.iter().map(text::join).collect::<Vec<_>>()),
+                "table": r.finding.rowset.as_ref().map(|x| &x.table),
+                "why": match source {
+                    Some(Source::Typed { why }) | Some(Source::Unsure { why, .. }) => Some(why),
+                    _ => None,
+                },
+                "formula": match source { Some(Source::Formula(f)) => Some(f), _ => None },
+                "checked": checked, "samples": r.habits[i].samples, "usual": r.habits[i].usual,
+                "mistakes": r.finding.mistakes.iter().filter(|m| m.heading == f.heading).count(),
+            });
+            if let (Json::Object(a), Json::Object(b)) = (&mut j, extra) {
+                a.extend(b);
+            }
+        }
+        j
+    }
+    fn column(&self, id: &str, heading: &str) -> Answer<Json> {
+        let r = self.report(id)?;
+        let i = r.field(heading)?;
+        let e = self.effective(&r)?;
+        Ok(self.column_json(&r, &e, &self.decisions(id)?, i, true))
+    }
+
+    fn mistakes(&self) -> Answer<Json> {
+        let mut out = vec![];
+        for id in self.report_ids()? {
+            let r = self.report(&id)?;
+            for m in &r.finding.mistakes {
+                out.push(json!({
+                    "report": r.id, "title": r.title, "workbook": r.workbook, "at": m.at,
+                    "heading": m.heading, "in_book": wire::to_json(&m.in_book),
+                    "expected": wire::to_json(&m.expected), "kind": m.kind,
+                    "explain": m.explain, "confidence": m.confidence,
+                }));
+            }
+        }
+        out.sort_by(|a, b| {
+            let sure = |j: &Json| j["confidence"].as_f64().unwrap_or(0.0);
+            sure(b).total_cmp(&sure(a))
+        });
+        Ok(json!({ "mistakes": out }))
+    }
+    /// The list as a file for Excel. A cell that starts like a formula is written as text.
+    fn mistakes_file(&self) -> Answer<Filled> {
+        let dates = self.company()?.dates;
+        let safe = |s: &str| {
+            let number = s.parse::<f64>().is_ok();
+            let s = if s.starts_with(['=', '+', '-', '@', '\t']) && !number {
+                format!("'{s}")
+            } else {
+                s.into()
+            };
+            format!("\"{}\"", s.replace('"', "\"\""))
+        };
+        let mut s = String::from(
+            "\u{feff}Workbook,Cell,Column,In the file,The database says,Kind,Why,How sure\r\n",
+        );
+        for id in self.report_ids()? {
+            let r = self.report(&id)?;
+            for m in &r.finding.mistakes {
+                let line = [
+                    safe(&r.workbook),
+                    safe(&m.at),
+                    safe(&m.heading),
+                    safe(&wire::say(&m.in_book, dates)),
+                    safe(&wire::say(&m.expected, dates)),
+                    safe(mistake_words(m.kind)),
+                    safe(&m.explain),
+                    format!("{:.0}%", m.confidence * 100.0),
+                ];
+                s += &(line.join(",") + "\r\n");
+            }
+        }
+        Ok(Filled {
+            name: "Mistakes.csv".into(),
+            bytes: s.into_bytes(),
+            notes: vec![],
+        })
+    }
+}
+
+impl Report {
+    pub fn field(&self, heading: &str) -> Answer<usize> {
+        self.fields
+            .iter()
+            .position(|f| f.heading == heading)
+            .ok_or_else(|| Refusal::NotFound(format!("There is no column “{heading}”.")))
+    }
+}
+pub(crate) fn admin(who: &Actor) -> Answer<()> {
+    if who.admin {
+        Ok(())
+    } else {
+        Err(Refusal::NotAllowed(
+            "Only an administrator can do this.".into(),
+        ))
+    }
+}
+pub(crate) fn log(
+    who: &Actor,
+    now: Now,
+    kind: &str,
+    report: Option<&str>,
+    day: Option<NaiveDate>,
+    detail: Json,
+) -> Op {
+    Op::Log(Event {
+        id: 0,
+        at: now.at,
+        by: who.name.clone(),
+        kind: kind.into(),
+        report: report.map(Into::into),
+        day,
+        detail,
+    })
+}
+fn event_json(e: &Event) -> Json {
+    json!(e)
+}
+pub fn mistake_words(k: MistakeKind) -> &'static str {
+    match k {
+        MistakeKind::DigitsSwapped => "Two digits swapped",
+        MistakeKind::DecimalPoint => "Decimal point in the wrong place",
+        MistakeKind::Typo => "Typing slip",
+        MistakeKind::WrongRow => "Belongs to another row",
+        MistakeKind::WrongDay => "Wrong date",
+        MistakeKind::WrongCode => "Wrong code",
+        MistakeKind::MissingRow => "Row is missing",
+        MistakeKind::ExtraRow => "Row should not be there",
+        MistakeKind::DoubleRow => "Row entered twice",
+        MistakeKind::Stale => "Changed in the database since",
+        MistakeKind::BrokenFormula => "Broken formula",
+        MistakeKind::Other => "Does not agree",
+    }
+}
+fn layout_words(l: &Layout) -> String {
+    match l {
+        Layout::List => "One line per record".into(),
+        Layout::SheetPerPeriod => "The same list on one sheet per month".into(),
+        Layout::Cross { measures } if measures.len() > 1 => {
+            format!(
+                "Names down, days across, {} columns per day",
+                measures.len()
+            )
+        }
+        Layout::Cross { .. } => "Names down, days across".into(),
+    }
+}
+/// `Workbook` when it holds one list, else `Workbook: sheet`.
+fn titles(findings: &[Finding]) -> Vec<String> {
+    let parts: Vec<Vec<&str>> = findings
+        .iter()
+        .map(|f| f.region.split(" / ").collect())
+        .collect();
+    let stem = |s: &str| {
+        let s = s.trim();
+        match s.rsplit_once('.') {
+            Some((a, x)) if x.len() <= 4 && x.to_lowercase().starts_with("xl") => a.to_string(),
+            _ => s.to_string(),
+        }
+    };
+    let mut out: Vec<String> = vec![];
+    for (i, p) in parts.iter().enumerate() {
+        let book = stem(p[0]);
+        let alone = parts.iter().filter(|x| x[0] == p[0]).count() == 1;
+        let mut t = match p.get(1) {
+            Some(sheet) if !alone => format!("{book}: {}", sheet.trim()),
+            _ => book,
+        };
+        if out.contains(&t) {
+            t = format!("{t} ({})", i + 1);
+        }
+        out.push(t);
+    }
+    out
+}
+
+fn build(
+    engine: &mut dyn Engine,
+    region: &Region,
+    finding: Finding,
+    title: String,
+    db: &Database,
+) -> Report {
+    let days = proof::record_days(region, Some(&finding));
+    let known: Vec<_> = days.iter().flatten().copied().collect();
+    let exprs = decide::ruled_fields(&region.fields, &finding);
+    let mut r = Report {
+        id: region.id.clone(),
+        title,
+        workbook: region.workbook.clone(),
+        layout: region.layout.clone(),
+        fields: region.fields.clone(),
+        habits: proof::habits(region),
+        checked: vec![None; region.fields.len()],
+        only_in_book: vec![],
+        only_in_db: vec![],
+        trouble: None,
+        key: vec![],
+        day_field: proof::day_column(region, Some(&finding)),
+        from: known.iter().min().copied(),
+        to: known.iter().max().copied(),
+        rows: region.rows.len(),
+        finding,
+    };
+    let Some(rule) = r.finding.rowset.clone() else {
+        return r;
+    };
+    r.key = proof::row_key(&rule, db);
+    match proof::compare(engine, region, &r.finding, &rule, &exprs) {
+        Err(e) => r.trouble = Some(e),
+        Ok((checked, aligned, made)) => {
+            for ((i, _), c) in exprs.iter().zip(checked) {
+                r.checked[*i] = Some(c);
+            }
+            let name = |i: usize| {
+                let c = region.rows[i].cells.iter().find(|c| !c.at.is_empty());
+                Shown {
+                    at: c.map(|c| c.at.clone()).unwrap_or_default(),
+                    day: days[i],
+                    row: proof::row_name(region, i, usize::MAX),
+                    ..Shown::default()
+                }
+            };
+            r.only_in_book = aligned
+                .only_in_book
+                .iter()
+                .rev()
+                .take(50)
+                .map(|i| name(*i))
+                .collect();
+            r.only_in_db = aligned
+                .only_in_db
+                .iter()
+                .rev()
+                .take(50)
+                .map(|m| {
+                    let v = made[*m].cells.iter().filter(|v| !v.is_blank()).take(4);
+                    v.map(|v| wire::say(v, DateStyle::DayFirst))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .collect();
+        }
+    }
+    r
+}

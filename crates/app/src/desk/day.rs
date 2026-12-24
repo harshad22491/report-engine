@@ -1,0 +1,788 @@
+//! Daily work: the rows of one date, what people type, locks, late entry, corrections, the workbook.
+use super::decide::{Effective, Use};
+use super::store::{MarkKind, RowMark, Saved};
+use super::wire::{from_json, say, to_json, typed};
+use super::*;
+use chrono::Days;
+use std::collections::{HashMap, HashSet};
+
+/// The rows of a date as they stood when the workbook was made. Later changes in the database do not
+/// move them; an administrator can fetch them again.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Frozen {
+    pub rows: Vec<RowNow>,
+    pub by: String,
+    pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub times: u32,
+}
+/// One row as the database gives it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RowNow {
+    pub key: String,
+    /// One per field of the report; blank where the database has no say.
+    pub cells: Vec<Json>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Door {
+    /// People can fill what is blank.
+    Open,
+    /// The same, after the date itself.
+    Late,
+    Closed,
+    /// The date has not come yet.
+    Future,
+}
+/// Until when, and whether, blanks of a date can be filled.
+pub fn door(day: NaiveDate, today: NaiveDate, late_days: u32) -> (Door, NaiveDate) {
+    let until = day
+        .checked_add_days(Days::new(late_days as u64))
+        .unwrap_or(day);
+    let d = if day > today {
+        Door::Future
+    } else if day == today {
+        Door::Open
+    } else if today <= until {
+        Door::Late
+    } else {
+        Door::Closed
+    };
+    (d, until)
+}
+
+/// Everything known about one date of one report.
+struct Sheet {
+    report: Report,
+    use_: Effective,
+    rows: Vec<Line>,
+    frozen: Option<Frozen>,
+    door: Door,
+    until: NaiveDate,
+}
+struct Line {
+    key: String,
+    by_hand: bool,
+    left_out: Option<RowMark>,
+    /// Typed values are here but the database no longer makes the row.
+    gone: bool,
+    /// What the database (or the fixed value) says, per field.
+    base: Vec<Value>,
+    saved: HashMap<String, Saved>,
+}
+impl Line {
+    fn counts(&self) -> bool {
+        self.left_out.is_none() && !self.gone
+    }
+}
+impl Sheet {
+    fn takes_typing(&self, line: &Line, f: usize) -> bool {
+        let u = &self.use_.columns[f];
+        if self.report.fields[f].derived {
+            // On a row added by hand nobody but the person knows the name in a derived column.
+            return line.by_hand && Some(f) != self.report.day_field;
+        }
+        u.takes_typing() || (line.by_hand && matches!(u, Use::Db(_)))
+    }
+    /// What stands in the cell now.
+    fn value(&self, line: &Line, f: usize) -> Value {
+        match line.saved.get(&self.report.fields[f].heading) {
+            Some(s) => s.value.clone(),
+            None => line.base[f].clone(),
+        }
+    }
+    /// Is a blank here something staff would notice? Yes when the column was nearly always filled.
+    fn wanted(&self, f: usize) -> bool {
+        self.report.habits[f].filled >= 0.95
+    }
+    fn missing(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|l| l.counts())
+            .map(|l| {
+                (0..self.report.fields.len())
+                    .filter(|f| {
+                        self.takes_typing(l, *f) && self.wanted(*f) && self.value(l, *f).is_blank()
+                    })
+                    .count()
+            })
+            .sum()
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveArgs {
+    report: String,
+    day: NaiveDate,
+    #[serde(default)]
+    values: Vec<Typing>,
+    /// Needed from an administrator once the date is closed.
+    #[serde(default)]
+    reason: String,
+}
+#[derive(Deserialize)]
+struct Typing {
+    row: String,
+    heading: String,
+    /// As typed.
+    text: String,
+}
+#[derive(Deserialize)]
+struct RowArgs {
+    report: String,
+    day: NaiveDate,
+    #[serde(default)]
+    row: String,
+    #[serde(default)]
+    reason: String,
+    /// For `leave_out`: put the row back.
+    #[serde(default)]
+    back: bool,
+    /// For `generate`: go on although typed values are missing.
+    #[serde(default)]
+    anyway: bool,
+}
+
+impl<S: Store> Desk<S> {
+    /// Ask the rules for one date.
+    fn fetch(
+        &self,
+        engine: &mut dyn Engine,
+        r: &Report,
+        e: &Effective,
+        day: NaiveDate,
+    ) -> Answer<Vec<RowNow>> {
+        let Some(rule) = &e.rule else {
+            return Ok(vec![]);
+        };
+        let mut exprs = r.key.clone();
+        let mut at = vec![None; r.fields.len()];
+        for (f, u) in e.columns.iter().enumerate() {
+            if let Some(x) = u.expr() {
+                at[f] = Some(exprs.len());
+                exprs.push(x.clone());
+            }
+        }
+        let made = engine
+            .rows(rule, &exprs, Period { from: day, to: day })
+            .map_err(Refusal::Broken)?;
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        Ok(made
+            .into_iter()
+            .map(|m| {
+                let key: Vec<Json> = m.cells[..r.key.len()].iter().map(to_json).collect();
+                let mut key = json!(key).to_string();
+                let n = seen.entry(key.clone()).or_default();
+                *n += 1;
+                if *n > 1 {
+                    key += &format!("#{n}");
+                }
+                RowNow {
+                    key,
+                    cells: at
+                        .iter()
+                        .map(|a| a.map_or(Json::Null, |i| to_json(&m.cells[i])))
+                        .collect(),
+                }
+            })
+            .collect())
+    }
+
+    fn sheet(
+        &self,
+        engine: &mut dyn Engine,
+        now: Now,
+        id: &str,
+        day: Option<NaiveDate>,
+    ) -> Answer<(NaiveDate, Sheet)> {
+        let report = self.report(id)?;
+        let day = day.unwrap_or(now.today);
+        let use_ = self.effective(&report)?;
+        let frozen: Option<Frozen> = self
+            .store
+            .doc(&frozen_name(id, day))?
+            .and_then(|j| serde_json::from_value(j).ok());
+        let from_db = match &frozen {
+            Some(f) => f.rows.clone(),
+            None if day > now.today => vec![],
+            None => self.fetch(engine, &report, &use_, day)?,
+        };
+        let n = report.fields.len();
+        let mut saved: HashMap<String, HashMap<String, Saved>> = HashMap::new();
+        for s in self.store.saved(id, day)? {
+            saved
+                .entry(s.row.clone())
+                .or_default()
+                .insert(s.heading.clone(), s);
+        }
+        let mut marks: HashMap<String, RowMark> = HashMap::new();
+        for m in self.store.marks(id, day)? {
+            marks.insert(m.row.clone(), m);
+        }
+        let mut rows: Vec<Line> = from_db
+            .into_iter()
+            .map(|r| {
+                let mut base: Vec<Value> = r
+                    .cells
+                    .iter()
+                    .map(|j| from_json(j).unwrap_or_default())
+                    .collect();
+                base.resize(n, Value::Null);
+                Line {
+                    saved: saved.remove(&r.key).unwrap_or_default(),
+                    left_out: marks.remove(&r.key),
+                    key: r.key,
+                    by_hand: false,
+                    gone: false,
+                    base,
+                }
+            })
+            .collect();
+        let mut rest: Vec<RowMark> = marks.into_values().collect();
+        rest.sort_by_key(|m| (m.at, m.row.clone()));
+        for m in rest.into_iter().filter(|m| m.kind == MarkKind::Added) {
+            rows.push(Line {
+                saved: saved.remove(&m.row).unwrap_or_default(),
+                key: m.row,
+                by_hand: true,
+                left_out: None,
+                gone: false,
+                base: vec![Value::Null; n],
+            });
+        }
+        let mut lost: Vec<_> = saved.into_iter().collect();
+        lost.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, values) in lost {
+            rows.push(Line {
+                key,
+                by_hand: false,
+                left_out: None,
+                gone: true,
+                base: vec![Value::Null; n],
+                saved: values,
+            });
+        }
+        let mut sheet = Sheet {
+            door: Door::Closed,
+            until: day,
+            report,
+            use_,
+            rows,
+            frozen,
+        };
+        (sheet.door, sheet.until) = door(day, now.today, self.company()?.late_days);
+        fixed_columns(&mut sheet, day);
+        Ok((day, sheet))
+    }
+
+    pub(super) fn day(
+        &self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        id: &str,
+        day: Option<NaiveDate>,
+    ) -> Answer<Json> {
+        let (day, s) = self.sheet(engine, now, id, day)?;
+        Ok(self.day_json(who, day, &s))
+    }
+    fn day_json(&self, who: &Actor, day: NaiveDate, s: &Sheet) -> Json {
+        let r = &s.report;
+        let may_type = match s.door {
+            Door::Open | Door::Late => true,
+            Door::Closed => who.admin,
+            Door::Future => false,
+        };
+        let columns: Vec<_> = r
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({
+                    "heading": f.heading, "use": s.use_.columns[i].word(), "derived": f.derived,
+                    "kind": r.habits[i].kind, "percent": f.percent, "decimals": f.decimals,
+                    "wanted": s.wanted(i), "usual": r.habits[i].usual, "date": r.day_field == Some(i),
+                })
+            })
+            .collect();
+        let rows: Vec<_> = s
+            .rows
+            .iter()
+            .map(|l| {
+                let cells: Vec<_> = (0..r.fields.len())
+                    .map(|f| {
+                        let mut j = json!({ "v": to_json(&s.value(l, f)) });
+                        if let Some(x) = l.saved.get(&r.fields[f].heading) {
+                            j["by"] = json!(x.by);
+                            j["at"] = json!(x.at);
+                            if !l.base[f].is_blank() {
+                                j["db"] = to_json(&l.base[f]);
+                            }
+                        } else if may_type && l.counts() && s.takes_typing(l, f) {
+                            j["open"] = json!(true);
+                        }
+                        j
+                    })
+                    .collect();
+                json!({
+                    "key": l.key, "by_hand": l.by_hand, "gone": l.gone,
+                    "left_out": l.left_out.as_ref().map(|m| json!({"by": m.by, "at": m.at})),
+                    "cells": cells,
+                })
+            })
+            .collect();
+        json!({
+            "report": r.id, "title": r.title, "day": day, "door": s.door, "until": s.until,
+            "may_type": may_type, "may_correct": who.admin && s.door != Door::Future,
+            "needs_reason": s.door == Door::Closed,
+            "columns": columns, "rows": rows, "missing": s.missing(),
+            "rows_from_db": s.use_.rows_from_db(),
+            "generated": s.frozen.as_ref().map(|f| json!({"by": f.by, "at": f.at, "times": f.times})),
+            "in_old_file": r.to.is_some_and(|t| day <= t) && r.from.is_some_and(|f| day >= f),
+        })
+    }
+
+    pub(super) fn save(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Json> {
+        let q: SaveArgs = args(a)?;
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        let dates = self.company()?.dates;
+        let reason = q.reason.trim();
+        match s.door {
+            Door::Future => return Err(Refusal::Conflict("This date has not come yet.".into())),
+            Door::Closed if !who.admin => return Err(Refusal::Conflict(format!(
+                "This date closed after {}. An administrator can still add a value, with a reason.",
+                dates.show(s.until)
+            ))),
+            Door::Closed if reason.is_empty() => {
+                return Err(Refusal::wrong(
+                    "This date is closed. Say why the value is added now.",
+                ))
+            }
+            _ => {}
+        }
+        let mut ops = vec![];
+        let mut wrong = vec![];
+        for t in &q.values {
+            let mut bad = |m: String| {
+                wrong.push(json!({"row": t.row, "heading": t.heading, "say": m}));
+            };
+            let Some(f) = s.report.fields.iter().position(|f| f.heading == t.heading) else {
+                bad("There is no such column.".into());
+                continue;
+            };
+            let Some(line) = s.rows.iter().find(|l| l.key == t.row && l.counts()) else {
+                bad("This row is no longer in the report.".into());
+                continue;
+            };
+            if line.saved.contains_key(&t.heading) {
+                bad("Already saved. An administrator can correct it.".into());
+                continue;
+            }
+            if !s.takes_typing(line, f) {
+                bad("This column is not typed.".into());
+                continue;
+            }
+            let v = match typed(
+                &t.text,
+                s.report.habits[f].kind,
+                s.report.fields[f].percent,
+                dates,
+            ) {
+                Ok(v) => v,
+                Err(m) => {
+                    bad(m);
+                    continue;
+                }
+            };
+            // Clearing a value the database gave is a decision; leaving a blank blank is not.
+            if v.is_blank() && line.base[f].is_blank() {
+                continue;
+            }
+            if v == line.base[f] {
+                continue;
+            }
+            let kind = match s.door {
+                Door::Open => "save",
+                Door::Late => "lateEntry",
+                _ => "adminEntry",
+            };
+            ops.push(log(
+                who,
+                now,
+                kind,
+                Some(&q.report),
+                Some(day),
+                json!({"row": name(&s, line, dates), "key": t.row, "heading": t.heading,
+                       "before": to_json(&line.base[f]), "after": to_json(&v), "reason": reason}),
+            ));
+            ops.push(Op::Save(Saved {
+                report: q.report.clone(),
+                day,
+                row: t.row.clone(),
+                heading: t.heading.clone(),
+                value: v,
+                by: who.name.clone(),
+                at: now.at,
+            }));
+        }
+        if !wrong.is_empty() {
+            let n = wrong.len();
+            return Err(Refusal::Wrong {
+                say: if n == 1 {
+                    "One value needs another look. Nothing was saved yet.".into()
+                } else {
+                    format!("{n} values need another look. Nothing was saved yet.")
+                },
+                cells: json!(wrong),
+            });
+        }
+        let saved = ops.len() / 2;
+        self.store.write(ops)?;
+        let mut j = self.day(engine, who, now, &q.report, Some(day))?;
+        j["saved"] = json!(saved);
+        Ok(j)
+    }
+
+    pub(super) fn correct(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Json> {
+        admin(who)?;
+        let q: SaveArgs = args(a)?;
+        let reason = q.reason.trim();
+        if reason.is_empty() {
+            return Err(Refusal::wrong("Say why the value is corrected."));
+        }
+        let [t] = &q.values[..] else {
+            return Err(Refusal::wrong("Correct one value at a time."));
+        };
+        let dates = self.company()?.dates;
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        let f = s.report.field(&t.heading)?;
+        let line = s.rows.iter().find(|l| l.key == t.row);
+        let old = line.and_then(|l| l.saved.get(&t.heading));
+        let (Some(line), Some(old)) = (line, old) else {
+            return Err(Refusal::NotFound(
+                "There is no saved value here to correct.".into(),
+            ));
+        };
+        let v = typed(
+            &t.text,
+            s.report.habits[f].kind,
+            s.report.fields[f].percent,
+            dates,
+        )
+        .map_err(|m| Refusal::Wrong {
+            cells: json!([{"row": t.row, "heading": t.heading, "say": m}]),
+            say: m,
+        })?;
+        let detail = json!({"row": name(&s, line, dates), "key": t.row, "heading": t.heading,
+            "before": to_json(&old.value), "after": to_json(&v), "was_by": old.by, "reason": reason});
+        self.store.write(vec![
+            Op::Replace(Saved {
+                value: v,
+                by: who.name.clone(),
+                at: now.at,
+                ..old.clone()
+            }),
+            log(who, now, "correction", Some(&q.report), Some(day), detail),
+        ])?;
+        self.day(engine, who, now, &q.report, Some(day))
+    }
+
+    /// A door that also covers whole rows: open dates for everyone, closed ones for administrators with a reason.
+    fn may_change_rows(&self, who: &Actor, s: &Sheet, reason: &str) -> Answer<()> {
+        match s.door {
+            Door::Future => Err(Refusal::Conflict("This date has not come yet.".into())),
+            Door::Closed if !who.admin => Err(Refusal::Conflict(
+                "This date is closed. Ask an administrator.".into(),
+            )),
+            Door::Closed if reason.trim().is_empty() => Err(Refusal::wrong(
+                "This date is closed. Say why it is changed now.",
+            )),
+            _ => Ok(()),
+        }
+    }
+    pub(super) fn add_row(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Json> {
+        let q: RowArgs = args(a)?;
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        self.may_change_rows(who, &s, &q.reason)?;
+        let used: HashSet<&str> = s.rows.iter().map(|l| l.key.as_str()).collect();
+        let n = (1..)
+            .find(|n| !used.contains(format!("hand-{n}").as_str()))
+            .unwrap_or(1);
+        self.store.write(vec![
+            Op::Mark(RowMark {
+                report: q.report.clone(),
+                day,
+                row: format!("hand-{n}"),
+                kind: MarkKind::Added,
+                by: who.name.clone(),
+                at: now.at,
+            }),
+            log(
+                who,
+                now,
+                "rowAdded",
+                Some(&q.report),
+                Some(day),
+                json!({"key": format!("hand-{n}"), "reason": q.reason.trim()}),
+            ),
+        ])?;
+        self.day(engine, who, now, &q.report, Some(day))
+    }
+    pub(super) fn leave_out(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Json> {
+        let q: RowArgs = args(a)?;
+        let dates = self.company()?.dates;
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        self.may_change_rows(who, &s, &q.reason)?;
+        let line = s
+            .rows
+            .iter()
+            .find(|l| l.key == q.row)
+            .ok_or_else(|| Refusal::NotFound("This row is no longer in the report.".into()))?;
+        if !q.back && q.reason.trim().is_empty() {
+            return Err(Refusal::wrong(
+                "Say why this row does not belong in the report.",
+            ));
+        }
+        let gone = || Op::Unmark {
+            report: q.report.clone(),
+            day,
+            row: q.row.clone(),
+        };
+        let (op, kind) = if q.back {
+            if line.left_out.is_none() {
+                return Err(Refusal::Conflict(
+                    "This row is already in the report.".into(),
+                ));
+            }
+            (gone(), "rowPutBack")
+        } else if line.by_hand {
+            if !line.saved.is_empty() && !who.admin {
+                return Err(Refusal::NotAllowed(
+                    "This row has saved values. An administrator can remove it.".into(),
+                ));
+            }
+            (gone(), "rowRemoved")
+        } else {
+            let m = RowMark {
+                report: q.report.clone(),
+                day,
+                row: q.row.clone(),
+                kind: MarkKind::LeftOut,
+                by: who.name.clone(),
+                at: now.at,
+            };
+            (Op::Mark(m), "rowLeftOut")
+        };
+        let detail = json!({"row": name(&s, line, dates), "key": q.row, "reason": q.reason.trim()});
+        self.store.write(vec![
+            op,
+            log(who, now, kind, Some(&q.report), Some(day), detail),
+        ])?;
+        self.day(engine, who, now, &q.report, Some(day))
+    }
+
+    /// Fetch the database's part of a generated date again.
+    pub(super) fn refresh(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Json> {
+        admin(who)?;
+        let q: RowArgs = args(a)?;
+        if q.reason.trim().is_empty() {
+            return Err(Refusal::wrong(
+                "Say why the figures are taken from the database again.",
+            ));
+        }
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        let Some(old) = s.frozen else {
+            return Err(Refusal::Conflict(
+                "This date has not been generated yet; it already follows the database.".into(),
+            ));
+        };
+        let rows = self.fetch(engine, &s.report, &s.use_, day)?;
+        let before: HashMap<&str, &RowNow> = old.rows.iter().map(|r| (r.key.as_str(), r)).collect();
+        let changed = rows
+            .iter()
+            .filter(|r| {
+                before
+                    .get(r.key.as_str())
+                    .is_none_or(|b| b.cells != r.cells)
+            })
+            .count();
+        let detail = json!({"rows_before": old.rows.len(), "rows_after": rows.len(),
+            "rows_changed": changed, "reason": q.reason.trim()});
+        let new = Frozen {
+            rows,
+            by: old.by,
+            at: old.at,
+            times: old.times,
+        };
+        self.store.write(vec![
+            Op::Doc(frozen_name(&q.report, day), json!(new)),
+            log(who, now, "refresh", Some(&q.report), Some(day), detail),
+        ])?;
+        self.day(engine, who, now, &q.report, Some(day))
+    }
+
+    /// The company's own workbook with every generated date up to and including this one.
+    pub(super) fn generate(
+        &mut self,
+        engine: &mut dyn Engine,
+        who: &Actor,
+        now: Now,
+        a: &Json,
+    ) -> Answer<Filled> {
+        let q: RowArgs = args(a)?;
+        let (day, s) = self.sheet(engine, now, &q.report, Some(q.day))?;
+        if s.door == Door::Future {
+            return Err(Refusal::Conflict("This date has not come yet.".into()));
+        }
+        if !s.rows.iter().any(Line::counts) {
+            return Err(Refusal::Conflict("There are no rows on this date.".into()));
+        }
+        let missing = s.missing();
+        if missing > 0 && !q.anyway {
+            return Err(Refusal::Missing {
+                say: if missing == 1 {
+                    "One value that is usually filled is still blank.".into()
+                } else {
+                    format!("{missing} values that are usually filled are still blank.")
+                },
+                count: missing,
+            });
+        }
+        let mut days = vec![];
+        for name in self.store.docs(&frozen_name(&q.report, None))? {
+            let d: Option<NaiveDate> = name.rsplit('/').next().and_then(|d| d.parse().ok());
+            if let Some(d) = d.filter(|d| *d < day) {
+                let (_, other) = self.sheet(engine, now, &q.report, Some(d))?;
+                days.push(fill_day(&other, d));
+            }
+        }
+        days.push(fill_day(&s, day));
+        let mut out = engine.fill(&q.report, &days).map_err(Refusal::Broken)?;
+        let kept = Frozen {
+            times: s.frozen.as_ref().map_or(0, |f| f.times) + 1,
+            by: who.name.clone(),
+            at: now.at,
+            rows: match s.frozen {
+                Some(f) => f.rows,
+                None => {
+                    let own = |l: &&Line| !l.by_hand && !l.gone;
+                    let row = |l: &Line| RowNow {
+                        key: l.key.clone(),
+                        cells: l.base.iter().map(to_json).collect(),
+                    };
+                    s.rows.iter().filter(own).map(row).collect()
+                }
+            },
+        };
+        let detail = json!({"rows": s.rows.iter().filter(|l| l.counts()).count(),
+            "missing": missing, "file": out.name, "days": days.len()});
+        self.store.write(vec![
+            Op::Doc(frozen_name(&q.report, day), json!(kept)),
+            log(who, now, "generate", Some(&q.report), Some(day), detail),
+        ])?;
+        let lost = s.rows.iter().filter(|l| l.gone).count();
+        if lost > 0 {
+            out.notes.push(format!(
+                "{lost} row(s) with typed values are no longer in the database and were left out."
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn frozen_name(report: &str, day: impl Into<Option<NaiveDate>>) -> String {
+    match day.into() {
+        Some(d) => format!("frozen/{report}/{d}"),
+        None => format!("frozen/{report}/"),
+    }
+}
+/// Dates, fixed words and running numbers.
+fn fixed_columns(s: &mut Sheet, day: NaiveDate) {
+    let mut counters: HashMap<usize, (String, i64)> = HashMap::new();
+    for i in 0..s.rows.len() {
+        for f in 0..s.report.fields.len() {
+            if s.report.day_field == Some(f) && s.rows[i].base[f].is_blank() {
+                s.rows[i].base[f] = Value::Date(day);
+            }
+            match &s.use_.columns[f] {
+                Use::Constant(v) => s.rows[i].base[f] = v.clone(),
+                Use::Running(restart) if s.rows[i].counts() => {
+                    let group = restart
+                        .as_ref()
+                        .and_then(|h| s.report.fields.iter().position(|x| &x.heading == h))
+                        .map(|g| text::value(&s.value(&s.rows[i], g)))
+                        .unwrap_or_default();
+                    let c = counters.entry(f).or_insert_with(|| (group.clone(), 0));
+                    if c.0 != group {
+                        *c = (group, 0);
+                    }
+                    c.1 += 1;
+                    s.rows[i].base[f] = Value::Int(c.1);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+fn fill_day(s: &Sheet, day: NaiveDate) -> FillDay {
+    let rows = s.rows.iter().filter(|l| l.counts());
+    FillDay {
+        day,
+        rows: rows
+            .map(|l| {
+                (0..s.report.fields.len())
+                    .map(|f| match s.use_.columns[f] {
+                        Use::Formula => None,
+                        _ => Some(s.value(l, f)).filter(|v| !v.is_blank()),
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+}
+/// A row in words, for the history.
+fn name(s: &Sheet, line: &Line, dates: DateStyle) -> String {
+    let mut parts = vec![];
+    for f in 0..s.report.fields.len() {
+        let v = s.value(line, f);
+        let code = matches!(v, Value::Text(_) | Value::Int(_));
+        let steady = !matches!(s.use_.columns[f], Use::Running(_) | Use::Constant(_));
+        if code && steady && !v.is_blank() {
+            parts.push(say(&v, dates));
+        }
+        if parts.len() == 2 {
+            break;
+        }
+    }
+    parts.join(" · ")
+}
