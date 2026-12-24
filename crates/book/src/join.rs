@@ -289,6 +289,63 @@ fn stacked(parts: &[&Flat], f: &Flat, all: &[Flat]) -> bool {
             && on_sheet.iter().all(|o| !no_titles(o))
 }
 
+/// Headings that changed their words but not their place or content.
+fn renamed(old: &Flat, new: &Flat) -> Vec<(usize, usize)> {
+    let names = |f: &Flat| f.fields.iter().map(|h| h.name.clone()).collect::<Vec<_>>();
+    let (a, b) = (names(old), names(new));
+    let to = align(&a, &b);
+    let mut out = vec![];
+    for i in 0..b.len() {
+        if to[i].is_some() || new.fields[i].derived {
+            continue;
+        }
+        let before = if i == 0 {
+            Some(0)
+        } else {
+            to[i - 1].map(|k| k + 1)
+        };
+        let after = if i + 1 == b.len() {
+            Some(a.len())
+        } else {
+            to[i + 1]
+        };
+        let (Some(j), Some(k)) = (before, after) else {
+            continue;
+        };
+        if j + 1 != k || old.fields[j].derived || to.contains(&Some(j)) {
+            continue;
+        }
+        let seen = |f: &Flat, k: usize| {
+            let mut v: Vec<String> = f
+                .rows
+                .iter()
+                .filter(|r| class(&r[k].value) == Class::Text)
+                .map(|r| text::norm(&cross::show(&r[k].value)))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let form = |f: &Flat, k: usize| {
+            f.rows.iter().find_map(|r| {
+                Some(formula::relative(
+                    r[k].formula.as_ref()?,
+                    r[k].at?.0,
+                    r[k].at?.1,
+                ))
+            })
+        };
+        let (x, y) = (seen(old, j), seen(new, i));
+        let both = x.iter().filter(|v| y.binary_search(v).is_ok()).count();
+        if x.len().min(y.len()) >= 3 && both * 10 >= x.len().min(y.len()) * 4
+            || form(old, j).is_some_and(|f| Some(f) == form(new, i))
+        {
+            out.push((i, j));
+        }
+    }
+    out
+}
+
 /// For each heading of `new` the same heading in `old`.
 pub(crate) fn align(old: &[String], new: &[String]) -> Vec<Option<usize>> {
     let mut to: Vec<Option<usize>> = vec![None; new.len()];
@@ -546,7 +603,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 .min()
                 .map_or(0, |i| t.cols[*i].c);
             fields.push(Heading {
-                name: if x.months { "Month" } else { "Date" }.into(),
+                name: x.name.into(),
                 c: first,
                 derived: true,
             });
@@ -582,7 +639,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                     }
                     let mut row = entity.clone();
                     row.push(Item {
-                        value: Value::Date(b.day),
+                        value: b.key.clone(),
                         ..Default::default()
                     });
                     row.extend(cells);
@@ -696,12 +753,18 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
     let mut names: Vec<String> = parts[0].fields.iter().map(|h| h.name.clone()).collect();
     let mut from: Vec<Heading> = parts[0].fields.clone();
     let mut maps: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
-    for p in &parts[1..] {
+    for (n, p) in parts.iter().enumerate().skip(1) {
+        let changed = renamed(&parts[n - 1], p);
         let new: Vec<String> = p.fields.iter().map(|h| h.name.clone()).collect();
         let to = align(&names, &new);
         let mut map: Vec<usize> = vec![];
         for (i, t) in to.iter().enumerate() {
-            let k = match t {
+            let old = changed
+                .iter()
+                .find(|x| x.0 == i)
+                .and_then(|x| maps[n - 1].get(x.1).copied())
+                .filter(|k| !to.contains(&Some(*k)));
+            let k = match t.or(old).as_ref() {
                 Some(k) if from[*k].derived == p.fields[i].derived => *k,
                 _ => {
                     names.push(new[i].clone());
@@ -713,25 +776,27 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
         }
         maps.push(map);
     }
-    // where each field stands: average place in its lists
+    // a column that came later stands behind the column it follows in its own list
     let w = names.len();
-    let mut place = vec![(0.0, 0usize); w];
-    for (p, m) in parts.iter().zip(&maps) {
+    let mut order: Vec<usize> = (0..parts[0].fields.len()).collect();
+    for (p, m) in parts.iter().zip(&maps).skip(1) {
         for (i, k) in m.iter().enumerate() {
-            place[*k].0 += i as f64 / p.fields.len() as f64
-                + if p.fields[i].derived && p.cross.is_none() {
-                    1.0
+            if !order.contains(k) {
+                let after = if p.fields[i].derived {
+                    None
                 } else {
-                    0.0
+                    m[..i]
+                        .iter()
+                        .rev()
+                        .find_map(|b| order.iter().position(|o| o == b))
                 };
-            place[*k].1 += 1;
+                match after {
+                    Some(at) => order.insert(at + 1, *k),
+                    None if i == 0 => order.insert(0, *k),
+                    None => order.push(*k),
+                }
+            }
         }
-    }
-    let mut order: Vec<usize> = (0..w).collect();
-    if parts.len() > 1 {
-        order.sort_by(|a, b| {
-            (place[*a].0 / place[*a].1 as f64).total_cmp(&(place[*b].0 / place[*b].1 as f64))
-        });
     }
     let mut back = vec![0; w];
     for (new, old) in order.iter().enumerate() {
@@ -900,7 +965,7 @@ fn add_period(parts: &mut [Flat], same_sheet: bool, many_books: bool) {
             }
         }
     };
-    let crossed = parts[0].cross.is_some();
+    let crossed = parts[0].cross.as_ref().is_some_and(|c| c.name != "Group");
     let day = |c: &Ctx| c.day().map(Value::Date).unwrap_or_default();
     let month = |c: &Ctx| {
         c.m.and_then(|m| NaiveDate::from_ymd_opt(c.year_of(m)?, m, 1))
@@ -963,11 +1028,10 @@ fn add_period(parts: &mut [Flat], same_sheet: bool, many_books: bool) {
             }
         }
         if p != Period::Day
-            && !has_dates
             && parts
                 .iter()
                 .all(|p| p.title.as_ref().is_some_and(|t| t.full().is_some()))
-            && !same_sheet
+            && (!has_dates || same_sheet && parts.len() > 1)
         {
             let v = parts
                 .iter()

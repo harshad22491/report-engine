@@ -203,8 +203,10 @@ fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
     if dates > 0 {
         l.run += dates;
     }
-    let up =
-        nums.windows(2).all(|w| w[1] > w[0]) && nums.iter().all(|n| n.fract() == 0.0 && *n >= 0.0);
+    let up = nums
+        .windows(2)
+        .all(|w| w[1] > w[0] || w[0] >= 28.0 && w[1] == 1.0)
+        && nums.iter().all(|n| n.fract() == 0.0 && *n >= 0.0);
     let step = nums.windows(2).filter(|w| w[1] - w[0] == 1.0).count();
     // the counter of a paper form: (1) (2) (3) under the headings
     l.counter = l.labels == 0
@@ -467,6 +469,15 @@ fn head_at(g: &Grid, r: u32, c1: u32, c2: u32, open: Option<&Open>) -> Option<He
         if names == 0 || x.data > 0 || x.total || x.colon {
             break;
         }
+        // one word alone is a label over the first records, unless it stands under a group
+        let lone = x.labels + x.run < 2
+            && !(c1..=c2).any(|c| {
+                g.sheet.get(r2, c).is_some()
+                    && g.area(bottom, c).is_some_and(|m| m[3] > m[1] && m[2] < r2)
+            });
+        if lone && width > 1 {
+            break;
+        }
         // text where the rows below hold numbers or dates
         let mut against = 0;
         let mut fits = 0;
@@ -597,6 +608,28 @@ fn dates_only(g: &Grid, r: u32, c1: u32, c2: u32) -> bool {
         })
 }
 
+/// The first heading row is a line of titles: single cells over a row of group names, or plain over a coloured row.
+fn title_row(g: &Grid, h: &Head) -> bool {
+    let cells = |r: u32| {
+        (h.c1..=h.c2)
+            .filter_map(move |c| g.sheet.get(r, c))
+            .filter(|x| !x.value.is_blank())
+    };
+    let (r, next) = (h.top, h.top + 1);
+    let l = look(g, r, h.c1, h.c2);
+    let width = (h.c2 - h.c1 + 1) as usize;
+    if l.run >= 2
+        || l.labels * 2 > width
+        || cells(r).any(|x| g.area(r, x.c).is_some_and(|m| m[2] > r))
+    {
+        return false;
+    }
+    let single = cells(r).all(|x| g.area(r, x.c).is_none());
+    let groups = cells(next).any(|x| g.area(next, x.c).is_some_and(|m| m[3] > m[1]));
+    let filled = |r: u32| cells(r).any(|x| g.style(x).fill > 0);
+    single && groups || filled(next) && !filled(r)
+}
+
 /// Heading rows above the one that was found.
 fn climb(g: &Grid, h: &Head, taken: impl Fn(u32) -> bool) -> u32 {
     let mut top = h.top;
@@ -631,10 +664,21 @@ fn climb(g: &Grid, h: &Head, taken: impl Fn(u32) -> bool) -> u32 {
         if title {
             break;
         }
+        let filled = |r: u32| {
+            (h.c1..=h.c2)
+                .filter_map(|c| g.sheet.get(r, c))
+                .any(|x| !x.value.is_blank() && g.style(x).fill > 0)
+        };
+        if filled(top) && !filled(r) && l.run < 2 {
+            break;
+        }
         let merged = cells.iter().filter(|x| wide(x) > 1).count();
+        let groups_below =
+            (h.c1..=h.c2).any(|c| g.area(top, c).is_some_and(|m| m[3] > m[1] && m[0] == top));
         let head_styled = look(g, h.top, h.c1, h.c2).styled > 0;
         let run = l.run >= 2 && dates_only(g, r, h.c1, h.c2);
-        let loose = l.labels == cells.len()
+        let loose = !groups_below
+            && l.labels == cells.len()
             && (cells.len() >= 2 || cells[0].c > h.c1)
             && (l.styled == cells.len() && head_styled)
             && cells.iter().all(|x| {
@@ -734,6 +778,9 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
                 let Some(mut h) = head_at(g, r, h.0, h.1, over.as_ref()) else {
                     continue;
                 };
+                while h.top < h.bottom && title_row(g, &h) {
+                    h.top += 1;
+                }
                 let blocked = |r: u32| {
                     open.iter().any(|o| {
                         o.head.c1 <= h.c2

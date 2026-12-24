@@ -37,10 +37,12 @@ pub(crate) struct Cross {
     pub measures: Vec<String>,
     pub days: Vec<Block>,
     pub months: bool,
+    /// What stands across: `Date`, `Month`, or `Group` for anything else.
+    pub name: &'static str,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
-    pub day: NaiveDate,
+    pub key: Value,
     /// One per measure.
     pub cols: Vec<Option<usize>>,
 }
@@ -110,7 +112,9 @@ pub(crate) fn find(g: &Grid, t: &Table, ctx: &Ctx) -> Option<Cross> {
                         .days
                         .iter()
                         .map(|b| b.cols.iter().flatten().count())
-                        .sum::<usize>();
+                        .sum::<usize>()
+                        * 1000
+                        + c.days.len();
                     if best.as_ref().is_none_or(|b| n > b.0) {
                         best = Some((n, c));
                     }
@@ -118,7 +122,7 @@ pub(crate) fn find(g: &Grid, t: &Table, ctx: &Ctx) -> Option<Cross> {
             }
         }
     }
-    best.map(|b| b.1)
+    best.map(|b| b.1).or_else(|| groups(t))
 }
 
 fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Option<Cross> {
@@ -208,6 +212,17 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
     distinct.dedup();
     let n = distinct.len();
     let near = (distinct[n - 1] - distinct[0]).num_days();
+    // `Apr-26 May-26 Jun-26` is not the 26th of each month
+    let count = |f: fn(&NaiveDate) -> u32| {
+        distinct
+            .iter()
+            .map(f)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    if how == How::DayMonth && count(|d| d.day()) < 3 && count(|d| d.month()) * 2 > n {
+        return None;
+    }
     // the first of every month is a month, not a day
     let months = months
         || (n >= 3 && distinct.iter().all(|d| d.day() == 1))
@@ -228,7 +243,7 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         return None;
     }
     // many dates far apart in time are not days of one list
-    if !months && near > 31 * (n as i64 + 2) {
+    if near > 31 * (n as i64 + 2) {
         return None;
     }
     // what the column measures: every other heading over it
@@ -290,7 +305,7 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
     let mut blocks: Vec<Block> = distinct
         .iter()
         .map(|d| Block {
-            day: *d,
+            key: Value::Date(*d),
             cols: vec![None; list.len()],
         })
         .collect();
@@ -302,7 +317,7 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         else {
             continue;
         };
-        let Some(b) = blocks.iter_mut().find(|b| b.day == *d) else {
+        let Some(b) = blocks.iter_mut().find(|b| b.key == Value::Date(*d)) else {
             continue;
         };
         if b.cols[j].is_none() {
@@ -347,6 +362,90 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         measures: list,
         days: blocks,
         months,
+        name: if months { "Month" } else { "Date" },
+    })
+}
+/// Wards, shops or machines side by side, each with the same measures under it.
+fn groups(t: &Table) -> Option<Cross> {
+    let depth = t.cols.first()?.levels.len();
+    if depth < 2 {
+        return None;
+    }
+    let mut runs: Vec<(String, Vec<usize>)> = vec![];
+    for (i, c) in t.cols.iter().enumerate() {
+        let (top, sub) = (show(&c.levels[depth - 2]), show(&c.levels[depth - 1]));
+        if top.is_empty() || sub.is_empty() || top == sub {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r.0 == top && r.1.last() == Some(&(i - 1)) => r.1.push(i),
+            _ => runs.push((top, vec![i])),
+        }
+    }
+    let under = |r: &(String, Vec<usize>)| {
+        r.1.iter()
+            .map(|i| text::norm(&show(&t.cols[*i].levels[depth - 1])))
+            .collect::<Vec<_>>()
+    };
+    let main = runs
+        .iter()
+        .map(under)
+        .max_by_key(|u| runs.iter().filter(|r| under(r) == *u).count())?;
+    runs.retain(|r| under(r) == main);
+    // kinds of movement are measures of one thing, not things
+    let movement = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| {
+                [
+                    "issue", "rece", "recd", "rcvd", "open", "clos", "balance", "inward",
+                    "outward", "produc", "reject", "loss", "return", "purchase", "sale", "total",
+                    "despatch", "dispatch", "plan", "actual", "target", "stock", "consum",
+                    "transfer", "order", "ship", "credit", "debit",
+                ]
+                .iter()
+                .any(|m| w.starts_with(m))
+                    || matches!(w, "in" | "out" | "cr" | "dr" | "op" | "cl" | "bal" | "rec")
+            })
+    };
+    let mut names: Vec<String> = runs.iter().map(|r| text::norm(&r.0)).collect();
+    names.sort();
+    names.dedup();
+    if main.len() < 2
+        || runs.len() < 3
+        || names.len() != runs.len()
+        || runs.iter().any(|r| movement(&r.0))
+    {
+        return None;
+    }
+    let first = runs[0].1[0];
+    let used: Vec<usize> = runs.iter().flat_map(|r| r.1.clone()).collect();
+    let entity: Vec<usize> = (0..first).collect();
+    // what stands behind the groups belongs to the whole line; keep it only when it could be typed
+    let behind = (0..t.cols.len())
+        .filter(|i| *i > first && !used.contains(i))
+        .count();
+    if entity.is_empty() || entity.len() > 3 || behind > runs.len() {
+        return None;
+    }
+    let measures = runs[0]
+        .1
+        .iter()
+        .map(|i| show(&t.cols[*i].levels[depth - 1]))
+        .collect();
+    let days = runs
+        .iter()
+        .map(|r| Block {
+            key: Value::text(&r.0),
+            cols: r.1.iter().map(|i| Some(*i)).collect(),
+        })
+        .collect();
+    Some(Cross {
+        entity,
+        measures,
+        days,
+        months: false,
+        name: "Group",
     })
 }
 fn value_is_text(g: &Grid, t: &Table, cols: &[usize]) -> bool {

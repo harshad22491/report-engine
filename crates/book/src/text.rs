@@ -693,6 +693,13 @@ pub(crate) fn alike(a: &str, b: &str) -> f64 {
         }
     };
     if ca.len() == cb.len() {
+        // one word cut to its first letter: R/OFF, ROUND OFF
+        let initial = |x: &str, y: &str| {
+            (x.len() == 1 && y.starts_with(x)) || (y.len() == 1 && x.starts_with(y))
+        };
+        if ca.len() > 1 && ca.iter().zip(&cb).all(|(x, y)| x == y || initial(x, y)) {
+            return 0.7;
+        }
         return ca
             .iter()
             .zip(&cb)
