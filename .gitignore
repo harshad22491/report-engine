@@ -1,0 +1,9 @@
+target/
+*.xlsx
+*.xls
+*.sqlite
+*.csv
+.data/
+node_modules/
+# made-up practice files may be versioned
+!bench/dev/**

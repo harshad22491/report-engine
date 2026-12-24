@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+[workspace.dependencies]
+model = { path = "crates/model" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+[profile.release]
+debug = false
