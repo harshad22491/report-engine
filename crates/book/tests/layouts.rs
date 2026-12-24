@@ -30,7 +30,12 @@ fn books(set: &str, args: &[&str]) -> Option<String> {
     let to = to.to_string_lossy().into_owned();
     let mut all = vec![to.as_str()];
     all.extend(args);
-    python(if set == "made" { "make.py" } else { "nasty.py" }, &all)?;
+    let script = match set {
+        "made" => "make.py",
+        "blocks" => "blocks.py",
+        _ => "nasty.py",
+    };
+    python(script, &all)?;
     Some(to)
 }
 fn check(set: &str, args: &[&str]) {
@@ -62,6 +67,11 @@ fn common_layouts() {
 #[test]
 fn nasty_layouts() {
     check("nasty", &["20", "1"]);
+}
+/// Lists cut in blocks, headings that change over the months, day headings typed wrong.
+#[test]
+fn lists_in_blocks() {
+    check("blocks", &["10", "1"]);
 }
 /// Everything on one workbook: charts, pictures, rules, names, tables. Needs LibreOffice as well.
 #[test]

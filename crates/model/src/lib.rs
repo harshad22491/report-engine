@@ -83,6 +83,12 @@ pub struct Field {
     pub formula: Option<(String, f64)>,
     /// A field the reader derived (the day of a block, the month of a sheet), not a column of its own.
     pub derived: bool,
+    /// Other headings the same column has on some sheets; `heading` is the most recent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
+    /// What the reader put right in this field, in words: a day typed wrong over a block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Record {

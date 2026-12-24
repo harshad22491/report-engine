@@ -90,6 +90,36 @@ def plans(region):
 
     if not cross:
         yield "more", [clone(rows[-1], i, not der) for i in (1, 2, 3)]
+        # the fields that a line over each block fills, and the next block
+        line = [i for i in der if f[i]["heading"] not in ("Month", "Sheet month", "Week", "Year")]
+        kinds = {str([r["cells"][i]["value"] for i in line]) for r in rows}
+        per = [i for i in der if i not in line]
+        if line and len(kinds) > 1 and all(r["cells"][i]["value"] != "Null" for r in rows for i in line):
+            names = [i for i in line if "Text" in rows[-1]["cells"][i]["value"]]
+            days = [i for i in line if i not in names]
+            top = max([r["cells"][days[0]]["value"]["Date"] for r in rows]) if days else None
+
+            def block(month):
+                new = [clone(rows[-1], i, False) for i in (1, 2, 3)]
+                now = dt.date.fromisoformat(top) + dt.timedelta(days=1) if top else None
+                if month and per:
+                    now = next_month(max(r["cells"][per[0]]["value"]["Date"] for r in rows)).replace(day=1)
+                for k, n in enumerate(new):
+                    for i in names:
+                        t = n["cells"][i]["value"]["Text"]
+                        n["cells"][i]["value"] = {"Text": re.sub(r"\d+$", "", t) + "77" if re.search(r"\d$", t) else "Zenith Traders"}
+                    for i in days:
+                        # two blocks at once
+                        n["cells"][i]["value"] = {"Date": (now + dt.timedelta(days=k // 2)).isoformat()}
+                    for i in per:
+                        if now:
+                            n["cells"][i]["value"] = {"Date": now.replace(day=1).isoformat()}
+                return new
+
+            yield "block", block(False)
+            if per and region["layout"] == "SheetPerPeriod":
+                yield "blockmonth", block(True)
+            return
         if der and region["layout"] == "SheetPerPeriod":
             p = der[-1]
             v = [r["cells"][p]["value"] for r in rows]
@@ -234,7 +264,7 @@ def check(path, old, name, new, n):
     names = [f["heading"] for f in old["fields"]]
     best, why = None, "list not found"
     for g in after:
-        have = [f["heading"] for f in g["fields"]]
+        have = [next((n for n in names if n.lower() == f["heading"].lower()), f["heading"]) for f in g["fields"]]
         if len(have) == len(names) and old['layout'] == 'SheetPerPeriod' and not all(h in have for h in names):
             have = names
         if not all(h in have for h in names):
@@ -299,6 +329,19 @@ def check(path, old, name, new, n):
         for s, col, a in was:
             if by.get((s, col)) and not any(s == s2 and col == c2 and a2 == a and b2 >= max(by[s, col]) for s2, _, _, c2, a2, b2 in now):
                 return f"total of {s}!{col} from {a} does not reach row {max(by[s, col])}", to
+    else:
+        # the total right under new rows adds up all of them, on a new sheet and in a new block
+        for (s, col), rows in by.items():
+            rows = sorted(rows)
+            for i, end in enumerate(rows):
+                if i + 1 < len(rows) and rows[i + 1] == end + 1:
+                    continue
+                k = i
+                while k and rows[k - 1] == rows[k] - 1:
+                    k -= 1
+                under = sorted((r, a, b) for s2, r, c, c2, a, b in now if s2 == s and c == c2 == col and r > end)
+                if under and under[0][0] <= end + 6 and not under[0][1] <= rows[k] <= end <= under[0][2]:
+                    return f"total in {s}!{col}{under[0][0]} adds up {under[0][1:]}, not rows {rows[k]} to {end}", to
     return None, to
 
 

@@ -43,6 +43,14 @@ def compare(want, got):
     why = []
     if missing or extra:
         why.append(f"missing {missing} extra {extra}")
+    for h, old in want.get("also", {}).items():
+        have = [f.get("also", []) for f in got["fields"] if norm(f["heading"]) == norm(h)]
+        if sorted(map(norm, old)) != sorted(map(norm, have[0] if have else [])):
+            why.append(f"other headings of {h}: {have}")
+            heads *= .99
+    if want.get("notes") and not any(f.get("notes") for f in got["fields"]):
+        why.append("nothing said about a day typed wrong")
+        heads *= .99
     if rows < 1:
         d = list((collections.Counter(a) - collections.Counter(b)).elements())[:1] + list((collections.Counter(b) - collections.Counter(a)).elements())[:1]
         why.append(f"rows {len(a)} wanted {len(b)} got {same} same, e.g. {d}")

@@ -23,6 +23,8 @@ pub(crate) struct Table {
     pub titles: Vec<String>,
     /// Rows of totals: row number.
     pub totals: Vec<u32>,
+    /// The only label row, over the first record; whether it names a block, other sheets say.
+    pub lone: Option<Value>,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Col {
@@ -145,10 +147,13 @@ struct Look {
     total: bool,
     counter: bool,
     repeated: usize,
+    /// Labels that say a day or month in words: `1-May`.
+    days: usize,
 }
 fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
     let mut l = Look::default();
     let mut nums: Vec<f64> = vec![];
+    let mut places: Vec<u32> = vec![];
     let mut dates = 0;
     let mut seen: Vec<String> = vec![];
     let mut first = true;
@@ -178,6 +183,7 @@ fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
                     seen.push(n);
                 }
                 l.labels += 1;
+                l.days += (dateish(v) || text::weekday(&t).is_some()) as usize;
                 l.cover += wide;
             }
             v if dateish(v) => {
@@ -193,6 +199,7 @@ fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
             }) {
                 Some(n) => {
                     nums.push(n);
+                    places.push(x.c);
                     l.cover += wide;
                 }
                 None => l.data += 1,
@@ -208,8 +215,11 @@ fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
         .all(|w| w[1] > w[0] || w[0] >= 28.0 && w[1] == 1.0)
         && nums.iter().all(|n| n.fract() == 0.0 && *n >= 0.0);
     let step = nums.windows(2).filter(|w| w[1] - w[0] == 1.0).count();
-    // the counter of a paper form: (1) (2) (3) under the headings
+    // the counter of a paper form: (1) (2) (3) under the headings, from the first column on.
+    // Numbers that start behind the names, or leave columns free, are days.
     l.counter = l.labels == 0
+        && places.first().is_some_and(|c| *c <= c1 + 1)
+        && places.windows(2).all(|w| w[1] == w[0] + 1)
         && dates == 0
         && nums.len() >= 3
         && nums[0].abs() == 1.0
@@ -636,6 +646,7 @@ fn title_row(g: &Grid, h: &Head) -> bool {
     let l = look(g, r, h.c1, h.c2);
     let width = (h.c2 - h.c1 + 1) as usize;
     if l.run >= 2
+        || l.days >= 3
         || l.labels * 2 > width
         || cells(r).any(|x| g.area(r, x.c).is_some_and(|m| m[2] > r))
     {
@@ -686,14 +697,14 @@ fn climb(g: &Grid, h: &Head, taken: impl Fn(u32) -> bool) -> u32 {
                 .filter_map(|c| g.sheet.get(r, c))
                 .any(|x| !x.value.is_blank() && g.style(x).fill > 0)
         };
-        if filled(top) && !filled(r) && l.run < 2 {
+        if filled(top) && !filled(r) && l.run < 2 && l.days < 3 {
             break;
         }
         let merged = cells.iter().filter(|x| wide(x) > 1).count();
         let groups_below =
             (h.c1..=h.c2).any(|c| g.area(top, c).is_some_and(|m| m[3] > m[1] && m[0] == top));
         let head_styled = look(g, h.top, h.c1, h.c2).styled > 0;
-        let run = l.run >= 2 && dates_only(g, r, h.c1, h.c2);
+        let run = (l.run >= 2 || l.days >= 3) && dates_only(g, r, h.c1, h.c2);
         let loose = !groups_below
             && l.labels == cells.len()
             && (cells.len() >= 2 || cells[0].c > h.c1)
@@ -770,6 +781,9 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
             } else {
                 k += 1;
             }
+        }
+        if days_over(g, i, &ss) {
+            ss.clear();
         }
         for (c1, c2) in ss {
             let hit: Vec<usize> = (0..open.len())
@@ -893,6 +907,26 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
     titles(g, &mut out);
     out
 }
+/// Days with free columns between them, over a full row of headings: they join the list from there.
+fn days_over(g: &Grid, i: usize, ss: &[(u32, u32)]) -> bool {
+    let (Some(a), Some(b)) = (ss.first(), ss.last()) else {
+        return false;
+    };
+    let r = g.sheet.rows[i].r;
+    if ss.len() < 3 || !dates_only(g, r, a.0, b.1) {
+        return false;
+    }
+    let over = look(g, r, a.0, b.1);
+    let n = over.labels + over.run + over.data;
+    g.sheet.rows[i + 1..]
+        .iter()
+        .take(2)
+        .take_while(|x| x.r <= r + 2)
+        .any(|x| {
+            let l = look(g, x.r, a.0, b.1);
+            l.data == 0 && !dates_only(g, x.r, a.0, b.1) && l.labels >= n * 2 - 1
+        })
+}
 /// A row of an open list with nothing but one label in it.
 fn lonely(g: &Grid, r: u32, o: &Open) -> bool {
     let l = look(g, r, o.head.c1, o.head.c2);
@@ -937,7 +971,8 @@ fn columns(g: &Grid, h: &Head) -> Vec<Col> {
         })
         .collect();
     // a group name written once, without merging, reaches over the free cells to its right
-    for k in 0..rows.len().saturating_sub(1) {
+    // (the lowest row first: a day over its weekday over the headings)
+    for k in (0..rows.len().saturating_sub(1)).rev() {
         let mut carry: Option<Value> = None;
         for (i, col) in (h.c1..=h.c2).enumerate() {
             let under = !cols[i].levels[k + 1].is_blank()
@@ -996,6 +1031,18 @@ fn clean(g: &Grid, o: &Open) -> Table {
             _ => {}
         }
     }
+    let first = kinds.iter().position(|k| matches!(k, Kind::Record(_)));
+    let labels: Vec<(usize, &Value)> = kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| match k {
+            Kind::Label(v) => Some((i, v)),
+            _ => None,
+        })
+        .collect();
+    if let (Some(first), [(at, v)]) = (first, labels.as_slice()) {
+        t.lone = (*at < first).then(|| (*v).clone());
+    }
     // columns without a heading and without data are only space
     let used = |c: &Col| {
         t.body
@@ -1016,6 +1063,22 @@ enum Kind {
     Label(Value),
     Other,
 }
+/// `Date:` or `Party:` in one cell and its value in the next, as one text.
+fn pair(g: &Grid, r: u32, cols: &[Col]) -> Option<Value> {
+    let mut cells = cols
+        .iter()
+        .filter_map(|c| g.sheet.get(r, c.c))
+        .filter(|x| !x.value.is_blank());
+    let (a, b) = (cells.next()?, cells.next()?);
+    let word = txt(&a.value);
+    let word = word.trim_end_matches([':', '-', ' ']);
+    let plain = word.len() >= 2 && word.chars().all(|c| c.is_alphabetic() || " ./".contains(c));
+    let says = txt(&a.value).contains(':')
+        || matches!(word.to_lowercase().as_str(), "date" | "dated" | "dt")
+            && class(&b.value) == Class::Date;
+    (plain && says && b.formula.is_none() && class(&b.value) != Class::Num)
+        .then(|| Value::text(format!("{word}: {}", txt(&b.value))))
+}
 /// Says for every row whether it is a record, a total, a label or something else.
 fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kind> {
     let w = cols.len();
@@ -1032,6 +1095,13 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
         let mut forms = 0;
         let mut said = 0;
         for (j, col) in cols.iter().enumerate() {
+            // a sum whose result was not stored is a sum all the same
+            let bare = g.sheet.get(*r, col.c).filter(|x| x.value.is_blank());
+            if let Some(f) = bare.and_then(|x| x.formula.as_ref()) {
+                let sum = adds_up(f, *r, col.c) as usize;
+                forms += sum;
+                sums += sum;
+            }
             let Some((x, own)) = g.at(*r, col.c) else {
                 continue;
             };
@@ -1066,6 +1136,8 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
             Some(Kind::Total)
         } else if open.is_some_and(|o| o.same(g, *r)) {
             Some(Kind::Other)
+        } else if let Some(v) = pair(g, *r, cols).filter(|_| count == 2 && w >= 4) {
+            Some(Kind::Label(v))
         } else if count == 1 && w >= 3 {
             let x = one.map(|x| x.value.clone()).unwrap_or_default();
             let plain = |c: &Col| {
@@ -1233,6 +1305,15 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
         if (after_total && gap || far) && fit * 10 < usual * 8 {
             rec = false;
         }
+        // group names over the headings of the next block
+        let mut own = cols
+            .iter()
+            .filter_map(|c| g.sheet.get(r, c.c))
+            .filter(|x| !x.value.is_blank());
+        let wide = |x: &Raw| g.area(r, x.c).is_some_and(|m| m[3] > m[1]);
+        if after_total && own.all(|x| label(&x.value) && wide(x)) {
+            rec = false;
+        }
         // a line that adds up the lines above it, with or without a word
         let word = (0..w)
             .filter_map(|j| g.sheet.get(r, cols[j].c))
@@ -1336,7 +1417,12 @@ fn sections(k: &mut [Kind]) {
             _ => {}
         }
     }
-    if heads < 2 {
+    // one part so far: only when its line plainly says a day or whose rows they are
+    let one = |v: &Value| {
+        let m = crate::blocks::mark(v, &crate::cross::Ctx::default());
+        m.day.is_some() || m.span.is_some() || m.word.is_some()
+    };
+    if heads < 2 && !(heads == 1 && k.iter().any(|x| matches!(x, Kind::Label(v) if one(v)))) {
         return;
     }
     let mut now = None;
@@ -1378,7 +1464,10 @@ fn adds_up(f: &str, r: u32, c: u32) -> bool {
             own(a)
                 && b.is_some_and(|b| {
                     own(&b)
-                        && (b.row.map(|x| x.0) > a.row.map(|x| x.0).map(|x| x) || refs.len() > 1)
+                        && (b.row.map(|x| x.0) > a.row.map(|x| x.0)
+                            || refs.len() > 1
+                            // one record so far
+                            || a.row.is_some_and(|x| x.0 < r))
                 })
         });
     }
@@ -1488,7 +1577,9 @@ fn titles(g: &Grid, all: &mut [Table]) {
                     line.push(txt(&x.value));
                 }
             }
-            if !line.is_empty() {
+            // a row of days or numbers is no title
+            if !line.is_empty() && Some(look(g, r, c1, c2)).is_some_and(|l| l.run < 3 && l.days < 3)
+            {
                 found.push(line.join(" "));
             }
         }

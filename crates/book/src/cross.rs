@@ -39,10 +39,14 @@ pub(crate) struct Cross {
     pub months: bool,
     /// What stands across: `Date`, `Month`, or `Group` for anything else.
     pub name: &'static str,
+    /// Days that were written wrong over the list, in words.
+    pub notes: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
     pub key: Value,
+    /// The day the heading itself says, when that was wrong.
+    pub was: Option<NaiveDate>,
     /// One per measure.
     pub cols: Vec<Option<usize>>,
 }
@@ -202,6 +206,11 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         };
         days.push((*i, d, w.rest.clone()));
     }
+    let (notes, wrong) = if months {
+        (vec![], vec![])
+    } else {
+        right(g, t, ctx, k, &mut days)
+    };
     let mut distinct: Vec<NaiveDate> = days.iter().map(|d| d.1).collect();
     distinct.dedup();
     let steps = distinct.windows(2).filter(|w| w[1] > w[0]).count();
@@ -306,6 +315,7 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         .iter()
         .map(|d| Block {
             key: Value::Date(*d),
+            was: None,
             cols: vec![None; list.len()],
         })
         .collect();
@@ -322,6 +332,7 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         };
         if b.cols[j].is_none() {
             b.cols[j] = Some(*i);
+            b.was = b.was.or(wrong.iter().find(|w| w.0 == *i).map(|w| w.1));
             used.push(*i);
         }
     }
@@ -363,7 +374,94 @@ fn try_level(g: &Grid, t: &Table, ctx: &Ctx, k: usize, how: How, us: bool) -> Op
         days: blocks,
         months,
         name: if months { "Month" } else { "Date" },
+        notes,
     })
+}
+/// Puts days right that cannot stand between their neighbours. Returns what was changed, in words.
+fn right(
+    g: &Grid,
+    t: &Table,
+    ctx: &Ctx,
+    k: usize,
+    days: &mut Vec<(usize, NaiveDate, String)>,
+) -> (Vec<String>, Vec<(usize, NaiveDate)>) {
+    let mut notes = vec![];
+    let mut wrong = vec![];
+    let at = |i: usize| {
+        let c = &t.cols[i];
+        let r = t.head.and_then(|h| {
+            (h.0..=h.1).find(|r| {
+                g.at(*r, c.c)
+                    .is_some_and(|x| show(&x.0.value) == show(&c.levels[k]))
+            })
+        });
+        let name = &g.sheet.name;
+        match r {
+            Some(r) => format!("{name}!{}", crate::formula::a1(r, c.c)),
+            None => format!("{name}, column {}", crate::formula::letters(c.c)),
+        }
+    };
+    // columns that stand under one day
+    let runs = |days: &[(usize, NaiveDate, String)]| {
+        let mut v: Vec<(usize, usize)> = vec![];
+        for (i, d) in days.iter().enumerate() {
+            match v.last_mut() {
+                Some(r) if days[r.0].1 == d.1 && days[i - 1].0 + 1 == d.0 => r.1 = i + 1,
+                _ => v.push((i, i + 1)),
+            }
+        }
+        v
+    };
+    let now = runs(days);
+    let mut d: Vec<NaiveDate> = now.iter().map(|r| days[r.0].1).collect();
+    for (i, was) in crate::blocks::settle(&mut d, ctx) {
+        let (a, b) = now[i];
+        for x in &mut days[a..b] {
+            x.1 = d[i];
+            wrong.push((x.0, was));
+        }
+        notes.push(crate::blocks::note(&at(days[a].0), was, d[i]));
+    }
+    let now = runs(days);
+    let mut widths: Vec<usize> = now.iter().map(|r| r.1 - r.0).collect();
+    widths.sort_unstable();
+    let width = widths.get(widths.len() / 2).copied().unwrap_or(1);
+    if now.len() < 4 {
+        return (notes, wrong);
+    }
+    let mut more = vec![];
+    for i in 0..now.len() - 1 {
+        let ((a, b), (c, _)) = (now[i], now[i + 1]);
+        let (one, two) = (days[a].1, days[c].1);
+        if (two - one).num_days() != 2 {
+            continue;
+        }
+        let day = one + Duration::days(1);
+        if b - a == width * 2 {
+            // the same day twice
+            for x in &mut days[a + width..b] {
+                x.1 = day;
+                wrong.push((x.0, one));
+            }
+            notes.push(crate::blocks::note(&at(days[a + width].0), one, day));
+        } else if days[c].0 - days[b - 1].0 == width + 1 {
+            // a heading that is no day at all
+            let first = days[b - 1].0 + 1;
+            let v = &t.cols[first].levels[k];
+            if v.is_blank() || is_weekday(v) || text::total(&show(v)) > 0 {
+                continue;
+            }
+            more.extend((first..days[c].0).map(|i| (i, day, String::new())));
+            notes.push(format!(
+                "{} is no day; read as {}, between its neighbours.",
+                at(first),
+                day.format("%d/%m/%Y")
+            ));
+        }
+    }
+    days.extend(more);
+    days.sort_by_key(|d| d.0);
+    (notes, wrong)
 }
 /// Wards, shops or machines side by side, each with the same measures under it.
 fn groups(t: &Table) -> Option<Cross> {
@@ -437,6 +535,7 @@ fn groups(t: &Table) -> Option<Cross> {
         .iter()
         .map(|r| Block {
             key: Value::text(&r.0),
+            was: None,
             cols: r.1.iter().map(|i| Some(*i)).collect(),
         })
         .collect();
@@ -446,6 +545,7 @@ fn groups(t: &Table) -> Option<Cross> {
         days,
         months: false,
         name: "Group",
+        notes: vec![],
     })
 }
 fn value_is_text(g: &Grid, t: &Table, cols: &[usize]) -> bool {
