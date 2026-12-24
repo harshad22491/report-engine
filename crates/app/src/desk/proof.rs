@@ -309,22 +309,32 @@ fn shown(
         db: db.map(to_json).unwrap_or(Json::Null),
     }
 }
-/// The first two filled text or code columns, so that a person can find the row again.
+/// What a person finds the row by: the name above its block of columns, then the first columns in words, else the
+/// first whole numbers.
 pub fn row_name(region: &Region, record: usize, not: usize) -> String {
-    let mut parts = vec![];
-    for (i, f) in region.fields.iter().enumerate() {
-        let Some(cell) = region.rows[record].cells.get(i) else {
-            continue;
-        };
-        let useful = matches!(&cell.value, Value::Text(t) if !t.trim().is_empty())
-            || matches!(&cell.value, Value::Int(_));
-        if i != not && !f.derived && useful {
-            parts.push(super::wire::say(&cell.value, Default::default()));
-        }
-        if parts.len() == 2 {
-            break;
-        }
+    let cells = &region.rows[record].cells;
+    let pick = |derived: bool, words: bool| {
+        let fields = region.fields.iter().zip(cells).enumerate();
+        fields.filter(move |(i, (f, cell))| {
+            let fits = match &cell.value {
+                Value::Text(t) => words && !t.trim().is_empty(),
+                Value::Int(_) => !words,
+                _ => false,
+            };
+            fits && *i != not && f.derived == derived
+        })
+    };
+    let say = |v: &Value| super::wire::say(v, Default::default());
+    let mut parts: Vec<String> = pick(true, true)
+        .chain(pick(false, true))
+        .map(|(_, (_, c))| say(&c.value))
+        .collect();
+    if parts.is_empty() {
+        parts = pick(false, false)
+            .map(|(_, (_, c))| say(&c.value))
+            .collect();
     }
+    parts.truncate(2);
     parts.join(" · ")
 }
 

@@ -14,6 +14,8 @@ for name in names:
     at = folder / name
     about = tomllib.loads((at / "company.toml").read_text(encoding="utf-8"))
     books = sorted(p for p in (at / "books").iterdir() if p.suffix.lower() in (".xlsx", ".xlsm", ".xls") and chosen(p.stem))
+    if only:  # in the order asked for
+        books.sort(key=lambda p: next(i for i, o in enumerate(only) if p.stem.lower().startswith(o) or o.startswith(p.stem.lower())))
     companies.append({
         "id": name, "name": about["name"], "trade": about["trade"], "today": about["snapshot"],
         "reports": [[k, v if isinstance(v, str) else v.get("about", "")] for k, v in about.get("reports", {}).items() if chosen(k)],
