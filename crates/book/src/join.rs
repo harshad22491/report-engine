@@ -1,0 +1,1261 @@
+//! Lists that are really one list (a sheet per month, a file per month, a page break) become one region.
+use crate::cross::{self, heading, Cross, Ctx};
+use crate::detect::{self, class, Class, Grid, Table};
+use crate::text::{self, readings, When};
+use crate::{formula, Book, Format};
+use chrono::{Datelike, NaiveDate};
+use model::{Cell, Field, Layout, Record, Region, Value};
+use std::collections::{BTreeMap, HashMap};
+
+/// One list on one sheet, straightened, with what the writer needs to find its cells again.
+#[derive(Clone, Debug)]
+pub(crate) struct Flat {
+    pub book: usize,
+    pub sheet: usize,
+    /// Position among the lists of its sheet.
+    pub nth: usize,
+    pub table: Table,
+    pub cross: Option<Cross>,
+    /// Period from the sheet name; `None` when the name says nothing.
+    pub period: Option<(Period, When)>,
+    /// Sheet name without its period.
+    pub rest: String,
+    pub ctx: Ctx,
+    /// A date or month that a title above the list gives.
+    pub title: Option<When>,
+    pub fields: Vec<Heading>,
+    /// Raw cells, one per field.
+    rows: Vec<Vec<Item>>,
+    /// Entity and day of each row, for the writer.
+    pub keys: Vec<(u32, Option<usize>)>,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Heading {
+    pub name: String,
+    pub c: u32,
+    pub derived: bool,
+}
+#[derive(Clone, Debug, Default)]
+struct Item {
+    value: Value,
+    at: Option<(u32, u32)>,
+    formula: Option<String>,
+    style: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Period {
+    Day,
+    Month,
+    Week,
+    Year,
+}
+pub(crate) struct Family {
+    pub region: Region,
+    /// Lists it is made of, and for each of their fields the field of the region.
+    pub parts: Vec<(Flat, Vec<usize>)>,
+}
+
+pub(crate) fn regions(books: &[Book]) -> Vec<Region> {
+    families(books).into_iter().map(|f| f.region).collect()
+}
+
+fn stem(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |x| x.0)
+}
+/// The period each name stands for, judged by all names together.
+fn name_periods(names: &[String]) -> Vec<Option<(Period, When)>> {
+    let kind = |w: &When| {
+        Some(match (w.y, w.m, w.d, w.week) {
+            (_, _, _, Some(_)) => Period::Week,
+            (_, Some(_), Some(_), _) if w.span => Period::Week,
+            (_, _, Some(_), _) => Period::Day,
+            (_, Some(_), None, _) => Period::Month,
+            (Some(_), None, None, _) => Period::Year,
+            _ => return None,
+        })
+    };
+    let all: Vec<Vec<(Period, When)>> = names
+        .iter()
+        .map(|n| {
+            readings(n)
+                .into_iter()
+                .filter_map(|w| Some((kind(&w)?, w)))
+                .collect()
+        })
+        .collect();
+    // how many different periods a reading gives over the names with the same other words
+    let mut groups: HashMap<
+        (Period, bool, bool, bool, String),
+        Vec<(Option<i32>, Option<u32>, Option<u32>, Option<u32>)>,
+    > = HashMap::new();
+    let key = |p: &Period, w: &When| (*p, w.y.is_some(), w.m.is_some(), w.us, w.rest.clone());
+    for r in &all {
+        let mut seen = vec![];
+        for (p, w) in r {
+            let k = key(p, w);
+            if seen.contains(&k) {
+                continue;
+            }
+            let g = groups.entry(k.clone()).or_default();
+            let v = (w.y, w.m, w.d, w.week);
+            if !g.contains(&v) {
+                g.push(v);
+            }
+            seen.push(k);
+        }
+    }
+    all.into_iter()
+        .zip(names)
+        .map(|(r, name)| {
+            let mut best: Option<(usize, (Period, When))> = None;
+            for (p, w) in r {
+                let n = groups.get(&key(&p, &w)).map_or(0, |g| g.len());
+                let bare_day = w.d.is_some() && w.m.is_none();
+                let only_digits = !name.chars().any(|c| c.is_alphabetic());
+                if (bare_day && n < 3 && !name.to_lowercase().contains("day"))
+                    || (n < 2 && !w.rest.is_empty() && p == Period::Day && w.y.is_none())
+                    || (p == Period::Year && n < 2 && !only_digits)
+                {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| n > b.0) {
+                    best = Some((n, (p, w)));
+                }
+            }
+            best.map(|b| b.1)
+        })
+        .collect()
+}
+
+pub(crate) fn families(books: &[Book]) -> Vec<Family> {
+    let book_names: Vec<String> = books.iter().map(|b| stem(&b.name).to_string()).collect();
+    let book_periods = name_periods(&book_names);
+    let mut flats: Vec<Flat> = vec![];
+    for (bi, book) in books.iter().enumerate() {
+        flats.extend(flatten(book, bi, book_periods[bi].as_ref().map(|x| &x.1)));
+    }
+    // files that differ only by their period hold the same lists
+    let book_key: Vec<String> = (0..books.len())
+        .map(|i| match &book_periods[i] {
+            Some((p, w))
+                if (0..books.len())
+                    .filter(|j| {
+                        book_periods[*j]
+                            .as_ref()
+                            .is_some_and(|(q, v)| q == p && v.rest == w.rest)
+                    })
+                    .count()
+                    > 1 =>
+            {
+                format!("{p:?} {}", w.rest)
+            }
+            _ => format!("#{i}"),
+        })
+        .collect();
+    let mut groups: Vec<(Vec<usize>, Vec<String>)> = vec![];
+    for (i, f) in flats.iter().enumerate() {
+        let mine: Vec<String> = f
+            .fields
+            .iter()
+            .filter(|h| !h.derived)
+            .map(|h| h.name.clone())
+            .collect();
+        let mut best: Option<(f64, usize)> = None;
+        for (k, (parts, names)) in groups.iter().enumerate() {
+            let first = &flats[parts[0]];
+            if book_key[first.book] != book_key[f.book]
+                || first.cross.is_some() != f.cross.is_some()
+            {
+                continue;
+            }
+            let same_sheet = parts
+                .iter()
+                .any(|p| flats[*p].book == f.book && flats[*p].sheet == f.sheet);
+            if same_sheet {
+                if stacked(
+                    &parts
+                        .iter()
+                        .map(|p| &flats[*p])
+                        .filter(|p| p.book == f.book && p.sheet == f.sheet)
+                        .collect::<Vec<_>>(),
+                    f,
+                    &flats,
+                ) {
+                    best = Some((9.0, k));
+                }
+                continue;
+            }
+            let other_file = first.book != f.book
+                && first.rest == f.rest
+                && (f.period.is_some() == first.period.is_some())
+                && (f.period.is_some()
+                    || text::norm(&books[first.book].sheets[first.sheet].name)
+                        == text::norm(&books[f.book].sheets[f.sheet].name)
+                    || books[f.book].sheets.len() == 1);
+            let period = match (&first.period, &f.period) {
+                (Some(a), Some(b)) => a.0 == b.0 && first.rest == f.rest,
+                _ => false,
+            };
+            if !period && !other_file {
+                continue;
+            }
+            let m = align(names, &mine);
+            let hits = m.iter().flatten().count() as f64;
+            let (few, many) = (
+                names.len().min(mine.len()) as f64,
+                names.len().max(mine.len()) as f64,
+            );
+            if hits < few * 0.7 || hits < many * 0.45 || hits < 1.0 {
+                continue;
+            }
+            let near = if first.nth == f.nth { 0.05 } else { 0.0 };
+            let s = hits / many + near;
+            if best.is_none_or(|b| s > b.0) {
+                best = Some((s, k));
+            }
+        }
+        match best {
+            Some((_, k)) => {
+                let m = align(&groups[k].1, &mine);
+                for (j, to) in m.iter().enumerate() {
+                    if to.is_none() {
+                        groups[k].1.push(mine[j].clone());
+                    }
+                }
+                groups[k].0.push(i);
+            }
+            None => groups.push((vec![i], mine)),
+        }
+    }
+    let mut slots: Vec<Option<Flat>> = flats.into_iter().map(Some).collect();
+    let mut out: Vec<Family> = vec![];
+    for (parts, _) in groups {
+        let parts: Vec<Flat> = parts.into_iter().filter_map(|i| slots[i].take()).collect();
+        out.push(family(books, parts));
+    }
+    // stable names
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for f in &mut out {
+        let n = seen.entry(f.region.id.clone()).or_default();
+        *n += 1;
+        f.region.id = format!("{} / {n}", f.region.id);
+    }
+    out
+}
+
+/// Whether a list goes on another one of the same sheet.
+fn stacked(parts: &[&Flat], f: &Flat, all: &[Flat]) -> bool {
+    let first = parts[0];
+    let names = |f: &Flat| {
+        f.fields
+            .iter()
+            .filter(|h| !h.derived)
+            .map(|h| text::norm(&h.name))
+            .collect::<Vec<_>>()
+    };
+    if names(first) != names(f) || names(f).len() < 2 {
+        return false;
+    }
+    let left = |f: &Flat| f.table.cols.first().map_or(0, |c| c.c);
+    let under = left(first) == left(f);
+    let on_sheet: Vec<&Flat> = all
+        .iter()
+        .filter(|o| o.book == f.book && o.sheet == f.sheet && names(o) == names(f))
+        .collect();
+    let dated = parts.iter().all(|p| p.title.is_some() == f.title.is_some()) && f.title.is_some();
+    let no_titles = |f: &Flat| f.table.titles.is_empty();
+    if f.cross.is_some() {
+        return under;
+    }
+    let says = |f: &Flat| f.table.titles.first().cloned().unwrap_or_default();
+    if under {
+        return dated || no_titles(f) || says(f) == says(first) || on_sheet.len() >= 3;
+    }
+    // side by side: only when it is plainly the next column of the same page
+    let same_rows = first.table.head == f.table.head;
+    let goes_on = || {
+        let last = parts
+            .last()
+            .and_then(|p| p.rows.last())
+            .and_then(|r| r[0].value.as_f64());
+        let next = f.rows.first().and_then(|r| r[0].value.as_f64());
+        matches!((last, next), (Some(a), Some(b)) if b == a + 1.0 && a > 1.0)
+    };
+    dated && on_sheet.len() >= 3
+        || same_rows && goes_on()
+        || on_sheet.len() >= 3
+            && !no_titles(f)
+            && !no_titles(first)
+            && on_sheet.iter().all(|o| !no_titles(o))
+}
+
+/// For each heading of `new` the same heading in `old`.
+pub(crate) fn align(old: &[String], new: &[String]) -> Vec<Option<usize>> {
+    let mut to: Vec<Option<usize>> = vec![None; new.len()];
+    let mut taken = vec![false; old.len()];
+    for (i, n) in new.iter().enumerate() {
+        if let Some(j) =
+            (0..old.len()).find(|j| !taken[*j] && text::norm(&old[*j]) == text::norm(n))
+        {
+            to[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    let mut pairs: Vec<(f64, usize, usize)> = vec![];
+    for i in 0..new.len() {
+        for j in 0..old.len() {
+            if to[i].is_none() && !taken[j] {
+                let s = text::alike(&old[j], &new[i]);
+                // the same place in the row counts too
+                let near = (i > 0 && to[i - 1].is_some_and(|p| p + 1 == j))
+                    || (i + 1 < new.len() && to[i + 1].is_some_and(|p| p == j + 1))
+                    || i == j;
+                if s >= if near { 0.62 } else { 0.8 } {
+                    pairs.push((s + if near { 0.1 } else { 0.0 }, i, j));
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, i, j) in pairs {
+        if to[i].is_none() && !taken[j] {
+            to[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    to
+}
+
+fn title_when(t: &Table) -> Option<When> {
+    for s in &t.titles {
+        let r = readings(s);
+        if let Some(w) = r.iter().find(|w| w.full().is_some() && !w.span) {
+            return Some(w.clone());
+        }
+        if let Some(w) = r.iter().find(|w| {
+            w.m.is_some()
+                && (w.y.is_some()
+                    || w.rest
+                        .split(' ')
+                        .any(|x| matches!(x, "month" | "of" | "for"))
+                    || w.rest.is_empty())
+                && !w.us
+        }) {
+            return Some(w.clone());
+        }
+    }
+    None
+}
+
+fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
+    let names: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
+    let periods = name_periods(&names);
+    // months seen in the dates of the workbook
+    let mut seen: BTreeMap<(i32, u32), usize> = BTreeMap::new();
+    for s in &book.sheets {
+        for x in s.rows.iter().flat_map(|r| &r.cells) {
+            if let Some(d) = x
+                .value
+                .as_date()
+                .filter(|d| (1990..2100).contains(&d.year()))
+            {
+                *seen.entry((d.year(), d.month())).or_default() += 1;
+            }
+        }
+    }
+    if seen.values().sum::<usize>() < 40 {
+        for s in &book.sheets {
+            for x in s.rows.iter().flat_map(|r| &r.cells).take(20_000) {
+                if let Value::Text(t) = &x.value {
+                    if let Some(d) = text::full_date(t, false).and_then(|v| v.as_date()) {
+                        *seen.entry((d.year(), d.month())).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    let name_year = readings(stem(&book.name)).iter().find_map(|w| w.y);
+    let fy = text::book_year(&book.name);
+    let guess = |m: Option<u32>| -> Option<i32> {
+        if let Some(m) = m {
+            if let Some(((y, _), _)) = seen
+                .iter()
+                .filter(|(k, _)| k.1 == m)
+                .max_by_key(|(_, n)| **n)
+            {
+                return Some(*y);
+            }
+            // the year that puts the month nearest to the other dates
+            if let Some(((y, k), _)) = seen.iter().max_by_key(|(_, n)| **n) {
+                let at = |y: i32| y * 12 + m as i32;
+                let to = y * 12 + *k as i32;
+                return [y - 1, *y, y + 1]
+                    .into_iter()
+                    .min_by_key(|y| (at(*y) - to).abs());
+            }
+        }
+        seen.iter().max_by_key(|(_, n)| **n).map(|(k, _)| k.0)
+    };
+    // sheets run from December into January
+    let mut turn = 0;
+    let mut before = 0;
+    let turns: Vec<i32> = periods
+        .iter()
+        .map(|p| {
+            if let Some(m) = p.as_ref().and_then(|p| p.1.m) {
+                if before >= 11 && m <= 2 {
+                    turn += 1;
+                }
+                before = m;
+            }
+            turn
+        })
+        .collect();
+    let mut out = vec![];
+    for (si, sheet) in book.sheets.iter().enumerate() {
+        let g = Grid::new(book, sheet);
+        for (nth, table) in detect::tables(&g).into_iter().enumerate() {
+            let title = title_when(&table);
+            let mut ctx = Ctx {
+                book_year: fy,
+                ..Default::default()
+            };
+            let from = periods[si].as_ref().map(|p| &p.1);
+            for w in [from, title.as_ref(), book_when].into_iter().flatten() {
+                // a wider period only fills what a nearer one left open
+                if ctx.m.is_none() {
+                    ctx.m = w.m;
+                    ctx.d = ctx.d.or(w.d);
+                    ctx.span |= w.span;
+                } else if w.m.is_some() && w.m != ctx.m {
+                    continue;
+                }
+                ctx.week = ctx.week.or(w.week);
+                ctx.y = ctx.y.or(w.y);
+            }
+            if ctx.y.is_none() && fy.is_none() {
+                ctx.y = title
+                    .as_ref()
+                    .and_then(|t| t.y)
+                    .or(name_year.map(|y| y + turns[si]))
+                    .or_else(|| guess(ctx.m))
+                    .or(book.saved);
+            }
+            let cross = cross::find(&g, &table, &ctx);
+            if table.cols.is_empty()
+                || (cross.is_none() && table.body.is_empty() && table.cols.len() < 3)
+            {
+                continue;
+            }
+            let mut f = Flat {
+                book: bi,
+                sheet: si,
+                nth,
+                table,
+                cross,
+                period: periods[si].clone(),
+                rest: periods[si]
+                    .as_ref()
+                    .map_or(String::new(), |p| p.1.rest.clone()),
+                ctx,
+                title,
+                fields: vec![],
+                rows: vec![],
+                keys: vec![],
+            };
+            straighten(&g, &mut f);
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn item(g: &Grid, r: u32, c: u32) -> Item {
+    // cells merged down a list belong to every row they span
+    match g.at(r, c) {
+        Some((x, own)) => {
+            let own_c = if own == r {
+                c
+            } else {
+                g.area(r, c).map_or(c, |m| m[1])
+            };
+            let formula = x
+                .formula
+                .as_ref()
+                .filter(|_| own == r)
+                .map(|f| f.to_string());
+            Item {
+                value: x.value.clone(),
+                at: Some((own, own_c)),
+                formula,
+                style: x.style,
+            }
+        }
+        None => match g.sheet.get(r, c) {
+            Some(x) => Item {
+                value: Value::Null,
+                at: Some((r, c)),
+                formula: x.formula.as_ref().map(|f| f.to_string()),
+                style: x.style,
+            },
+            None => Item {
+                at: Some((r, c)),
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn straighten(g: &Grid, f: &mut Flat) {
+    let t = &f.table;
+    let name = |c: &detect::Col| {
+        let h = heading(c);
+        if h.is_empty() {
+            format!("Column {}", formula::letters(c.c))
+        } else {
+            h
+        }
+    };
+    let sections = t.body.iter().any(|l| l.section.is_some());
+    let mut fields: Vec<Heading> = vec![];
+    let mut rows = vec![];
+    let mut keys = vec![];
+    match &f.cross {
+        None => {
+            fields.extend(t.cols.iter().map(|c| Heading {
+                name: name(c),
+                c: c.c,
+                derived: false,
+            }));
+            for l in &t.body {
+                rows.push(t.cols.iter().map(|c| item(g, l.r, c.c)).collect::<Vec<_>>());
+                keys.push((l.r, None));
+            }
+            fill_down(g, t, &mut rows);
+        }
+        Some(x) => {
+            fields.extend(x.entity.iter().map(|i| Heading {
+                name: name(&t.cols[*i]),
+                c: t.cols[*i].c,
+                derived: false,
+            }));
+            let first = x
+                .days
+                .iter()
+                .flat_map(|b| b.cols.iter().flatten())
+                .min()
+                .map_or(0, |i| t.cols[*i].c);
+            fields.push(Heading {
+                name: if x.months { "Month" } else { "Date" }.into(),
+                c: first,
+                derived: true,
+            });
+            for (j, m) in x.measures.iter().enumerate() {
+                let c = x
+                    .days
+                    .iter()
+                    .find_map(|b| b.cols[j])
+                    .map_or(first, |i| t.cols[i].c);
+                fields.push(Heading {
+                    name: m.clone(),
+                    c,
+                    derived: false,
+                });
+            }
+            for l in &t.body {
+                let entity: Vec<Item> = x
+                    .entity
+                    .iter()
+                    .map(|i| item(g, l.r, t.cols[*i].c))
+                    .collect();
+                for (di, b) in x.days.iter().enumerate() {
+                    let cells: Vec<Item> = b
+                        .cols
+                        .iter()
+                        .map(|c| c.map_or(Item::default(), |i| item(g, l.r, t.cols[i].c)))
+                        .collect();
+                    // nothing entered: blank, or only formulas that give nothing
+                    if cells.iter().all(|i| {
+                        i.value.is_blank() || (i.formula.is_some() && i.value.as_f64() == Some(0.0))
+                    }) {
+                        continue;
+                    }
+                    let mut row = entity.clone();
+                    row.push(Item {
+                        value: Value::Date(b.day),
+                        ..Default::default()
+                    });
+                    row.extend(cells);
+                    rows.push(row);
+                    keys.push((l.r, Some(di)));
+                }
+            }
+        }
+    }
+    if sections {
+        let by_row: HashMap<u32, &Option<Value>> =
+            t.body.iter().map(|l| (l.r, &l.section)).collect();
+        let dates = t
+            .body
+            .iter()
+            .filter_map(|l| l.section.as_ref())
+            .all(|v| section_date(v, &f.ctx).is_some());
+        fields.push(Heading {
+            name: if dates { "Date" } else { "Section" }.into(),
+            c: 0,
+            derived: true,
+        });
+        for (row, k) in rows.iter_mut().zip(&keys) {
+            let v = by_row.get(&k.0).and_then(|s| s.as_ref());
+            let v = if dates {
+                v.and_then(|v| section_date(v, &f.ctx)).map(Value::Date)
+            } else {
+                v.cloned()
+            };
+            row.push(Item {
+                value: v.unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+    }
+    // two columns under one name
+    for i in 1..fields.len() {
+        let n = (0..i)
+            .filter(|j| text::norm(&fields[*j].name) == text::norm(&fields[i].name))
+            .count();
+        if n > 0 {
+            fields[i].name = format!("{} ({})", fields[i].name, n + 1);
+        }
+    }
+    f.fields = fields;
+    f.rows = rows;
+    f.keys = keys;
+}
+fn section_date(v: &Value, ctx: &Ctx) -> Option<NaiveDate> {
+    if let Some(d) = v.as_date() {
+        return Some(d);
+    }
+    let Value::Text(t) = v else { return None };
+    let w = readings(t).into_iter().find(|w| {
+        w.d.is_some()
+            && w.m.is_some()
+            && matches!(w.rest.as_str(), "" | "date" | "dt" | "dated" | "day")
+    })?;
+    NaiveDate::from_ymd_opt(w.y.or(ctx.year_of(w.m?))?, w.m?, w.d?)
+}
+/// A date written only on the first line of its group holds for the lines below it.
+fn fill_down(g: &Grid, t: &Table, rows: &mut [Vec<Item>]) {
+    if rows.len() < 4 {
+        return;
+    }
+    for j in 0..t.cols.len().min(3) {
+        let is_date = |i: &Item| class(&i.value) == Class::Date;
+        let full = rows.iter().filter(|r| !r[j].value.is_blank()).count();
+        let dates: Vec<NaiveDate> = rows
+            .iter()
+            .filter(|r| is_date(&r[j]))
+            .filter_map(|r| day_of(&r[j].value))
+            .collect();
+        if full != dates.len()
+            || full * 10 > rows.len() * 7
+            || dates.len() < 2
+            || !is_date(&rows[0][j])
+            || !dates.windows(2).all(|w| w[1] > w[0])
+        {
+            continue;
+        }
+        let mut now = rows[0][j].clone();
+        for r in rows.iter_mut() {
+            if r[j].value.is_blank() {
+                r[j] = now.clone();
+            } else {
+                now = r[j].clone();
+            }
+        }
+        let _ = g;
+    }
+}
+fn day_of(v: &Value) -> Option<NaiveDate> {
+    match v {
+        Value::Text(t) => text::full_date(t, false).and_then(|v| v.as_date()),
+        v => v.as_date(),
+    }
+}
+
+/// Puts lists together and gives every column one type.
+fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
+    let many_books = parts.iter().any(|p| p.book != parts[0].book);
+    let last = parts.len() - 1;
+    let book = &books[parts[last].book];
+    let same_sheet = parts
+        .iter()
+        .all(|p| p.sheet == parts[0].sheet && p.book == parts[0].book);
+    add_period(&mut parts, same_sheet, many_books);
+
+    // fields in the order of the first list, later ones slipped in behind their neighbour
+    let mut names: Vec<String> = parts[0].fields.iter().map(|h| h.name.clone()).collect();
+    let mut from: Vec<Heading> = parts[0].fields.clone();
+    let mut maps: Vec<Vec<usize>> = vec![(0..names.len()).collect()];
+    for p in &parts[1..] {
+        let new: Vec<String> = p.fields.iter().map(|h| h.name.clone()).collect();
+        let to = align(&names, &new);
+        let mut map: Vec<usize> = vec![];
+        for (i, t) in to.iter().enumerate() {
+            let k = match t {
+                Some(k) if from[*k].derived == p.fields[i].derived => *k,
+                _ => {
+                    names.push(new[i].clone());
+                    from.push(p.fields[i].clone());
+                    names.len() - 1
+                }
+            };
+            map.push(k);
+        }
+        maps.push(map);
+    }
+    // where each field stands: average place in its lists
+    let w = names.len();
+    let mut place = vec![(0.0, 0usize); w];
+    for (p, m) in parts.iter().zip(&maps) {
+        for (i, k) in m.iter().enumerate() {
+            place[*k].0 += i as f64 / p.fields.len() as f64
+                + if p.fields[i].derived && p.cross.is_none() {
+                    1.0
+                } else {
+                    0.0
+                };
+            place[*k].1 += 1;
+        }
+    }
+    let mut order: Vec<usize> = (0..w).collect();
+    if parts.len() > 1 {
+        order.sort_by(|a, b| {
+            (place[*a].0 / place[*a].1 as f64).total_cmp(&(place[*b].0 / place[*b].1 as f64))
+        });
+    }
+    let mut back = vec![0; w];
+    for (new, old) in order.iter().enumerate() {
+        back[*old] = new;
+    }
+    for m in &mut maps {
+        for k in m.iter_mut() {
+            *k = back[*k];
+        }
+    }
+    // the way most lists write a heading
+    let mut said: Vec<Vec<(String, usize)>> = vec![vec![]; w];
+    let mut heads = vec![Heading::default(); w];
+    for (p, m) in parts.iter().zip(&maps) {
+        for (h, k) in p.fields.iter().zip(m) {
+            match said[*k].iter_mut().find(|s| s.0 == h.name) {
+                Some(s) => s.1 += 1,
+                None => said[*k].push((h.name.clone(), 1)),
+            }
+            if heads[*k].name.is_empty() {
+                heads[*k] = h.clone();
+            }
+        }
+    }
+    for (h, s) in heads.iter_mut().zip(&said) {
+        let most = s.iter().map(|x| x.1).max().unwrap_or(0);
+        if let Some(x) = s.iter().find(|x| x.1 == most) {
+            h.name = x.0.clone();
+        }
+    }
+
+    let total: usize = parts.iter().map(|p| p.rows.len()).sum();
+    let mut columns: Vec<Vec<Item>> = vec![Vec::with_capacity(total); w];
+    let mut home: Vec<usize> = Vec::with_capacity(total);
+    for (pi, (p, m)) in parts.iter_mut().zip(&maps).enumerate() {
+        for row in std::mem::take(&mut p.rows) {
+            for (i, k) in row.into_iter().zip(m) {
+                columns[*k].push(i);
+            }
+            home.push(pi);
+            for c in &mut columns {
+                if c.len() < home.len() {
+                    c.push(Item::default());
+                }
+            }
+        }
+    }
+    let mut fields = vec![];
+    for (h, col) in heads.iter().zip(columns.iter_mut()) {
+        let percent_text = give_type(h, col, |i| &parts[home[i]].ctx);
+        fields.push(field(books, &parts, &home, h, col, percent_text));
+    }
+    let where_ = |p: &Flat| {
+        if many_books {
+            format!(
+                "[{}]{}",
+                books[p.book].name, books[p.book].sheets[p.sheet].name
+            )
+        } else {
+            books[p.book].sheets[p.sheet].name.clone()
+        }
+    };
+    let places: Vec<String> = parts.iter().map(where_).collect();
+    let mut rows: Vec<Record> = (0..total)
+        .map(|_| Record {
+            cells: Vec::with_capacity(w),
+        })
+        .collect();
+    for (h, col) in heads.iter().zip(columns) {
+        for (i, x) in col.into_iter().enumerate() {
+            let at = match x.at {
+                Some((r, c)) if !h.derived => format!("{}!{}", places[home[i]], formula::a1(r, c)),
+                _ => String::new(),
+            };
+            rows[i].cells.push(Cell {
+                value: x.value,
+                at,
+                formula: x.formula.is_some(),
+            });
+        }
+    }
+    let first = &parts[0];
+    let per_period = !same_sheet
+        || (first.period.is_some() && first.cross.is_none() && heads.iter().any(|h| h.derived));
+    let layout = match &first.cross {
+        Some(_) => {
+            let derived = heads.iter().position(|h| h.derived).unwrap_or(0);
+            let measures = parts
+                .iter()
+                .flat_map(|p| p.cross.iter().flat_map(|c| c.measures.clone()))
+                .fold(vec![], |mut v: Vec<String>, m| {
+                    if !v.iter().any(|x| text::alike(x, &m) > 0.85) {
+                        v.push(m);
+                    }
+                    v
+                });
+            let _ = derived;
+            Layout::Cross {
+                measures: heads
+                    .iter()
+                    .filter(|h| {
+                        !h.derived && measures.iter().any(|m| text::alike(m, &h.name) > 0.85)
+                    })
+                    .map(|h| h.name.clone())
+                    .collect(),
+            }
+        }
+        None if per_period => Layout::SheetPerPeriod,
+        None => Layout::List,
+    };
+    let sheet = match &first.period {
+        Some((p, w)) if !same_sheet || first.period.is_some() => {
+            let k = match p {
+                Period::Day => "day sheets",
+                Period::Month => "month sheets",
+                Period::Week => "week sheets",
+                Period::Year => "year sheets",
+            };
+            if w.rest.is_empty() {
+                k.to_string()
+            } else {
+                format!("{} {k}", w.rest)
+            }
+        }
+        _ => books[first.book].sheets[first.sheet].name.clone(),
+    };
+    let region = Region {
+        id: format!("{} / {sheet}", stem(&book.name)),
+        workbook: book.name.clone(),
+        layout,
+        fields,
+        rows,
+    };
+    Family {
+        region,
+        parts: parts.into_iter().zip(maps).collect(),
+    }
+}
+
+/// Adds the period of the sheet, file or title as a field of its own.
+fn add_period(parts: &mut [Flat], same_sheet: bool, many_books: bool) {
+    let taken = |parts: &[Flat], n: &str| {
+        parts.iter().any(|p| {
+            p.fields
+                .iter()
+                .any(|h| text::norm(&h.name) == text::norm(n))
+        })
+    };
+    let push = |parts: &mut [Flat], name: &str, v: Vec<Value>| {
+        let name = if taken(parts, name) {
+            format!("Sheet {}", name.to_lowercase())
+        } else {
+            name.to_string()
+        };
+        for (p, v) in parts.iter_mut().zip(v) {
+            p.fields.push(Heading {
+                name: name.clone(),
+                c: 0,
+                derived: true,
+            });
+            for r in &mut p.rows {
+                r.push(Item {
+                    value: v.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    };
+    let crossed = parts[0].cross.is_some();
+    let day = |c: &Ctx| c.day().map(Value::Date).unwrap_or_default();
+    let month = |c: &Ctx| {
+        c.m.and_then(|m| NaiveDate::from_ymd_opt(c.year_of(m)?, m, 1))
+            .map(Value::Date)
+            .unwrap_or_default()
+    };
+    let has_dates = parts.iter().any(|p| {
+        let n = p.rows.len();
+        n > 0
+            && (0..p.fields.len()).any(|j| {
+                p.rows
+                    .iter()
+                    .filter(|r| day_of(&r[j].value).is_some())
+                    .count()
+                    * 10
+                    >= n * 7
+            })
+    });
+    if crossed {
+        // the days are there already; a section below another needs its name
+    } else if let Some(p) = parts[0].period.as_ref().map(|p| p.0) {
+        match p {
+            Period::Day => {
+                let v = parts.iter().map(|p| day(&p.ctx)).collect();
+                push(parts, "Date", v);
+            }
+            Period::Month => {
+                let v = parts.iter().map(|p| month(&p.ctx)).collect();
+                push(parts, "Month", v);
+            }
+            Period::Week => {
+                let v = parts
+                    .iter()
+                    .map(
+                        |p| match (p.ctx.day(), p.period.as_ref().and_then(|x| x.1.week)) {
+                            (Some(d), _) => Value::Date(d),
+                            (None, Some(w)) if p.ctx.m.is_none() => p
+                                .ctx
+                                .y
+                                .and_then(|y| cross::week_start(y, w))
+                                .map(Value::Date)
+                                .unwrap_or(Value::Int(w as i64)),
+                            (None, w) => w.map_or(Value::Null, |w| Value::Int(w as i64)),
+                        },
+                    )
+                    .collect();
+                push(parts, "Week", v);
+            }
+            Period::Year => {
+                let v = parts
+                    .iter()
+                    .map(|p| {
+                        p.period
+                            .as_ref()
+                            .and_then(|x| x.1.y)
+                            .map_or(Value::Null, |y| Value::Int(y as i64))
+                    })
+                    .collect();
+                push(parts, "Year", v);
+            }
+        }
+        if p != Period::Day
+            && !has_dates
+            && parts
+                .iter()
+                .all(|p| p.title.as_ref().is_some_and(|t| t.full().is_some()))
+            && !same_sheet
+        {
+            let v = parts
+                .iter()
+                .map(|p| {
+                    p.title
+                        .as_ref()
+                        .and_then(|t| t.full())
+                        .map_or(Value::Null, Value::Date)
+                })
+                .collect();
+            push(parts, "Date", v);
+        }
+    } else if parts
+        .iter()
+        .all(|p| p.title.as_ref().is_some_and(|t| t.full().is_some()))
+        && (!has_dates || parts.len() > 1)
+    {
+        let v = parts
+            .iter()
+            .map(|p| {
+                p.title
+                    .as_ref()
+                    .and_then(|t| t.full())
+                    .map_or(Value::Null, Value::Date)
+            })
+            .collect();
+        push(parts, "Date", v);
+    } else if many_books && !has_dates {
+        let v = parts
+            .iter()
+            .map(|p| {
+                if p.ctx.d.is_some() {
+                    day(&p.ctx)
+                } else {
+                    month(&p.ctx)
+                }
+            })
+            .collect();
+        push(parts, "Month", v);
+    }
+    // parts of one sheet told apart only by the title over them
+    let title = |p: &Flat| p.table.titles.first().cloned();
+    if parts.len() >= 2 && same_sheet && !parts.iter().all(|p| p.title.is_some()) {
+        let mut t: Vec<Option<String>> = parts.iter().map(title).collect();
+        let n = t.len();
+        t.sort();
+        t.dedup();
+        if t.len() * 10 >= n * 7 && t.len() > 1 {
+            let v = parts
+                .iter()
+                .map(|p| {
+                    title(p).map_or(Value::Null, |t| Value::text(t.trim_end_matches(':').trim()))
+                })
+                .collect();
+            push(parts, "Section", v);
+        }
+    }
+}
+
+/// Turns texts into numbers or dates when the whole column says so. Returns true when texts carried a percent sign.
+fn give_type<'a>(h: &Heading, col: &mut [Item], ctx: impl Fn(usize) -> &'a Ctx) -> bool {
+    let (mut nums, mut dates, mut text_num, mut text_date, mut words, mut codes) =
+        (0, 0, 0, 0, 0, 0);
+    let (mut dmy, mut mdy) = (0, 0);
+    let mut old = 0;
+    let mut nothing = 0;
+    for x in col.iter() {
+        match &x.value {
+            Value::Null => {}
+            Value::Int(_) | Value::Num(_) => nums += 1,
+            Value::Date(d) => {
+                dates += 1;
+                old += (d.year() < 1940) as usize;
+            }
+            Value::DateTime(d) => {
+                dates += 1;
+                old += (d.year() < 1940) as usize;
+            }
+            Value::Bool(_) => words += 1,
+            Value::Text(t) if text::nothing(t) => nothing += 1,
+            Value::Text(t) if text::zero_code(t) => codes += 1,
+            Value::Text(t) => {
+                if text::number(t).is_some() {
+                    text_num += 1;
+                } else if text::full_date(t, false).is_some() {
+                    text_date += 1;
+                    match text::order_proof(t) {
+                        Some(true) => mdy += 1,
+                        Some(false) => dmy += 1,
+                        None => {}
+                    }
+                } else {
+                    words += 1;
+                }
+            }
+        }
+    }
+    let _ = nothing;
+    let all = nums + dates + text_num + text_date + words + codes;
+    if all == 0 {
+        return false;
+    }
+    let says_date = {
+        let low = h.name.to_lowercase();
+        low.split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "date" | "dt" | "day" | "dated" | "tarikh" | "on"))
+    };
+    let mut percent = false;
+    let trim = |v: &mut Value| {
+        if let Value::Text(t) = v {
+            if t.trim().len() != t.len() {
+                *v = Value::text(t.trim());
+            }
+        }
+    };
+    let is_num =
+        (words == 0 && codes == 0 && text_date == 0 && dates <= old && nums + text_num > 0)
+            || (nums >= 20 && nums * 10 >= all * 9 && codes == 0);
+    let is_date = dates + text_date > 0 && (dates - old + text_date) * 10 >= all * 8;
+    if is_num && !(old > 0 && old * 2 > all) {
+        for x in col.iter_mut() {
+            let new = match &x.value {
+                Value::Text(t) if text::nothing(t) => Some(Value::Null),
+                Value::Text(t) => text::number(t)
+                    .filter(|_| !text::zero_code(t))
+                    .map(|(n, p)| {
+                        percent |= p;
+                        if n.fract() == 0.0 && n.abs() < 9e15 && !t.contains('.') {
+                            Value::Int(n as i64)
+                        } else {
+                            Value::Num(n)
+                        }
+                    }),
+                // a number shown as a day of 1900 or so
+                Value::Date(d) if d.year() < 1940 => {
+                    Some(Value::Int((*d - NaiveDate::default()).num_days() + 25569))
+                }
+                _ => None,
+            };
+            if let Some(v) = new {
+                x.value = v;
+            }
+            trim(&mut x.value);
+        }
+        // a bare day number on a month sheet
+        let days = says_date
+            && col
+                .iter()
+                .all(|x| x.value == Value::Null || matches!(x.value, Value::Int(1..=31)));
+        if days
+            && col.iter().enumerate().all(|(i, x)| {
+                x.value == Value::Null || ctx(i).m.is_some_and(|m| ctx(i).year_of(m).is_some())
+            })
+        {
+            let to = |i: usize, d: i64| {
+                let c = ctx(i);
+                NaiveDate::from_ymd_opt(c.year_of(c.m?)?, c.m?, d as u32)
+            };
+            let good = col.iter().enumerate().all(|(i, x)| {
+                if let Value::Int(d) = x.value {
+                    to(i, d).is_some()
+                } else {
+                    true
+                }
+            });
+            if good {
+                for (i, x) in col.iter_mut().enumerate() {
+                    if let Value::Int(d) = x.value {
+                        x.value = to(i, d).map_or(Value::Null, Value::Date);
+                    }
+                }
+            }
+        }
+        return percent;
+    }
+    if is_date {
+        let us = mdy > dmy;
+        for x in col.iter_mut() {
+            match &x.value {
+                Value::Text(t) if text::nothing(t) => x.value = Value::Null,
+                Value::Text(t) => {
+                    if let Some(v) = text::full_date(t, us) {
+                        x.value = v;
+                    }
+                }
+                Value::Int(n) if (30_000..60_000).contains(n) => {
+                    if let Some(d) = crate::serial(*n as f64, false) {
+                        x.value = Value::Date(d.date());
+                    }
+                }
+                _ => {}
+            }
+            trim(&mut x.value);
+        }
+        return false;
+    }
+    // dates without a year: `14/07`, `14 Jul`
+    if says_date && words + text_date > 0 && nums == 0 {
+        let read = |i: usize, v: &Value| -> Option<Option<Value>> {
+            match v {
+                Value::Text(t) if text::nothing(t) => Some(None),
+                Value::Text(t) => {
+                    let w = readings(t).into_iter().find(|w| {
+                        w.rest.is_empty() && !w.us && !w.span && w.d.is_some() && w.m.is_some()
+                    })?;
+                    let y = w.y.or_else(|| ctx(i).year_of(w.m?))?;
+                    Some(Some(Value::Date(NaiveDate::from_ymd_opt(y, w.m?, w.d?)?)))
+                }
+                Value::Null => Some(None),
+                v => Some(v.as_date().map(Value::Date)),
+            }
+        };
+        let got: Vec<Option<Option<Value>>> = col
+            .iter()
+            .enumerate()
+            .map(|(i, x)| read(i, &x.value))
+            .collect();
+        let good = got.iter().filter(|g| matches!(g, Some(Some(_)))).count();
+        if good * 10 >= all * 9 {
+            for (x, g) in col.iter_mut().zip(got) {
+                if let Some(v) = g {
+                    x.value = v.unwrap_or_default();
+                }
+            }
+            return false;
+        }
+    }
+    for x in col.iter_mut() {
+        trim(&mut x.value);
+    }
+    false
+}
+
+fn field(
+    books: &[Book],
+    parts: &[Flat],
+    home: &[usize],
+    h: &Heading,
+    col: &[Item],
+    percent_text: bool,
+) -> Field {
+    let mut formats: Vec<((u8, bool), usize)> = vec![];
+    let mut forms: HashMap<String, usize> = HashMap::new();
+    let mut full = 0;
+    for (i, x) in col.iter().enumerate() {
+        if let Some(f) = &x.formula {
+            if let Some((r, c)) = x.at {
+                *forms.entry(formula::relative(f, r, c)).or_default() += 1;
+            }
+        }
+        if x.value == Value::Null && x.formula.is_none() {
+            continue;
+        }
+        full += 1;
+        if x.value.as_f64().is_some() {
+            let st = books[parts[home[i]].book]
+                .styles
+                .get(x.style as usize)
+                .map_or(Format::General, |s| s.format);
+            if let Format::Number { decimals, percent } = st {
+                match formats.iter_mut().find(|f| f.0 == (decimals, percent)) {
+                    Some(f) => f.1 += 1,
+                    None => formats.push(((decimals, percent), 1)),
+                }
+            }
+        }
+    }
+    let shown = formats
+        .iter()
+        .max_by_key(|f| f.1)
+        .filter(|f| f.1 * 2 >= full.max(1))
+        .map(|f| f.0);
+    let mut most: Vec<(String, usize)> = forms.into_iter().collect();
+    most.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let formula = most
+        .first()
+        .map(|(f, n)| (f.clone(), *n as f64 / full.max(1) as f64))
+        .filter(|f| f.1 >= 0.2);
+    Field {
+        heading: h.name.clone(),
+        letter: if h.derived && h.c == 0 {
+            String::new()
+        } else {
+            formula::letters(h.c)
+        },
+        decimals: shown.map(|s| s.0),
+        percent: percent_text || shown.is_some_and(|s| s.1),
+        formula: formula.filter(|_| !h.derived),
+        derived: h.derived,
+    }
+}

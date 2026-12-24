@@ -1,0 +1,1339 @@
+//! Finds the lists on one sheet: where the headings are, which rows are records, which are titles, totals and notes.
+use crate::text::{self, readings};
+use crate::{Book, Raw, Sheet, Style};
+use model::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    Blank,
+    Text,
+    Num,
+    Date,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Table {
+    /// First and last heading row, 0-based; `None` when the list has no headings.
+    pub head: Option<(u32, u32)>,
+    pub cols: Vec<Col>,
+    pub body: Vec<Line>,
+    /// Every row looked at below the headings, records or not.
+    pub last_seen: u32,
+    /// Texts right above the headings, nearest first.
+    pub titles: Vec<String>,
+    /// Rows of totals: row number.
+    pub totals: Vec<u32>,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Col {
+    pub c: u32,
+    /// One value per heading row, merged cells spread out.
+    pub levels: Vec<Value>,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Line {
+    pub r: u32,
+    /// The label row the record stands under.
+    pub section: Option<Value>,
+}
+
+pub(crate) struct Grid<'a> {
+    pub sheet: &'a Sheet,
+    styles: &'a [Style],
+    /// Any cell of a merged area to the area.
+    merged: HashMap<(u32, u32), usize>,
+}
+impl<'a> Grid<'a> {
+    pub fn new(book: &'a Book, sheet: &'a Sheet) -> Self {
+        let mut merged = HashMap::new();
+        for (i, m) in sheet.merges.iter().enumerate() {
+            if (m[2] - m[0] + 1) as u64 * (m[3] - m[1] + 1) as u64 > 20_000 {
+                continue;
+            }
+            for r in m[0]..=m[2] {
+                for c in m[1]..=m[3] {
+                    merged.insert((r, c), i);
+                }
+            }
+        }
+        Grid {
+            sheet,
+            styles: &book.styles,
+            merged,
+        }
+    }
+    pub fn area(&self, r: u32, c: u32) -> Option<[u32; 4]> {
+        self.merged.get(&(r, c)).map(|i| self.sheet.merges[*i])
+    }
+    /// The cell, or the first cell of the merged area it is part of.
+    pub fn at(&self, r: u32, c: u32) -> Option<(&'a Raw, u32)> {
+        if let Some(x) = self.sheet.get(r, c).filter(|x| x.value != Value::Null) {
+            return Some((x, r));
+        }
+        let m = self.area(r, c)?;
+        self.sheet.get(m[0], m[1]).map(|x| (x, m[0]))
+    }
+    fn style(&self, x: &Raw) -> &'a Style {
+        const PLAIN: &Style = &Style {
+            format: crate::Format::General,
+            bold: false,
+            fill: 0,
+        };
+        self.styles.get(x.style as usize).unwrap_or(PLAIN)
+    }
+    pub fn class_at(&self, r: u32, c: u32) -> Class {
+        self.at(r, c).map_or(Class::Blank, |x| class(&x.0.value))
+    }
+}
+pub(crate) fn class(v: &Value) -> Class {
+    match v {
+        Value::Null => Class::Blank,
+        Value::Text(t) if text::nothing(t) => Class::Blank,
+        Value::Text(t) => {
+            if t.len() > 40 {
+                Class::Text
+            } else if text::is_clock(t) || (text::number(t).is_some() && !text::zero_code(t)) {
+                Class::Num
+            } else if text::full_date(t, false).is_some() {
+                Class::Date
+            } else {
+                Class::Text
+            }
+        }
+        Value::Date(_) | Value::DateTime(_) => Class::Date,
+        Value::Bool(_) => Class::Text,
+        _ => Class::Num,
+    }
+}
+fn txt(v: &Value) -> String {
+    match v {
+        Value::Text(t) => t.split_whitespace().collect::<Vec<_>>().join(" "),
+        Value::Int(i) => i.to_string(),
+        Value::Num(n) => n.to_string(),
+        Value::Date(d) => d.format("%d/%m/%Y").to_string(),
+        Value::DateTime(d) => d.format("%d/%m/%Y").to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+    }
+}
+fn label(v: &Value) -> bool {
+    matches!(v, Value::Text(t) if t.len() <= 90 && class(v) == Class::Text && t.chars().any(|c| c.is_alphabetic()))
+}
+/// Text that could stand in a heading but reads as a date or a day.
+fn dateish(v: &Value) -> bool {
+    match v {
+        Value::Date(_) | Value::DateTime(_) => true,
+        Value::Text(t) => {
+            t.len() <= 40 && readings(t).iter().any(|w| w.d.is_some() || w.m.is_some())
+        }
+        _ => false,
+    }
+}
+
+/// What stands in one row between two columns.
+#[derive(Default, Debug)]
+struct Look {
+    labels: usize,
+    /// Dates, or numbers that count up: headings of a cross layout or of sizes.
+    run: usize,
+    /// Anything else.
+    data: usize,
+    /// Columns with a heading over them, merged areas spread out.
+    cover: usize,
+    styled: usize,
+    colon: bool,
+    total: bool,
+    counter: bool,
+    repeated: usize,
+}
+fn look(g: &Grid, r: u32, c1: u32, c2: u32) -> Look {
+    let mut l = Look::default();
+    let mut nums: Vec<f64> = vec![];
+    let mut dates = 0;
+    let mut seen: Vec<String> = vec![];
+    let mut first = true;
+    let Some(i) = g.sheet.index.get(&r) else {
+        return l;
+    };
+    for x in g.sheet.rows[*i]
+        .cells
+        .iter()
+        .filter(|x| x.c >= c1 && x.c <= c2)
+    {
+        if x.value.is_blank() {
+            continue;
+        }
+        let wide = g.area(r, x.c).map_or(1, |m| m[3].min(c2) - m[1] + 1) as usize;
+        let st = g.style(x);
+        l.styled += (st.bold || st.fill > 0) as usize;
+        match &x.value {
+            v if label(v) => {
+                let t = txt(v);
+                l.colon |= t.ends_with(':') || t.ends_with(":-");
+                l.total |= first && text::total(&t) > 0;
+                let n = text::norm(&t);
+                if seen.contains(&n) {
+                    l.repeated += 1;
+                } else {
+                    seen.push(n);
+                }
+                l.labels += 1;
+                l.cover += wide;
+            }
+            v if dateish(v) => {
+                dates += 1;
+                l.cover += wide;
+            }
+            v => match v.as_f64().or_else(|| {
+                if let Value::Text(t) = v {
+                    text::number(t).map(|n| n.0)
+                } else {
+                    None
+                }
+            }) {
+                Some(n) => {
+                    nums.push(n);
+                    l.cover += wide;
+                }
+                None => l.data += 1,
+            },
+        }
+        first = false;
+    }
+    if dates > 0 {
+        l.run += dates;
+    }
+    let up =
+        nums.windows(2).all(|w| w[1] > w[0]) && nums.iter().all(|n| n.fract() == 0.0 && *n >= 0.0);
+    let step = nums.windows(2).filter(|w| w[1] - w[0] == 1.0).count();
+    // the counter of a paper form: (1) (2) (3) under the headings
+    l.counter = l.labels == 0
+        && dates == 0
+        && nums.len() >= 3
+        && nums[0].abs() == 1.0
+        && nums.windows(2).all(|w| (w[1].abs() - w[0].abs()) == 1.0);
+    if nums.len() >= 3
+        && up
+        && (step * 2 >= nums.len() || nums.iter().all(|n| (1990.0..2100.0).contains(n)))
+    {
+        l.run += nums.len();
+    } else {
+        l.data += nums.len();
+        l.cover = l.cover.saturating_sub(nums.len());
+    }
+    l
+}
+
+/// What most cells of a column are.
+#[derive(Clone, Debug)]
+struct Profile {
+    class: Vec<Class>,
+    fill: Vec<f64>,
+    styled: Vec<bool>,
+    rows: usize,
+}
+fn profile(g: &Grid, rows: &[u32], c1: u32, c2: u32) -> Profile {
+    let mut p = Profile {
+        class: vec![],
+        fill: vec![],
+        styled: vec![],
+        rows: rows.len(),
+    };
+    for c in c1..=c2 {
+        let mut n = [0usize; 4];
+        let mut st = 0;
+        for r in rows {
+            if let Some((x, _)) = g.at(*r, c) {
+                n[class(&x.value) as usize] += 1;
+                let s = g.style(x);
+                st += (s.bold || s.fill > 0) as usize;
+            }
+        }
+        let full = n[1] + n[2] + n[3];
+        let best = [Class::Text, Class::Num, Class::Date]
+            .into_iter()
+            .max_by_key(|k| n[*k as usize])
+            .unwrap_or(Class::Text);
+        p.class.push(if full == 0 {
+            Class::Blank
+        } else if n[best as usize] * 10 >= full * 6 {
+            best
+        } else {
+            Class::Text
+        });
+        p.fill.push(full as f64 / rows.len().max(1) as f64);
+        p.styled.push(st * 2 > rows.len());
+    }
+    p
+}
+
+/// The next rows with something in them between the columns, not across a gap of more than 3 empty rows.
+fn below(g: &Grid, r: u32, c1: u32, c2: u32, n: usize) -> Vec<u32> {
+    let start = g.sheet.rows.partition_point(|x| x.r <= r);
+    let mut out = vec![];
+    let mut last = r;
+    for x in &g.sheet.rows[start..] {
+        if x.r > last + 4 || out.len() >= n {
+            break;
+        }
+        let i = x.cells.partition_point(|y| y.c < c1);
+        if x.cells[i..]
+            .iter()
+            .take_while(|y| y.c <= c2)
+            .any(|y| !y.value.is_blank())
+        {
+            out.push(x.r);
+            last = x.r;
+        }
+    }
+    out
+}
+#[derive(Clone, Copy)]
+struct Head {
+    c1: u32,
+    c2: u32,
+    top: u32,
+    bottom: u32,
+}
+
+/// Runs of columns that belong together, seen from row `r`.
+fn spans(g: &Grid, r: u32) -> Vec<(u32, u32)> {
+    let Some(i) = g.sheet.index.get(&r) else {
+        return vec![];
+    };
+    let mut has: Vec<u32> = vec![];
+    for x in g.sheet.rows[*i]
+        .cells
+        .iter()
+        .filter(|x| !x.value.is_blank())
+    {
+        let m = g.area(r, x.c).unwrap_or([r, x.c, r, x.c]);
+        has.extend(m[1]..=m[3].min(m[1] + 400));
+    }
+    if has.is_empty() {
+        return vec![];
+    }
+    let own: Vec<u32> = has.clone();
+    let max = 16384;
+    let next = below(g, r, 0, max, 12);
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for r in &next {
+        for x in &g.sheet.rows[g.sheet.index[r]].cells {
+            if !x.value.is_blank() {
+                *count.entry(x.c).or_default() += 1;
+            }
+        }
+    }
+    let need = (next.len() as f64 * 0.3).ceil().max(1.0) as usize;
+    has.extend(
+        count
+            .iter()
+            .filter(|(_, n)| **n >= need && next.len() >= 2)
+            .map(|(c, _)| *c),
+    );
+    has.sort_unstable();
+    has.dedup();
+    let mut out: Vec<(u32, u32)> = vec![];
+    for c in has {
+        match out.last_mut() {
+            Some(s) if s.1 + 1 == c => s.1 = c,
+            _ => out.push((c, c)),
+        }
+    }
+    out.retain(|s| own.iter().any(|c| *c >= s.0 && *c <= s.1));
+    out
+}
+/// Two runs of columns with an empty column between them: one list, or two?
+fn together(g: &Grid, r: u32, a: (u32, u32), b: (u32, u32)) -> bool {
+    let names = |s: (u32, u32)| {
+        (s.0..=s.1)
+            .filter_map(|c| g.at(r, c))
+            .map(|x| text::norm(&txt(&x.0.value)))
+            .collect::<Vec<_>>()
+    };
+    let (na, nb) = (names(a), names(b));
+    let same = nb.iter().filter(|x| na.contains(x)).count();
+    if same > 0 {
+        return false;
+    }
+    // a title of its own over either part
+    if let Some(up) = r.checked_sub(1) {
+        let own = |s: (u32, u32)| {
+            (s.0..=s.1).any(|c| {
+                g.sheet.get(up, c).is_some_and(|x| !x.value.is_blank())
+                    && g.area(up, c).is_none_or(|m| m[1] >= s.0 && m[3] <= s.1)
+            })
+        };
+        if own(a) && own(b) {
+            return false;
+        }
+    }
+    let rows = below(g, r, a.0, b.1, 400);
+    let has = |r: u32, s: (u32, u32)| {
+        (s.0..=s.1).any(|c| g.at(r, c).is_some_and(|x| !x.0.value.is_blank()))
+    };
+    let both = rows.iter().filter(|r| has(**r, a) && has(**r, b)).count();
+    let known = g
+        .sheet
+        .known
+        .iter()
+        .any(|k| k.0[0] == r && k.0[1] <= a.0 && k.0[3] >= b.1);
+    known || (rows.len() >= 3 && both * 100 >= rows.len() * 92 && !serial_start(g, &rows, a, b))
+}
+/// Both parts count their own rows.
+fn serial_start(g: &Grid, rows: &[u32], a: (u32, u32), b: (u32, u32)) -> bool {
+    let counts = |c: u32| {
+        rows.iter().take(3).enumerate().all(|(i, r)| {
+            g.at(*r, c)
+                .is_some_and(|x| x.0.value.as_f64() == Some(i as f64 + 1.0))
+        })
+    };
+    counts(a.0) && counts(b.0)
+}
+
+/// Decides whether headings start at row `r` between the columns.
+fn head_at(g: &Grid, r: u32, c1: u32, c2: u32, open: Option<&Open>) -> Option<Head> {
+    let l = look(g, r, c1, c2);
+    let width = (c2 - c1 + 1) as usize;
+    let heads = l.labels + l.run;
+    let known = g
+        .sheet
+        .known
+        .iter()
+        .any(|k| k.0[0] == r && k.0[1] >= c1 && k.0[1] <= c2 && k.0[2] > r);
+    if heads == 0 || l.data * 4 > heads || l.counter || (l.total && !known) {
+        return None;
+    }
+    let single = width == 1;
+    if heads < 2 && !single && !known {
+        return None;
+    }
+    let after = below(g, r, c1, c2, 60);
+    let deep: Vec<u32> = if after.len() > 6 {
+        after[3..].to_vec()
+    } else if after.len() > 2 {
+        after[after.len() / 2..].to_vec()
+    } else {
+        after.clone()
+    };
+    let prof = profile(g, &deep, c1, c2);
+    let own_style = l.styled * 2 >= heads;
+    let body_plain = prof.styled.iter().filter(|s| **s).count() * 2 < width;
+    // further heading rows below
+    let mut bottom = r;
+    let hold = |r: u32| {
+        (c1..=c2)
+            .filter_map(|c| g.area(r, c))
+            .filter(|m| m[0] >= r.saturating_sub(4))
+            .map(|m| m[2])
+            .max()
+            .unwrap_or(r)
+    };
+    for r2 in r..=r + 4 {
+        if r2 > bottom {
+            break;
+        }
+        // cells merged downwards reach into the next heading row; long ones are data
+        let m = (c1..=c2)
+            .filter_map(|c| g.area(r2, c))
+            .filter(|m| m[0] == r2 && m[2] > m[0])
+            .map(|m| m[2])
+            .max()
+            .unwrap_or(r2);
+        if m <= r + 5 && r2 == r {
+            bottom = bottom.max(m);
+        }
+    }
+    let _ = hold;
+    loop {
+        let r2 = bottom + 1;
+        if r2 > r + 5 || !g.sheet.index.contains_key(&r2) {
+            break;
+        }
+        let x = look(g, r2, c1, c2);
+        if x.counter
+            && x.run + x.data >= 3
+            && (x.run + x.data) * 2 >= width
+            && !after
+                .iter()
+                .filter(|r| **r > r2)
+                .take(3)
+                .all(|r| g.class_at(*r, c1) == Class::Blank)
+        {
+            bottom = r2;
+            break;
+        }
+        let names = x.labels + x.run;
+        if names == 0 || x.data > 0 || x.total || x.colon {
+            break;
+        }
+        // text where the rows below hold numbers or dates
+        let mut against = 0;
+        let mut fits = 0;
+        for c in c1..=c2 {
+            let Some(v) = g.sheet.get(r2, c).filter(|v| !v.value.is_blank()) else {
+                continue;
+            };
+            match prof.class[(c - c1) as usize] {
+                Class::Num | Class::Date if label(&v.value) => against += 1,
+                Class::Num | Class::Date => fits += 1,
+                _ => {}
+            }
+        }
+        let grouped = (c1..=c2).any(|c| {
+            g.area(bottom, c).is_some_and(|m| {
+                m[3] > m[1] && m[2] < r2 && m[1] >= c1 && m[3] - m[1] + 1 < width as u32
+            })
+        });
+        let sub_style = x.styled * 2 >= names && own_style && body_plain;
+        let date_above = l.run >= 2 && x.repeated > 0;
+        let more = after.last().is_some_and(|a| *a > r2);
+        let dates_below = x.run * 2 > names
+            && x.run >= 3
+            && prof.class.iter().filter(|c| **c == Class::Date).count() == 0
+            && dates_only(g, r2, c1, c2);
+        let sub = (against > 0 && fits == 0 && deep.iter().any(|r| *r > r2))
+            || (sub_style && (more || grouped))
+            || (grouped && x.run == 0)
+            || (date_above && fits == 0)
+            || (dates_below && l.labels > 0 && x.run >= 3);
+        if !sub {
+            break;
+        }
+        bottom = r2;
+        // merged cells that start here
+        if let Some(m) = (c1..=c2)
+            .filter_map(|c| g.area(r2, c))
+            .filter(|m| m[0] == r2 && m[2] <= r + 5)
+            .map(|m| m[2])
+            .max()
+        {
+            bottom = bottom.max(m);
+        }
+    }
+    let body: Vec<u32> = after
+        .iter()
+        .copied()
+        .filter(|r| *r > bottom)
+        .take(40)
+        .collect();
+    let prof = profile(g, &body, c1, c2);
+    let mut covered = 0;
+    let mut wanted = 0;
+    let mut contrast = 0;
+    let mut typed = 0;
+    for c in c1..=c2 {
+        let i = (c - c1) as usize;
+        let named = (r..=bottom).any(|r| g.at(r, c).is_some_and(|x| !x.0.value.is_blank()));
+        if prof.fill[i] >= 0.3 || (named && body.is_empty()) {
+            wanted += 1;
+            covered += named as usize;
+        }
+        if named && matches!(prof.class[i], Class::Num | Class::Date) {
+            typed += 1;
+            contrast += (r..=bottom).any(|r| {
+                g.at(r, c).is_some_and(|x| {
+                    label(&x.0.value) || dateish(&x.0.value) && prof.class[i] != Class::Date
+                })
+            }) as usize;
+        }
+    }
+    let style = own_style && body_plain;
+    if covered * 2 < wanted || (l.colon && !known && !style) {
+        return None;
+    }
+    let sure = known || (contrast >= 1 && contrast * 2 >= typed);
+    let ok = if let Some(o) = open {
+        // inside another list a new heading must stand out
+        let clash = (c1..=c2).filter(|c| {
+            let k = o.class(*c);
+            matches!(k, Class::Num | Class::Date)
+                && g.sheet.get(r, *c).is_some_and(|x| label(&x.value))
+        });
+        let clash = clash.count();
+        let typed = (c1..=c2)
+            .filter(|c| matches!(o.class(*c), Class::Num | Class::Date))
+            .count();
+        let gap =
+            !g.sheet.index.contains_key(&r.wrapping_sub(1)) || look(g, r - 1, c1, c2).labels <= 1;
+        !body.is_empty()
+            && ((clash * 2 > typed && clash > 0 && (gap || style || o.same(g, r)))
+                || (style && gap && sure)
+                || (style && o.same(g, r))
+                || known)
+    } else if single {
+        style && body.len() >= 2 && l.labels == 1
+    } else if body.is_empty() {
+        style && heads >= 3 && l.data == 0
+    } else {
+        // two lines at least, or something that marks the line as headings
+        l.data == 0 && (sure || style || body.len() >= 2) || sure && style
+    };
+    // a line of labels and values above the real headings
+    if ok && !known && !style {
+        let better = after.iter().take(5).any(|r2| {
+            let x = look(g, *r2, c1, c2);
+            *r2 > bottom && x.data == 0 && x.labels > heads && x.styled * 2 > x.labels
+        });
+        if better {
+            return None;
+        }
+    }
+    ok.then_some(Head {
+        c1,
+        c2,
+        top: r,
+        bottom,
+    })
+}
+fn dates_only(g: &Grid, r: u32, c1: u32, c2: u32) -> bool {
+    (c1..=c2)
+        .filter_map(|c| g.sheet.get(r, c))
+        .filter(|x| !x.value.is_blank())
+        .all(|x| {
+            dateish(&x.value)
+                || matches!(x.value, Value::Int(1..=31))
+                || matches!(&x.value, Value::Text(t) if text::weekday(t).is_some())
+        })
+}
+
+/// Heading rows above the one that was found.
+fn climb(g: &Grid, h: &Head, taken: impl Fn(u32) -> bool) -> u32 {
+    let mut top = h.top;
+    let width = h.c2 - h.c1 + 1;
+    while top > 0 && h.bottom - top < 5 {
+        let r = top - 1;
+        if taken(r) {
+            break;
+        }
+        let Some(i) = g.sheet.index.get(&r) else {
+            break;
+        };
+        let cells: Vec<&Raw> = g.sheet.rows[*i]
+            .cells
+            .iter()
+            .filter(|x| !x.value.is_blank() && x.c >= h.c1 && x.c <= h.c2)
+            .collect();
+        if cells.is_empty() {
+            break;
+        }
+        let l = look(g, r, h.c1, h.c2);
+        if l.data > 0 || l.total || l.colon || l.counter {
+            break;
+        }
+        let wide = |x: &Raw| g.area(r, x.c).map_or(1, |m| m[3] - m[1] + 1);
+        // a cell that reaches out of the list, or over most of it from its first column, is a title
+        let title = cells.iter().any(|x| {
+            g.area(r, x.c).is_some_and(|m| m[1] < h.c1 || m[3] > h.c2)
+                || (cells.len() == 1 && x.c == h.c1 && (wide(x) * 2 >= width || wide(x) == 1))
+                || wide(x) == width
+        });
+        if title {
+            break;
+        }
+        let merged = cells.iter().filter(|x| wide(x) > 1).count();
+        let head_styled = look(g, h.top, h.c1, h.c2).styled > 0;
+        let run = l.run >= 2 && dates_only(g, r, h.c1, h.c2);
+        let loose = l.labels == cells.len()
+            && (cells.len() >= 2 || cells[0].c > h.c1)
+            && (l.styled == cells.len() && head_styled)
+            && cells.iter().all(|x| {
+                // a group name stands over a heading and the next column is free for it
+                g.at(top, x.c).is_some_and(|y| !y.0.value.is_blank())
+            });
+        let one_date = l.run >= 1 && merged > 0;
+        if !(merged > 0 && (l.labels > 0 || one_date) || run || loose) {
+            break;
+        }
+        top = r;
+    }
+    top
+}
+
+struct Open {
+    head: Head,
+    names: Vec<(u32, String)>,
+    class: Vec<Class>,
+    rows: Vec<u32>,
+}
+impl Open {
+    fn light(&self) -> Open {
+        Open {
+            head: self.head,
+            names: self.names.clone(),
+            class: self.class.clone(),
+            rows: vec![],
+        }
+    }
+    fn class(&self, c: u32) -> Class {
+        if c < self.head.c1 {
+            return Class::Blank;
+        }
+        self.class
+            .get((c - self.head.c1) as usize)
+            .copied()
+            .unwrap_or(Class::Blank)
+    }
+    /// The row repeats this list's own headings.
+    fn same(&self, g: &Grid, r: u32) -> bool {
+        let n = self
+            .names
+            .iter()
+            .filter(|(c, t)| {
+                g.sheet
+                    .get(r, *c)
+                    .is_some_and(|x| text::norm(&txt(&x.value)) == *t)
+            })
+            .count();
+        n >= 2 && n * 10 >= self.names.len() * 7
+    }
+}
+
+pub(crate) fn tables(g: &Grid) -> Vec<Table> {
+    let mut open: Vec<Open> = vec![];
+    let mut done: Vec<Open> = vec![];
+    for i in 0..g.sheet.rows.len() {
+        let r = g.sheet.rows[i].r;
+        let mut ss = spans(g, r);
+        // narrow empty columns inside one list
+        let mut k = 0;
+        while k + 1 < ss.len() {
+            if ss[k + 1].0 - ss[k].1 <= 2
+                && !open.iter().any(|o| r <= o.head.bottom)
+                && together(g, r, ss[k], ss[k + 1])
+            {
+                ss[k].1 = ss[k + 1].1;
+                ss.remove(k + 1);
+            } else {
+                k += 1;
+            }
+        }
+        for (c1, c2) in ss {
+            let hit: Vec<usize> = (0..open.len())
+                .filter(|i| open[*i].head.c1 <= c2 && open[*i].head.c2 >= c1)
+                .collect();
+            if hit.iter().any(|i| r <= open[*i].head.bottom) {
+                continue;
+            }
+            // rows of an open list are only looked at when they may be a new heading
+            let over = hit.first().map(|i| open[*i].light());
+            if let Some(o) = &over {
+                let l = look(g, r, c1, c2);
+                if l.labels + l.run < 2 || l.data > 0 {
+                    continue;
+                }
+                let differs = (c1..=c2).any(|c| {
+                    matches!(o.class(c), Class::Num | Class::Date)
+                        && g.sheet.get(r, c).is_some_and(|x| label(&x.value))
+                }) || l.styled * 2 >= l.labels;
+                if !differs && !(c1 > o.head.c2 || c2 < o.head.c1) {
+                    continue;
+                }
+            }
+            for h in split_repeat(g, r, c1, c2) {
+                let Some(mut h) = head_at(g, r, h.0, h.1, over.as_ref()) else {
+                    continue;
+                };
+                let blocked = |r: u32| {
+                    open.iter().any(|o| {
+                        o.head.c1 <= h.c2
+                            && o.head.c2 >= h.c1
+                            && (o.head.bottom >= r || o.rows.contains(&r) && !lonely(g, r, o))
+                    })
+                };
+                h.top = climb(g, &h, blocked);
+                let body = below(g, h.bottom, h.c1, h.c2, 60);
+                let prof = profile(g, &body, h.c1, h.c2);
+                let names = (h.c1..=h.c2)
+                    .filter_map(|c| {
+                        g.sheet
+                            .get(h.bottom, c)
+                            .filter(|x| !x.value.is_blank())
+                            .map(|x| (c, text::norm(&txt(&x.value))))
+                    })
+                    .collect();
+                let new = Open {
+                    names,
+                    class: prof.class,
+                    rows: vec![],
+                    head: h,
+                };
+                let (shut, keep): (Vec<_>, Vec<_>) = open.drain(..).partition(|o| {
+                    o.head.c1 <= new.head.c2 && o.head.c2 >= new.head.c1 && o.head.bottom < r
+                });
+                done.extend(shut);
+                open = keep;
+                for o in &mut done {
+                    o.rows.retain(|r| {
+                        *r < new.head.top || o.head.c1 > new.head.c2 || o.head.c2 < new.head.c1
+                    });
+                }
+                open.push(new);
+            }
+        }
+        for o in &mut open {
+            if r > o.head.bottom
+                && g.sheet.rows[i]
+                    .cells
+                    .iter()
+                    .any(|x| x.c >= o.head.c1 && x.c <= o.head.c2)
+            {
+                o.rows.push(r);
+            }
+        }
+    }
+    done.append(&mut open);
+    done.sort_by_key(|o| (o.head.top, o.head.c1));
+    let mut out: Vec<Table> = done.iter().map(|o| clean(g, o)).collect();
+    // lists without headings, only where nothing else was found
+    if out.is_empty() {
+        out.extend(bare(g));
+    }
+    titles(g, &mut out);
+    out
+}
+/// A row of an open list with nothing but one label in it.
+fn lonely(g: &Grid, r: u32, o: &Open) -> bool {
+    let l = look(g, r, o.head.c1, o.head.c2);
+    l.data == 0 && (l.labels + l.run <= 1 || l.styled == l.labels + l.run)
+}
+/// `SR NAME QTY SR NAME QTY`: the same headings again, side by side, are several lists.
+fn split_repeat(g: &Grid, r: u32, c1: u32, c2: u32) -> Vec<(u32, u32)> {
+    let names: Vec<String> = (c1..=c2)
+        .map(|c| {
+            g.sheet
+                .get(r, c)
+                .map_or(String::new(), |x| text::norm(&txt(&x.value)))
+        })
+        .collect();
+    let n = names.len();
+    let above = |c: u32| r > 0 && g.at(r - 1, c).is_some_and(|x| !x.0.value.is_blank());
+    for w in 2..=n / 2 {
+        if n.is_multiple_of(w)
+            && names[0..w].iter().all(|x| !x.is_empty())
+            && (w..n).all(|i| names[i] == names[i - w])
+            && !(c1..=c2).any(above)
+        {
+            return (0..n / w)
+                .map(|k| (c1 + (k * w) as u32, c1 + ((k + 1) * w) as u32 - 1))
+                .collect();
+        }
+    }
+    vec![(c1, c2)]
+}
+
+fn columns(g: &Grid, h: &Head) -> Vec<Col> {
+    let rows: Vec<u32> = (h.top..=h.bottom)
+        .filter(|r| !look(g, *r, h.c1, h.c2).counter)
+        .collect();
+    let mut cols: Vec<Col> = (h.c1..=h.c2)
+        .map(|c| Col {
+            c,
+            levels: rows
+                .iter()
+                .map(|r| g.at(*r, c).map_or(Value::Null, |x| clean_label(&x.0.value)))
+                .collect(),
+        })
+        .collect();
+    // a group name written once, without merging, reaches over the free cells to its right
+    for k in 0..rows.len().saturating_sub(1) {
+        let mut carry: Option<Value> = None;
+        for (i, col) in (h.c1..=h.c2).enumerate() {
+            let under = !cols[i].levels[k + 1].is_blank()
+                && g.area(rows[k], col).is_none_or(|m| m[2] < rows[k + 1]);
+            if !cols[i].levels[k].is_blank() {
+                let lone = under
+                    && g.area(rows[k], col).is_none()
+                    && g.sheet.get(rows[k + 1], col).is_some();
+                carry = lone.then(|| cols[i].levels[k].clone());
+            } else if under && (0..k).all(|j| cols[i].levels[j].is_blank()) {
+                if let Some(v) = &carry {
+                    cols[i].levels[k] = v.clone();
+                }
+            } else {
+                carry = None;
+            }
+        }
+    }
+    cols
+}
+fn clean_label(v: &Value) -> Value {
+    match v {
+        Value::Text(_) => Value::text(txt(v).trim_end_matches(':').trim()),
+        v => v.clone(),
+    }
+}
+
+fn clean(g: &Grid, o: &Open) -> Table {
+    let mut cols = columns(g, &o.head);
+    let mut t = Table {
+        head: Some((o.head.top, o.head.bottom)),
+        last_seen: o.rows.last().copied().unwrap_or(o.head.bottom),
+        ..Default::default()
+    };
+    let kinds = records(g, &o.rows, &cols, Some(o));
+    for (r, k) in o.rows.iter().zip(&kinds) {
+        match k {
+            Kind::Record(s) => t.body.push(Line {
+                r: *r,
+                section: s.clone(),
+            }),
+            Kind::Total => t.totals.push(*r),
+            _ => {}
+        }
+    }
+    // columns without a heading and without data are only space
+    let used = |c: &Col| {
+        t.body
+            .iter()
+            .filter(|l| g.sheet.get(l.r, c.c).is_some_and(|x| !x.value.is_blank()))
+            .count()
+    };
+    cols.retain(|c| {
+        c.levels.iter().any(|l| !l.is_blank()) || used(c) * 10 >= t.body.len().max(1) * 2
+    });
+    t.cols = cols;
+    t
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Kind {
+    Record(Option<Value>),
+    Total,
+    Label(Value),
+    Other,
+}
+/// Says for every row whether it is a record, a total, a label or something else.
+fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kind> {
+    let w = cols.len();
+    let n = rows.len();
+    // what stands in the cells: typed by hand, by formula, or nothing
+    let mut typed = vec![false; n * w];
+    let mut full = vec![false; n * w];
+    let mut kind = vec![None; n];
+    for (i, r) in rows.iter().enumerate() {
+        let mut one: Option<&Raw> = None;
+        let mut count = 0;
+        let mut sums = 0;
+        let mut forms = 0;
+        let mut said = 0;
+        for (j, col) in cols.iter().enumerate() {
+            let Some((x, own)) = g.at(*r, col.c) else {
+                continue;
+            };
+            if class(&x.value) == Class::Blank {
+                continue;
+            }
+            let k = i * w + j;
+            let empty_result = x.formula.is_some() && x.value.as_f64() == Some(0.0);
+            full[k] = !empty_result;
+            typed[k] = x.formula.is_none();
+            if own == *r && g.sheet.get(*r, col.c).is_some_and(|y| std::ptr::eq(x, y)) {
+                count += 1;
+                one = Some(x);
+                if let Some(f) = &x.formula {
+                    forms += 1;
+                    sums += adds_up(f, *r, col.c) as usize;
+                }
+                if let Value::Text(t) = &x.value {
+                    said = said.max(text::total(t));
+                }
+            }
+        }
+        let numbers = (0..w)
+            .filter(|j| full[i * w + j] && g.class_at(*r, cols[*j].c) == Class::Num)
+            .count();
+        let texts = (0..w).filter(|j| full[i * w + j]).count() - numbers;
+        kind[i] = if count == 0 {
+            Some(Kind::Other)
+        } else if sums > 0 && (sums * 2 >= forms || said > 0) && texts <= 2 {
+            Some(Kind::Total)
+        } else if said == 2 && texts <= 2 {
+            Some(Kind::Total)
+        } else if open.is_some_and(|o| o.same(g, *r)) {
+            Some(Kind::Other)
+        } else if count == 1 && w >= 3 {
+            let x = one.map(|x| x.value.clone()).unwrap_or_default();
+            if said > 0 {
+                Some(Kind::Total)
+            } else if label(&x) || matches!(class(&x), Class::Date) {
+                Some(Kind::Label(clean_label(&x)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    }
+    // a column that only counts the rows says nothing about them
+    let live: Vec<usize> = (0..n).filter(|i| kind[*i].is_none()).collect();
+    let serial: Vec<bool> = (0..w)
+        .map(|j| {
+            let v: Vec<f64> = live
+                .iter()
+                .filter_map(|i| g.at(rows[*i], cols[j].c).and_then(|x| x.0.value.as_f64()))
+                .collect();
+            v.len() >= 3
+                && v.len() * 10 >= live.len() * 6
+                && v.windows(2).filter(|p| p[1] - p[0] == 1.0).count() * 10 >= (v.len() - 1) * 8
+        })
+        .collect();
+    let content = |i: usize| {
+        (0..w)
+            .filter(|j| !serial[*j] && typed[i * w + j] && full[i * w + j])
+            .count()
+    };
+    let any_typed = live.iter().any(|i| content(*i) > 0);
+    let live: Vec<usize> = live
+        .into_iter()
+        .filter(|i| {
+            if any_typed {
+                content(*i) > 0
+            } else {
+                (0..w).any(|j| full[i * w + j])
+            }
+        })
+        .collect();
+    let mut shares: Vec<f64> = (0..w)
+        .map(|j| {
+            let f = live.iter().filter(|i| full[**i * w + j]).count();
+            f as f64 / live.len().max(1) as f64
+        })
+        .collect();
+    for (j, s) in shares.iter_mut().enumerate() {
+        if serial[j] {
+            *s = 0.0;
+        }
+    }
+    let form_col: Vec<bool> = (0..w)
+        .map(|j| {
+            live.iter()
+                .filter(|i| full[**i * w + j] && !typed[**i * w + j])
+                .count()
+                * 2
+                > live.len()
+        })
+        .collect();
+    let mut keys: Vec<usize> = (0..w)
+        .filter(|j| shares[*j] >= 0.8 && (!form_col[*j] || !any_typed))
+        .collect();
+    if keys.is_empty() {
+        let top = shares.iter().cloned().fold(0.0, f64::max);
+        keys = (0..w)
+            .filter(|j| top > 0.0 && shares[*j] >= top * 0.8)
+            .collect();
+    }
+    let main: Vec<Class> = (0..w)
+        .map(|j| {
+            let mut c = [0usize; 4];
+            for i in &live {
+                c[g.class_at(rows[*i], cols[j].c) as usize] += 1;
+            }
+            let full = c[1] + c[2] + c[3];
+            [Class::Text, Class::Num, Class::Date]
+                .into_iter()
+                .find(|k| c[*k as usize] * 10 >= full * 8 && full > 0)
+                .unwrap_or(Class::Blank)
+        })
+        .collect();
+    let mut after_total = false;
+    let mut sums = vec![0.0f64; w];
+    let mut out: Vec<Kind> = vec![Kind::Other; n];
+    let mut prev = open.map_or(0, |o| o.head.bottom);
+    let mut far = false;
+    for i in 0..n {
+        let r = rows[i];
+        let gap = r > prev + 1;
+        if r > prev + 15 && !out.iter().all(|k| *k == Kind::Other) && r - prev > 40 {
+            far = true;
+        }
+        prev = r;
+        if let Some(k) = &kind[i] {
+            after_total |= *k == Kind::Total;
+            if *k == Kind::Total {
+                sums = vec![0.0; w];
+            }
+            out[i] = k.clone();
+            continue;
+        }
+        let _ = gap;
+        if !live.contains_sorted(i) {
+            continue;
+        }
+        let hit = keys.iter().filter(|j| full[i * w + **j]).count();
+        let fit = keys
+            .iter()
+            .filter(|j| {
+                full[i * w + **j]
+                    && (main[**j] == Class::Blank
+                        || main[**j] == Class::Text
+                        || g.class_at(r, cols[**j].c) == main[**j])
+            })
+            .count();
+        let wrong = hit - fit;
+        let filled = (0..w).filter(|j| full[i * w + j] && !serial[*j]).count();
+        let usual = keys.len().max(1);
+        let mut rec = hit * 2 >= usual && wrong * 2 <= hit.max(1) && hit > 0;
+        if keys.is_empty() {
+            rec = filled > 0;
+        }
+        if (after_total && gap || far) && fit * 10 < usual * 8 {
+            rec = false;
+        }
+        // a line that adds up the lines above it, with or without a word
+        let word = (0..w)
+            .filter_map(|j| g.sheet.get(r, cols[j].c))
+            .filter_map(|x| {
+                if let Value::Text(t) = &x.value {
+                    Some(text::total(t))
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let nums: Vec<usize> = (0..w)
+            .filter(|j| {
+                full[i * w + j]
+                    && !serial[*j]
+                    && main[*j] == Class::Num
+                    && g.class_at(r, cols[*j].c) == Class::Num
+            })
+            .collect();
+        let equal = nums
+            .iter()
+            .filter(|j| {
+                g.at(r, cols[**j].c)
+                    .and_then(|x| x.0.value.as_f64())
+                    .is_some_and(|v| v != 0.0 && (v - sums[**j]).abs() <= 0.011 + v.abs() * 1e-9)
+            })
+            .count();
+        let since = out[..i]
+            .iter()
+            .rev()
+            .take_while(|k| matches!(k, Kind::Record(_)))
+            .count();
+        let texts = (0..w)
+            .filter(|j| full[i * w + j] && main[*j] != Class::Num)
+            .count();
+        let textual = (0..w)
+            .filter(|j| shares[*j] >= 0.8 && main[*j] != Class::Num)
+            .count();
+        if since >= 2
+            && equal > 0
+            && equal * 2 >= nums.len()
+            && (word > 0 || texts * 2 <= textual && textual > 0 || texts == 0)
+            || word > 0 && (texts * 2 <= textual && textual >= 2 || !rec)
+        {
+            out[i] = Kind::Total;
+            after_total = true;
+            sums = vec![0.0; w];
+            continue;
+        }
+        if rec {
+            out[i] = Kind::Record(None);
+            if !gap {
+                after_total = false;
+            }
+            for (j, s) in sums.iter_mut().enumerate() {
+                *s += g
+                    .at(r, cols[j].c)
+                    .and_then(|x| x.0.value.as_f64())
+                    .unwrap_or(0.0);
+            }
+        } else if filled == 1 {
+            let v = (0..w)
+                .find(|j| full[i * w + j] && !serial[*j])
+                .and_then(|j| g.at(r, cols[j].c))
+                .map(|x| x.0.value.clone())
+                .unwrap_or_default();
+            if label(&v) || class(&v) == Class::Date {
+                out[i] = Kind::Label(clean_label(&v));
+            }
+        }
+    }
+    sections(&mut out);
+    out
+}
+trait Sorted {
+    fn contains_sorted(&self, i: usize) -> bool;
+}
+impl Sorted for Vec<usize> {
+    fn contains_sorted(&self, i: usize) -> bool {
+        self.binary_search(&i).is_ok()
+    }
+}
+/// Label rows with records under them, from the first record on, name a part of the list.
+fn sections(k: &mut [Kind]) {
+    let Some(first) = k.iter().position(|x| matches!(x, Kind::Record(_))) else {
+        return;
+    };
+    if !k[..first].iter().any(|x| matches!(x, Kind::Label(_))) {
+        return;
+    }
+    let mut heads = 0;
+    let mut label = false;
+    for x in k.iter() {
+        match x {
+            Kind::Label(_) => label = true,
+            Kind::Record(_) => {
+                heads += label as usize;
+                label = false;
+            }
+            _ => {}
+        }
+    }
+    if heads < 2 {
+        return;
+    }
+    let mut now = None;
+    for x in k.iter_mut() {
+        match x {
+            Kind::Label(v) => now = Some(v.clone()),
+            Kind::Record(s) => *s = now.clone(),
+            _ => {}
+        }
+    }
+}
+/// `SUM(D2:D40)` or `D5+D9+D14` under column D.
+fn adds_up(f: &str, r: u32, c: u32) -> bool {
+    let up = f.trim_start_matches('+').to_ascii_uppercase();
+    let refs: Vec<_> = crate::formula::parts(&up)
+        .into_iter()
+        .filter_map(|p| {
+            if let crate::formula::Part::Ref("", a, b) = p {
+                Some((a, b))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if refs.is_empty() {
+        return false;
+    }
+    let own = |a: &crate::formula::End| {
+        a.col.is_some_and(|x| x.0 == c) && a.row.is_some_and(|x| x.0 != r)
+    };
+    if up.starts_with("SUM(")
+        || up.starts_with("SUBTOTAL(")
+        || up.starts_with("SUMIF(")
+        || up.starts_with("AGGREGATE(")
+        || up.starts_with("COUNT")
+        || up.starts_with("AVERAGE(")
+    {
+        return refs.iter().any(|(a, b)| {
+            own(a)
+                && b.is_some_and(|b| {
+                    own(&b)
+                        && (b.row.map(|x| x.0) > a.row.map(|x| x.0).map(|x| x) || refs.len() > 1)
+                })
+        });
+    }
+    refs.len() >= 2
+        && refs.iter().all(|(a, b)| own(a) && b.is_none())
+        && !up.contains('-')
+        && !up.contains('*')
+}
+
+/// A block of plain rows without any headings.
+fn bare(g: &Grid) -> Option<Table> {
+    let rows: Vec<u32> = g.sheet.rows.iter().map(|r| r.r).collect();
+    if rows.len() < 5 {
+        return None;
+    }
+    let c1 = g
+        .sheet
+        .rows
+        .iter()
+        .filter_map(|r| r.cells.first())
+        .map(|c| c.c)
+        .min()?;
+    let c2 = g
+        .sheet
+        .rows
+        .iter()
+        .filter_map(|r| r.cells.last())
+        .map(|c| c.c)
+        .max()?
+        .min(c1 + 200);
+    let p = profile(g, &rows, c1, c2);
+    let cols: Vec<Col> = (c1..=c2)
+        .filter(|c| p.fill[(*c - c1) as usize] >= 0.5)
+        .map(|c| Col { c, levels: vec![] })
+        .collect();
+    if cols.len() < 2 || p.rows < 5 {
+        return None;
+    }
+    let mut t = Table {
+        last_seen: *rows.last()?,
+        ..Default::default()
+    };
+    for (r, k) in rows.iter().zip(records(g, &rows, &cols, None)) {
+        if let Kind::Record(section) = k {
+            t.body.push(Line { r: *r, section });
+        }
+    }
+    t.cols = cols;
+    (t.body.len() >= 5).then_some(t)
+}
+
+/// Texts above each list that belong to no other list.
+fn titles(g: &Grid, all: &mut [Table]) {
+    let mut busy: Vec<(u32, u32, u32)> = vec![];
+    for t in all.iter() {
+        let (Some(a), Some(b)) = (t.cols.first(), t.cols.last()) else {
+            continue;
+        };
+        if let Some(h) = t.head {
+            busy.extend((h.0..=h.1).map(|r| (r, a.c, b.c)));
+        }
+        busy.extend(t.body.iter().map(|l| (l.r, a.c, b.c)));
+        busy.extend(t.totals.iter().map(|r| (*r, a.c, b.c)));
+    }
+    busy.sort_unstable();
+    let ranges: Vec<Option<(u32, u32, u32)>> = all
+        .iter()
+        .map(|t| {
+            Some((
+                t.head.map(|h| h.0).or(t.body.first().map(|l| l.r))?,
+                t.cols.first()?.c,
+                t.cols.last()?.c,
+            ))
+        })
+        .collect();
+    for i in 0..all.len() {
+        let Some((top, c1, c2)) = ranges[i] else {
+            continue;
+        };
+        let mut found = vec![];
+        for r in (top.saturating_sub(8)..top).rev() {
+            let k = busy.partition_point(|b| b.0 < r);
+            if busy[k..]
+                .iter()
+                .take_while(|b| b.0 == r)
+                .any(|b| b.1 <= c2 && b.2 >= c1)
+            {
+                break;
+            }
+            let Some(ix) = g.sheet.index.get(&r) else {
+                continue;
+            };
+            let mut line = vec![];
+            for x in &g.sheet.rows[*ix].cells {
+                let m = g.area(r, x.c).unwrap_or([r, x.c, r, x.c]);
+                // a title over a neighbour list belongs to that list
+                let theirs = ranges.iter().enumerate().any(|(j, o)| {
+                    j != i
+                        && o.is_some_and(|o| o.0 >= r && x.c >= o.1 && x.c <= o.2)
+                        && !(m[1] <= c2 && m[3] >= c1)
+                });
+                if !x.value.is_blank() && !theirs {
+                    line.push(txt(&x.value));
+                }
+            }
+            if !line.is_empty() {
+                found.push(line.join(" "));
+            }
+        }
+        all[i].titles = found;
+    }
+}
