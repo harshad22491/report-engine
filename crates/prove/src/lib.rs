@@ -29,7 +29,7 @@ pub(crate) fn text<E: std::fmt::Display>(e: E) -> String {
 pub const HELP: &str = "\
 engine setup                                   what to type to set a company up with an AI analyst
 engine open --db PLACE --books DIR --work DIR  make the work folder  [--mask] [--scale] [--show T.C] [--hide T.C] [--no-find] [--apart]
-engine ask \"SELECT ...\"                        one guarded SELECT  [--rows 40] [--from D --to D]
+engine ask \"SELECT ...\"                        one guarded SELECT  [--rows 40, at most 5000] [--from D --to D]
 engine where VALUE...                          columns of the database that hold these values
 engine where --heading \"H\" --report R          columns that hold what staff wrote under a heading
 engine prove [REPORT...]                       check reports/<name>.toml + .sql against the workbooks  [--out FILE] [--examples N|all]
