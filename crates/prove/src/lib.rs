@@ -52,6 +52,7 @@ pub mod look;
 pub mod mask;
 pub mod narrow;
 pub mod open;
+pub mod plain;
 pub mod probe;
 pub mod prove;
 pub mod span;

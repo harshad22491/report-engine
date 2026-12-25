@@ -10,7 +10,7 @@ use crate::{text, Args, Res};
 use find::cell::{cmp, decimals, key, number, show, Key, BLANK};
 use find::reg::{Is, Reg};
 use model::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const SKILL: &str = include_str!("../../../analyst/SKILL.md");
@@ -178,12 +178,20 @@ pub fn open(a: &[String]) -> Res<()> {
     };
     left.iter_mut().for_each(|l| *l = m.message(l, ""));
     // from here on headings, sheets and files are called as the analyst sees them
+    let real: Vec<Vec<String>> = raws
+        .iter()
+        .map(|r| r.fields.iter().map(|f| f.heading.clone()).collect())
+        .collect();
     let raws: Vec<Region> = raws.iter().map(|r| m.region(r)).collect();
     let seen: Vec<Region> = seen.iter().map(|r| m.region(r)).collect();
     for (r, name) in w.p.reports.iter_mut().zip(names(&raws)) {
         r.name = name;
     }
     w.keep("private.json", &w.p)?;
+    let moved = match &old {
+        Some(o) if w.p.mask => carry(&w, &o.p.reports, &real, &mut m)?,
+        _ => vec![],
+    };
     save_mask(&w, &mut m)?;
     w.p.reports = w.p.reports.iter().map(|r| r.told(&mut m)).collect();
 
@@ -212,6 +220,9 @@ pub fn open(a: &[String]) -> Res<()> {
     if w.p.mask {
         println!("Masking is on. These text columns stay readable; look through them, and open again with --hide TABLE.COLUMN for any that names a person:\n  {}", readable.join(", "));
     }
+    if !moved.is_empty() {
+        println!("Other words are masked than before. These definitions were kept and written with the names shown now; run `engine prove` on them again: {}", moved.join(", "));
+    }
     if !left.is_empty() {
         println!(
             "{} tables were not read whole; see the end of schema.md",
@@ -235,6 +246,93 @@ pub fn open(a: &[String]) -> Res<()> {
         println!("Done.");
     }
     Ok(())
+}
+
+/// The folder is opened again and other words are masked now: the definitions go along, under the new name of
+/// their report and with the headings as they are shown now. Answers which.
+fn carry(w: &Work, old: &[Report], real: &[Vec<String>], m: &mut Mask) -> Res<Vec<String>> {
+    let dir = w.dir.join("reports");
+    let file = |name: &str, end: &str| dir.join(format!("{name}.{end}"));
+    let read = |name: &str| -> Option<[Option<String>; 2]> {
+        let of = |end: &str| std::fs::read_to_string(file(name, end)).ok();
+        Some([Some(of("toml")?), of("sql")])
+    };
+    let todo = |p: &[Option<String>; 2]| p[0].as_ref().map_or(0, |t| t.matches("\"open\"").count());
+    let (mut out, mut away, mut new) = (vec![], vec![], vec![]);
+    for (r, real) in w.p.reports.iter().zip(real) {
+        let Some(o) = old
+            .iter()
+            .find(|o| o.region == r.region && !o.name.is_empty())
+        else {
+            continue;
+        };
+        let mut pairs = vec![(o.name.as_str(), read(&o.name))];
+        // written before the masks changed the last time
+        if old.iter().all(|x| x.name != r.name) {
+            pairs.push((r.name.as_str(), read(&r.name)));
+        }
+        let mut pairs: Vec<_> = pairs
+            .into_iter()
+            .filter_map(|(n, p)| Some((n, p?)))
+            .collect();
+        // the one with less left to do
+        pairs.sort_by_key(|(n, p)| (todo(p), *n != r.name));
+        for (k, (name, pair)) in pairs.iter().enumerate() {
+            let to = match k {
+                0 => r.name.clone(),
+                _ => format!("{}.other", r.name),
+            };
+            for (end, s) in ["toml", "sql"].iter().zip(pair) {
+                let Some(s) = s else { continue };
+                let t = m.renamed(s, real, *end == "sql");
+                if t.trim_end() != s.trim_end() || **name != to {
+                    away.push(file(name, end));
+                    new.push((file(&to, end), t));
+                    if !out.contains(&r.name) {
+                        out.push(r.name.clone());
+                    }
+                }
+            }
+        }
+        if o.name != r.name {
+            // our own pages, written anew under the new name
+            let _ = std::fs::remove_file(file(&o.name, "md"));
+            let _ = std::fs::remove_file(w.dir.join(format!("books/{}.csv", o.name)));
+            let _ = std::fs::remove_file(w.dir.join(format!("diff/{}.tsv", o.name)));
+        }
+    }
+    // names may change places: all away first
+    for f in &away {
+        std::fs::remove_file(f).map_err(text)?;
+    }
+    for (f, s) in &new {
+        std::fs::write(f, s).map_err(text)?;
+    }
+    // the list of what was asked may hold words that were shown until now
+    let log = w.dir.join("queries.log");
+    if let Ok(s) = std::fs::read_to_string(&log) {
+        let s: String = s.lines().map(|l| m.message(l, "") + "\n").collect();
+        std::fs::write(&log, s).map_err(text)?;
+    }
+    // what was proven, and how often it was tried
+    let known = |n: &String| old.iter().position(|o| o.name == *n);
+    if let Some(t) = w.kept::<BTreeMap<String, serde_json::Value>>("tries.json") {
+        let new = |n: String| {
+            let r = known(&n).and_then(|i| w.p.reports.iter().find(|r| r.region == old[i].region));
+            r.map_or(n, |r| r.name.clone())
+        };
+        let t: BTreeMap<_, _> = t.into_iter().map(|(n, v)| (new(n), v)).collect();
+        w.keep("tries.json", &t)?;
+    }
+    if let Some(p) = w.kept::<BTreeMap<String, serde_json::Value>>("proved.json") {
+        let mut all = BTreeMap::new();
+        for (id, v) in p {
+            let real = m.undo(&id);
+            all.insert(m.place(&real), v);
+        }
+        w.keep("proved.json", &all)?;
+    }
+    Ok(out)
 }
 
 /// What Claude Code may do in the work folder without asking, and what it must not read.

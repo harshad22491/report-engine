@@ -20,6 +20,15 @@ fn word(mut n: usize) -> String {
 fn person(i: usize) -> String {
     format!("{} {}", word(i), word(i + 100))
 }
+/// As the party is called in full.
+fn party(i: usize) -> String {
+    match i {
+        5 => format!("Qy {}", person(5)),
+        7 => format!("{} Quillo Production", person(7)),
+        10..=30 => format!("{} Vendrio", person(i)),
+        _ => person(i),
+    }
+}
 fn phone(i: usize) -> i64 {
     7_000_000_011 + i as i64 * 104_729_317 % 2_900_000_000
 }
@@ -196,7 +205,7 @@ impl Company {
                 "INSERT INTO party VALUES (?1, ?2, ?3, ?4, ?5)",
                 (
                     i as i64,
-                    person(i),
+                    party(i),
                     phone(i),
                     tax(i),
                     ["regular", "export"][i % 2],
@@ -208,12 +217,14 @@ impl Company {
             );
         }
         // two letters are a name as well
-        con.execute(
-            "UPDATE party SET party_nm = 'Qy ' || party_nm WHERE id = 5",
-            [],
+        secret.insert("qy".into());
+        // words of the trade, though firms are called so: many firms, a status, remarks
+        con.execute_batch(
+            "ALTER TABLE bill ADD COLUMN step TEXT;
+            ALTER TABLE bill ADD COLUMN by_sm TEXT;
+            ALTER TABLE bill ADD COLUMN txt TEXT",
         )
         .unwrap();
-        secret.insert("qy".into());
         let head = || {
             ["BILL NO", "DATE", "PARTY", "PHONE", "AMOUNT", "NOTE"]
                 .iter()
@@ -226,7 +237,7 @@ impl Company {
         for i in 0..BILLS {
             let b = bill(i);
             con.execute(
-                "INSERT INTO bill VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO bill (no, dt, party, amt, remark, dead) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 (
                     &b.no,
                     b.day.to_string(),
@@ -237,6 +248,16 @@ impl Company {
                 ),
             )
             .unwrap();
+            con.execute(
+                "UPDATE bill SET step = ?1, by_sm = ?2, txt = ?3 WHERE no = ?4",
+                (
+                    ["quillo done", "quillo wait", "in quillo", "ready"][i % 4],
+                    ["PM", "DS", "VY"][i % 3],
+                    format!("Please torbit it {i} times"),
+                    &format!("B-{}", 1000 + i),
+                ),
+            )
+            .unwrap();
             if i % 10 == 9 || i == 77 {
                 continue;
             }
@@ -244,15 +265,10 @@ impl Company {
             if sheets.last().is_none_or(|s| s.0 != month) {
                 sheets.push((month, vec![head()]));
             }
-            let who = if b.party == 5 {
-                format!("Qy {}", person(5))
-            } else {
-                person(b.party)
-            };
             let wrong = if i % 50 == 8 {
-                person(b.party + 1)
+                party(b.party + 1)
             } else {
-                who
+                party(b.party)
             };
             sheets.last_mut().unwrap().1.push(vec![
                 C::T(b.no),
@@ -271,9 +287,24 @@ impl Company {
             C::T("BILL NO".into()),
             C::T("DATE".into()),
             C::T("SUM".into()),
+            C::T("PRODUCTION".into()),
+            C::T("VENDRIO".into()),
+            C::T("QUILLO WT".into()),
+            C::T("TORBIT".into()),
+            C::T(format!("{} QTY", word(4).to_uppercase())),
         ]];
         for b in (0..BILLS).map(bill).filter(|b| b.party % 4 == 0) {
-            own.push(vec![C::T(b.no), C::D(b.day), C::N(b.amount)]);
+            let n = |k: f64| C::N(b.amount * k);
+            own.push(vec![
+                C::T(b.no.clone()),
+                C::D(b.day),
+                C::N(b.amount),
+                n(3.0),
+                n(4.0),
+                n(5.0),
+                n(6.0),
+                n(7.0),
+            ]);
         }
         book(&books.join("Accounts.xlsx"), &[(person(2), own)]);
         Company {
@@ -347,7 +378,19 @@ fn no_real_word_comes_out_of_a_masked_folder() {
         "open", "--db", &db, "--books", &books, "--work", &work, "--mask",
     ]);
     assert!(t.contains("Done."), "{t}");
+    assert!(t.contains("bill.by_sm (DS, PM, VY)"), "{t}");
     let files = c.files();
+    // headings are read by people: only a name in them is masked
+    let of = (files.iter())
+        .find(|f| f.0.starts_with("reports/accounts") && f.0.ends_with(".md"))
+        .unwrap();
+    for h in ["PRODUCTION", "VENDRIO", "QUILLO WT", "TORBIT"] {
+        assert!(of.1.contains(&format!("## {h} ")), "{h}: {}", of.1);
+    }
+    let own = (of.1.lines()).find(|l| l.contains(" QTY ")).unwrap();
+    assert!(own.starts_with("## X"), "{own}");
+    let steps = c.run(&["ask", "SELECT step, count(*) FROM bill GROUP BY 1"]);
+    assert!(steps.contains("quillo done"), "{steps}");
     let bills = files
         .iter()
         .find(|f| f.0.starts_with("books/bills"))
@@ -537,6 +580,50 @@ fn no_real_word_comes_out_of_a_masked_folder() {
     assert!(f.fields.iter().any(|x| x.heading == heading));
     assert!(q.columns.iter().any(|x| x.0 == heading && x.1 == own));
     assert!(f.mistakes.iter().any(|m| m.heading == "PARTY"));
+
+    // opened again with the names shown, and masked again: the definition goes along both ways, and the
+    // made-up words stay
+    c.write(&format!("{name}.sql"), &good);
+    let open = [
+        "open",
+        "--db",
+        &db,
+        "--books",
+        &books,
+        "--work",
+        &work,
+        "--mask",
+        "--no-find",
+    ];
+    let t = c.run(&[&open[..], &["--show", "party.party_nm"]].concat());
+    let real = format!(
+        "{}.toml",
+        format!("bills-{}", person(1))
+            .to_lowercase()
+            .replace(' ', "-")
+    );
+    assert!(t.contains("were kept"), "{t}");
+    let now = c.files();
+    let toml = &now
+        .iter()
+        .find(|f| f.0 == format!("reports/{real}"))
+        .unwrap()
+        .1;
+    assert!(toml.contains(&format!("\"{heading}\" = \"sql\"")), "{toml}");
+    let t = c.run(&["prove", real.trim_end_matches(".toml")]);
+    assert!(t.contains("This report is settled"), "{t}");
+    c.run(&open);
+    c.out.clear();
+    let t = c.run(&["prove", &name]);
+    assert!(t.contains("This report is settled"), "{t}");
+    c.run(&["prove", &name, "--out", &out]);
+    let f: Vec<model::Finding> = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(
+        f.iter().filter(|f| f.region.contains(&person(1))).count(),
+        1
+    );
+    let l = c.leaks();
+    assert!(l.is_empty(), "{} leaks, the first:\n{}", l.len(), l[0]);
 
     // the database is gone: its place is not told
     std::fs::rename(c.dir.join("a.db"), c.dir.join("b.db")).unwrap();
