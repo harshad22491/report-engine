@@ -2444,6 +2444,15 @@ impl Job<'_> {
             .iter()
             .position(|p| std::ptr::eq(p.flat, source))
             .unwrap_or(0);
+        let within = |t: &Table| {
+            let last = t.body.last().map_or(0, |l| l.r);
+            t.totals.iter().any(|r| *r < last)
+        };
+        if within(&source.table) && flat.table.totals.is_empty() && source.cross.is_none() {
+            self.touched.notes.push(format!(
+                "{name}: the subtotals inside the list follow no month, week or day, so the new sheet has none."
+            ));
+        }
         Ok((name, k, flat, others))
     }
     /// Leaves only the first block of a copied sheet, empty and under its new line.
