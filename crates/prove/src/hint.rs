@@ -9,6 +9,17 @@ use std::collections::HashMap;
 fn any() -> NaiveDate {
     NaiveDate::from_ymd_opt(2000, 1, 1).unwrap()
 }
+pub fn weekday(w: chrono::Weekday) -> &'static str {
+    [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ][w.num_days_from_monday() as usize]
+}
 pub fn name(d: Dialect, n: &str) -> String {
     match d {
         Dialect::SqlServer => format!("[{}]", n.replace(']', "]]")),

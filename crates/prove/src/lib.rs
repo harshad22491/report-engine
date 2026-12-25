@@ -6,7 +6,9 @@
 //! shows them and `prove` says only how much of them is right. The daily app needs none of this.
 pub mod alarm;
 pub mod ask;
+pub mod cover;
 pub mod def;
+pub mod habits;
 pub mod hint;
 pub mod join;
 pub mod look;

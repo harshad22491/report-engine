@@ -1,6 +1,6 @@
 //! The two folders of a set-up: the work folder the analyst sees, and the private one it does not
 //! (where the database is, where the workbooks are, which dates are kept aside, what masks stand for).
-use crate::span::span;
+use crate::span::span_of;
 use crate::{text, Res};
 use chrono::NaiveDate;
 use find::reg::Reg;
@@ -217,7 +217,7 @@ pub fn split(reg: &Reg) -> (Option<String>, Option<NaiveDate>) {
         return (None, None);
     };
     let mut days: Vec<NaiveDate> = vec![];
-    if let Some(s) = span(&reg.d) {
+    if let Some(s) = span_of(reg) {
         // a slip of the finger (2062 for 2026) is not the latest date
         days.extend((0..reg.n()).filter(|l| !s.odd[*l]).filter_map(|l| reg.d[l]));
     }
@@ -234,7 +234,7 @@ pub fn aside(reg: &mut Reg, r: &Report) -> Vec<bool> {
         .and_then(|h| reg.f.iter().position(|f| f.heading == *h));
     reg.set_day(day);
     // a line without a date, or with an odd one, goes with the one above it
-    let near = span(&reg.d).map_or(vec![None; reg.n()], |s| s.near);
+    let near = span_of(reg).map_or(vec![None; reg.n()], |s| s.near);
     (0..reg.n())
         .map(|i| match r.cut {
             Some(cut) => near[i].is_none_or(|d| d >= cut),

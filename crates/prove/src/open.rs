@@ -1,7 +1,7 @@
 //! Makes the work folder: everything the analyst may see, as plain text, without the dates kept aside.
 use crate::ask::{mask_of, save_mask, short};
 use crate::hint;
-use crate::join::{groups, together};
+use crate::join::{groups, piece_of, together};
 use crate::mask::{amounts, Mask};
 use crate::values::{of_field, read, Values};
 use crate::work::{aside, random, regions, split, Private, Report, Work};
@@ -576,6 +576,7 @@ fn draft(
     f: Option<&Finding>,
     db: &Database,
     dialect: source::Dialect,
+    piece: Option<&str>,
 ) -> (String, Option<String>) {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let to = match dialect {
@@ -611,6 +612,12 @@ fn draft(
         .map(|i| q(&reg.f[*i].heading))
         .collect();
     let mut t = String::new();
+    if let Some(p) = piece {
+        t += &format!(
+            "# delete this line if it is a report after all\nskip = {}\n",
+            q(p)
+        );
+    }
     if !r.more.is_empty() {
         t += &format!(
             "# One definition for {} lists of the workbooks: the same headings, other dates.\n",
@@ -704,9 +711,29 @@ struct Pages<'a> {
     dialect: source::Dialect,
 }
 impl Pages<'_> {
+    fn piece(&self, i: usize) -> Option<String> {
+        let (j, why) = piece_of(self.raws, i)?;
+        // a piece of a piece is a piece of the whole
+        let j = piece_of(self.raws, j).map_or(j, |x| x.0);
+        (i != j).then(|| {
+            format!(
+                "looks like part of list {}: {why}",
+                self.w.p.reports[j].name
+            )
+        })
+    }
     fn list(&self) -> String {
         let mut out = String::new();
-        for ((raw, whole), r) in self.seen.iter().zip(self.raws).zip(&self.w.p.reports) {
+        let lists = self.seen.iter().zip(self.raws).zip(&self.w.p.reports);
+        for (i, ((raw, whole), r)) in lists.enumerate() {
+            if let Some(p) = self.piece(i) {
+                out += &format!(
+                    "- {}: {} lines; {p}. Its draft leaves it out; look whether that is right\n",
+                    r.name,
+                    Reg::new(raw).n()
+                );
+                continue;
+            }
             let (n, all) = (Reg::new(raw).n(), Reg::new(whole).n());
             out += &format!(
                 "- {}: {n} lines, {} headings, {}; {} lines are kept aside{}\n",
@@ -784,7 +811,8 @@ impl Pages<'_> {
             };
             drafts.push(String::new());
             if ours {
-                let (t, sql) = draft(&reg, r, f, self.data, self.dialect);
+                let piece = self.piece(i);
+                let (t, sql) = draft(&reg, r, f, self.data, self.dialect, piece.as_deref());
                 let t = m.text_in_quotes(&t);
                 self.w.write(&toml, &t)?;
                 if let Some(q) = sql {

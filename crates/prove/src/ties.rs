@@ -3,7 +3,7 @@
 use crate::hint;
 use crate::mask::Mask;
 use crate::values::Values;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate, Timelike};
 use find::cell::{key, number, show, Key, BLANK};
 use model::*;
 use std::collections::{HashMap, HashSet};
@@ -11,32 +11,46 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Tag {
     Is(Key),
+    /// One spelling of a word that is written in several ways.
+    Spelt(String),
     Empty,
     Filled,
     NotAbove0,
 }
 /// How likely it is by chance that `hits` of the `n` have it, when `g` of `of` others do, looked for in
-/// `tests` ways. None when it is not telling.
+/// `tests` ways.
+pub fn chance(hits: usize, n: usize, g: usize, of: usize, tests: usize) -> f64 {
+    let p = (g as f64 + 1.0) / (of as f64 + 2.0);
+    let ways = (0..n - hits).fold(1.0, |w, i| w * (n - i) as f64 / (i + 1) as f64);
+    tests as f64 * ways * p.powi(hits as i32)
+}
+/// The same, or None when it is not telling.
 fn telling(hits: usize, n: usize, g: usize, of: usize, tests: usize) -> Option<f64> {
     if hits * 10 < n * 9 || g * 10 > of * 3 || of < 10 {
         return None;
     }
-    let p = (g as f64 + 1.0) / (of as f64 + 2.0);
-    let ways = (0..n - hits).fold(1.0, |w, i| w * (n - i) as f64 / (i + 1) as f64);
-    Some(tests as f64 * ways * p.powi(hits as i32)).filter(|x| *x < 0.02)
+    Some(chance(hits, n, g, of, tests)).filter(|x| *x < 0.02)
+}
+/// A trait of some of them only: the rest may be lines people forgot. Then hardly any other may have it.
+fn partly(hits: usize, n: usize, g: usize, of: usize, tests: usize) -> Option<f64> {
+    if hits < 4 || hits * 4 < n || g * 100 > of || of < 100 {
+        return None;
+    }
+    Some(chance(hits, n, g, of, tests)).filter(|x| *x < 1e-6)
 }
 /// Things (lines, documents) that are parted in two, each with its values per column.
 type Things<'a> = Vec<(bool, Vec<Vec<&'a Value>>)>;
-fn best<'a>(names: &[String], things: &Things<'a>) -> Option<(f64, usize, Tag, &'a Value)> {
+type Best<'a> = (f64, usize, Tag, &'a Value);
+fn best<'a>(names: &[String], things: &Things<'a>, part: bool) -> Option<Best<'a>> {
     let n = things.iter().filter(|t| t.0).count();
     let of = things.len() - n;
     if n < 2 {
         return None;
     }
-    let mut out: Option<(f64, usize, Tag, &'a Value)> = None;
+    let mut out: Option<Best> = None;
     for c in 0..names.len() {
         let mut all: HashMap<Tag, (usize, usize, &'a Value)> = HashMap::new();
-        let mut kinds: HashSet<Key> = HashSet::new();
+        let mut kinds: HashMap<Key, HashSet<&str>> = HashMap::new();
         for (bad, cells) in things {
             let mut tags: HashMap<Tag, &'a Value> = HashMap::new();
             for v in &cells[c] {
@@ -51,7 +65,11 @@ fn best<'a>(names: &[String], things: &Things<'a>) -> Option<(f64, usize, Tag, &
                 }
                 // a day or a page left out is no filter
                 if v.as_date().is_none() {
-                    kinds.insert(k);
+                    let spelt = kinds.entry(k).or_default();
+                    if let Value::Text(t) = v {
+                        spelt.insert(t);
+                        tags.insert(Tag::Spelt(t.to_string()), v);
+                    }
                     tags.insert(Tag::Is(k), v);
                 }
             }
@@ -65,10 +83,18 @@ fn best<'a>(names: &[String], things: &Things<'a>) -> Option<(f64, usize, Tag, &
             }
         }
         for (t, (hits, g, v)) in all {
-            if matches!(t, Tag::Is(_)) && kinds.len() > 60 {
+            if matches!(t, Tag::Spelt(_)) && kinds.get(&key(v)).is_none_or(|s| s.len() < 2) {
                 continue;
             }
-            if let Some(p) = telling(hits, n, g, of, names.len() * 3) {
+            // the more values a column has, the easier one of them is found by chance
+            let many = match t {
+                Tag::Is(_) | Tag::Spelt(_) => kinds.len() / 20,
+                _ => 0,
+            };
+            let tests = names.len() * (3 + many);
+            let few = part && kinds.len() <= 60;
+            let p = telling(hits, n, g, of, tests);
+            if let Some(p) = p.or_else(|| partly(hits, n, g, of, tests).filter(|_| few)) {
                 // a value says more than "0 or less" or "filled"
                 let p = if matches!(t, Tag::Is(_)) { p * 0.5 } else { p };
                 let first = out
@@ -82,9 +108,21 @@ fn best<'a>(names: &[String], things: &Things<'a>) -> Option<(f64, usize, Tag, &
     }
     out
 }
+/// One value of a column with very many: a client, but a page or a parcel just as well.
+fn wide(things: &Things, c: usize, t: &Tag) -> bool {
+    let all: HashSet<Key> = things
+        .iter()
+        .flat_map(|t| t.1[c].iter().map(|v| key(v)))
+        .collect();
+    matches!(t, Tag::Is(_)) && all.len() > 60
+}
 fn say(name: &str, t: &Tag, v: &Value, m: &mut Mask) -> String {
     match t {
         Tag::Is(_) => format!("{name} = \"{}\"", m.value(v, false)),
+        Tag::Spelt(t) => format!(
+            "{name} = \"{}\" in this very spelling (the others are written in another way: capitals or spaces)",
+            m.value(&Value::text(t), false)
+        ),
         Tag::Empty => format!("{name} empty"),
         Tag::Filled => format!("{name} filled"),
         Tag::NotAbove0 => format!("{name} 0 or less"),
@@ -107,112 +145,351 @@ pub fn lines_tied(reg: &find::reg::Reg, bad: &[usize], all: &[usize], own: usize
             )
         })
         .collect();
-    best(&names, &things).is_some()
+    best(&names, &things, false).is_some()
 }
 
-/// The answer of the SELECT, and how to ask the database for more about its rows.
-pub struct Rows<'a> {
-    pub names: &'a [String],
-    pub rows: &'a [Vec<Value>],
-    /// Result columns that tell rows apart.
-    pub keys: Vec<usize>,
+/// Things to be told apart, each by the values of its key: rows of the SELECT, lines of the workbook.
+pub struct Items<'a> {
+    pub bad: Vec<bool>,
+    /// What is known of each without asking.
+    pub names: Vec<String>,
+    pub cells: Vec<Vec<&'a Value>>,
+    /// Per key column.
+    pub keys: Vec<Vec<&'a Value>>,
+    pub day: Vec<Option<NaiveDate>>,
     pub from: NaiveDate,
     pub to: NaiveDate,
 }
-/// What `extra` have and `good` lack: a result column, or a column of the table the key comes from.
-pub fn tie(
-    s: &mut dyn source::Source,
-    values: Option<&Values>,
-    r: &Rows,
-    extra: &[usize],
-    good: &[usize],
-    m: &mut Mask,
-) -> Option<String> {
-    if extra.len() < 2 {
-        return None;
+impl<'a> Items<'a> {
+    /// `cells` of the bad ones and of the others, fewer when there are very many.
+    pub fn few(bad: &[usize], good: &[usize]) -> Vec<(bool, usize)> {
+        let step = |v: &[usize], most: usize| -> Vec<usize> {
+            let k = v.len().div_ceil(most).max(1);
+            v.iter().copied().step_by(k).collect()
+        };
+        let b = step(bad, 100).into_iter().map(|x| (true, x));
+        b.chain(step(good, 300).into_iter().map(|x| (false, x)))
+            .collect()
     }
-    let step = |v: &[usize], most: usize| -> Vec<usize> {
-        let k = v.len().div_ceil(most).max(1);
-        v.iter().copied().step_by(k).collect()
-    };
-    let (extra, good) = (step(extra, 100), step(good, 300));
-    let parts: Vec<(bool, usize)> = extra
-        .iter()
-        .map(|x| (true, *x))
-        .chain(good.iter().map(|x| (false, *x)))
-        .collect();
-    let things: Things = parts
-        .iter()
-        .map(|(b, x)| (*b, r.rows[*x].iter().map(|v| vec![v]).collect()))
-        .collect();
-    let mut found = best(r.names, &things).map(|(p, c, t, v)| (p, say(&r.names[c], &t, v, m)));
-    let Some(values) = values else {
-        return found.map(|f| f.1);
-    };
-    for k in &r.keys {
-        let mut who: HashMap<Key, Option<bool>> = HashMap::new();
-        let mut lits: Vec<String> = vec![];
-        for (bad, x) in &parts {
-            let v = &r.rows[*x][*k];
-            if key(v) == BLANK || v.as_date().is_some() {
-                continue;
-            }
-            let new = !who.contains_key(&key(v));
-            let e = who.entry(key(v)).or_insert(Some(*bad));
-            // the same number on a good row and on an extra one tells nothing
-            if *e != Some(*bad) {
-                *e = None;
-            }
-            if new {
-                lits.push(match v {
-                    Value::Int(i) => i.to_string(),
-                    Value::Num(x) => x.to_string(),
-                    v => format!("'{}'", show(v).replace('\'', "''")),
-                });
-            }
+    /// Only these, here and in the tables beside.
+    pub fn keep(&mut self, which: &[bool], sides: &mut [Side]) {
+        fn some<T>(v: &mut Vec<T>, which: &[bool]) {
+            let mut i = 0;
+            v.retain(|_| {
+                i += 1;
+                which[i - 1]
+            });
         }
-        let want: Vec<Key> = who.keys().copied().collect();
-        if want.is_empty() {
+        some(&mut self.bad, which);
+        some(&mut self.cells, which);
+        some(&mut self.keys, which);
+        some(&mut self.day, which);
+        sides.iter_mut().for_each(|s| some(&mut s.rows, which));
+    }
+}
+/// Rows of one table that belong to the items: of the table the key is from, or of one that table points to.
+pub struct Side {
+    pub name: String,
+    pub columns: Vec<String>,
+    /// Per item.
+    pub rows: Vec<Vec<Vec<Value>>>,
+}
+/// Most tables looked at beyond those the key is from.
+const FAR: usize = 8;
+
+/// The values as a statement writes them, each once.
+fn written<'a>(v: impl Iterator<Item = &'a Value>) -> (Vec<Key>, Vec<String>) {
+    let mut had: HashSet<Key> = HashSet::new();
+    let (mut keys, mut lits) = (vec![], vec![]);
+    for v in v {
+        let k = key(v);
+        if k == BLANK || v.as_date().is_some() || !had.insert(k) {
+            continue;
+        }
+        keys.push(k);
+        lits.push(match v {
+            Value::Int(i) => i.to_string(),
+            Value::Num(x) => x.to_string(),
+            v => format!("'{}'", show(v).replace('\'', "''")),
+        });
+    }
+    (keys, lits)
+}
+/// The tables the key comes from and the tables those point to.
+pub fn sides(s: &mut dyn source::Source, values: Option<&Values>, r: &Items) -> Vec<Side> {
+    let mut out: Vec<Side> = vec![];
+    let Some(values) = values else { return out };
+    for k in 0..r.keys.first().map_or(0, |k| k.len()) {
+        let (want, lits) = written(r.keys.iter().map(|x| x[k]));
+        if want.len() < 2 {
             continue;
         }
         let mut tables: Vec<(&str, &str)> = vec![];
         for (c, n, _) in values.find(&want) {
-            if n * 10 >= want.len() * 9 && !tables.iter().any(|t| t.0 == c.table) {
+            if n * 10 >= want.len() * 9 {
                 tables.push((&c.table, &c.column));
             }
         }
-        for (table, column) in tables.into_iter().take(3) {
-            let Some((names, rows, at)) = fetch(s, r, table, column, &lits) else {
-                continue;
-            };
-            let mut one: HashMap<Key, Vec<Vec<&Value>>> = HashMap::new();
-            for row in &rows {
-                let e = one
-                    .entry(key(&row[at]))
-                    .or_insert_with(|| vec![vec![]; names.len()]);
-                row.iter().enumerate().for_each(|(i, v)| e[i].push(v));
-            }
-            let things: Things = one
-                .into_iter()
-                .filter_map(|(k, v)| Some(((*who.get(&k)?)?, v)))
+        for (table, column) in tables.into_iter().take(4) {
+            let of: Vec<Vec<&Value>> = r.keys.iter().map(|x| vec![x[k]]).collect();
+            out.extend(fetch(s, r, table, column, &lits, &of));
+        }
+    }
+    let near = out.len();
+    let mut asked = 0;
+    for i in 0..near {
+        for c in 0..out[i].columns.len() {
+            let of: Vec<Vec<&Value>> = out[i]
+                .rows
+                .iter()
+                .map(|v| v.iter().map(|x| &x[c]).collect())
                 .collect();
-            if let Some((p, c, t, v)) = best(&names, &things) {
-                if found.as_ref().is_none_or(|f| p < f.0) {
-                    found = Some((p, say(&format!("{table}.{}", names[c]), &t, v, m)));
-                }
+            let (want, lits) = written(of.iter().flatten().copied());
+            if want.len() < 2 || asked >= FAR {
+                continue;
+            }
+            // a table where this value stands once, and whose name or column says the same
+            let own = crate::bare(&out[i].columns[c]);
+            let hit = values.find(&want).into_iter().find(|(u, n, _)| {
+                let (t, w) = (crate::bare(&u.table), crate::bare(&u.column));
+                n * 10 >= want.len() * 9
+                    && u.keys.len() as u64 == u.rows as u64
+                    && !out.iter().any(|o| o.name == u.table)
+                    && (own == w
+                        || w.len() > 2 && own.contains(&w)
+                        || own.contains(&t)
+                        || t.contains(&own))
+            });
+            let Some((u, ..)) = hit else { continue };
+            asked += 1;
+            let new = fetch(s, r, &u.table, &u.column, &lits, &of);
+            out.extend(new);
+        }
+    }
+    out
+}
+/// What sets them apart, and how many of the bad ones have it.
+pub struct Tied {
+    pub text: String,
+    pub hits: usize,
+    pub of: usize,
+    /// Which of the items.
+    pub which: Vec<usize>,
+}
+impl Tied {
+    /// "all extra rows", or how many of them.
+    pub fn who(&self, what: &str) -> String {
+        match self.hits * 10 >= self.of * 9 {
+            true => format!("all {what}"),
+            false => format!("{} of {} {what}", self.hits, self.of),
+        }
+    }
+}
+/// Has the thing with these cells the tag?
+fn holds(t: &Tag, cells: &[&Value]) -> bool {
+    cells.iter().any(|v| match t {
+        Tag::Is(k) => key(v) == *k,
+        Tag::Spelt(s) => matches!(v, Value::Text(x) if **x == **s),
+        Tag::Empty => key(v) == BLANK,
+        Tag::Filled => key(v) != BLANK,
+        Tag::NotAbove0 => number(v).is_some_and(|x| x <= 0.0),
+    })
+}
+/// What the bad ones have and the others lack: a value of a result column, or of a table their key leads to.
+/// `part`: of a good part of the bad ones is enough when none of the others has it.
+pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> {
+    let n = r.bad.iter().filter(|b| **b).count();
+    if n < 2 {
+        return None;
+    }
+    let days: HashSet<NaiveDate> = (0..r.bad.len())
+        .filter(|i| r.bad[*i])
+        .filter_map(|i| r.day[i])
+        .collect();
+    let mut found: Option<(f64, Tied)> = None;
+    let mut look = |table: &str, names: &[String], things: &Things, item: &[usize]| {
+        if let Some((p, c, t, v)) = best(names, things, part) {
+            let of = things.iter().filter(|x| x.0).count();
+            let on = (0..things.len()).filter(|i| things[*i].0 && holds(&t, &things[*i].1[c]));
+            let which: Vec<usize> = on.map(|i| item[i]).collect();
+            let hits = which.len();
+            let on: HashSet<_> = which.iter().map(|i| r.day[*i]).collect();
+            if hits * 10 < of * 9 && on.len() < 3 {
+                return;
+            }
+            // forgotten lines of one or two days share many a number
+            if wide(things, c, &t) && days.len() < 3 {
+                return;
+            }
+            if found.as_ref().is_none_or(|f| p < f.0) {
+                let text = say(&format!("{table}{}", names[c]), &t, v, m);
+                found = Some((
+                    p,
+                    Tied {
+                        text,
+                        hits,
+                        of,
+                        which,
+                    },
+                ));
+            }
+        }
+    };
+    let own: Things = (r.bad.iter().zip(&r.cells))
+        .map(|(b, c)| (*b, c.iter().map(|v| vec![*v]).collect()))
+        .collect();
+    look("", &r.names, &own, &(0..r.bad.len()).collect::<Vec<_>>());
+    // the same key among both tells nothing
+    let mut who: HashMap<Vec<Key>, Option<bool>> = HashMap::new();
+    let k = |i: usize| r.keys[i].iter().map(|v| key(v)).collect::<Vec<_>>();
+    for (i, b) in r.bad.iter().enumerate() {
+        let e = who.entry(k(i)).or_insert(Some(*b));
+        if *e != Some(*b) {
+            *e = None;
+        }
+    }
+    for side in sides {
+        let mut had = HashSet::new();
+        let mut item = vec![];
+        let things: Things = (0..r.bad.len())
+            .filter(|i| !side.rows[*i].is_empty() && had.insert(k(*i)))
+            .filter_map(|i| {
+                let cells = (0..side.columns.len())
+                    .map(|c| side.rows[i].iter().map(|x| &x[c]).collect())
+                    .collect();
+                let bad = (*who.get(&k(i))?)?;
+                item.push(i);
+                Some((bad, cells))
+            })
+            .collect();
+        look(&format!("{}.", side.name), &side.columns, &things, &item);
+    }
+    // a day of the week: over days, not over lines, for a day may have been forgotten whole
+    if found.is_none() {
+        let share = |w: chrono::Weekday, bad: bool| {
+            let d: HashSet<NaiveDate> = (0..r.bad.len())
+                .filter(|i| r.bad[*i] == bad)
+                .filter_map(|i| r.day[i])
+                .collect();
+            let n = d.iter().filter(|d| d.weekday() == w).count();
+            n as f64 / d.len().max(1) as f64
+        };
+        let w = days.iter().next().map(|d| d.weekday());
+        if let Some(w) = w.filter(|w| days.len() >= 4 && share(*w, true) == 1.0) {
+            if share(w, false) <= 0.3 {
+                let text = format!("a report date that is a {}", hint::weekday(w));
+                found = Some((
+                    0.0,
+                    Tied {
+                        text,
+                        hits: n,
+                        of: n,
+                        which: vec![],
+                    },
+                ));
             }
         }
     }
     found.map(|f| f.1)
 }
-type Fetched = (Vec<String>, Vec<Vec<Value>>, usize);
+/// Nearly all of the bad ones are the second line, or a later one, of the same X: the name of X.
+/// `groups`: per column, the value of each thing in its order.
+pub fn seconds(names: &[String], groups: &[Vec<Key>], bad: &[bool]) -> Option<usize> {
+    let n = bad.iter().filter(|b| **b).count();
+    if n < 3 {
+        return None;
+    }
+    let mut out: Option<(f64, usize)> = None;
+    for (c, g) in groups.iter().enumerate() {
+        let mut had: HashSet<Key> = HashSet::new();
+        let (mut hits, mut others) = (0, 0);
+        for (k, b) in g.iter().zip(bad) {
+            if *k != BLANK && !had.insert(*k) {
+                if *b {
+                    hits += 1
+                } else {
+                    others += 1
+                }
+            }
+        }
+        if let Some(p) = telling(hits, n, others, bad.len() - n, names.len()) {
+            if out.is_none_or(|o| p < o.0) {
+                out = Some((p, c));
+            }
+        }
+    }
+    out.map(|o| o.1)
+}
+/// The hour of a time of day or of a date with one: minutes since midnight.
+fn minutes(v: &Value) -> Option<i64> {
+    let of = |t: chrono::NaiveTime| (t.num_seconds_from_midnight() / 60) as i64;
+    match v {
+        Value::DateTime(t) => Some(of(t.time())),
+        Value::Text(t) => {
+            let t = t.trim();
+            let t = t.rsplit_once([' ', 'T']).map_or(t, |x| x.1);
+            ["%H:%M", "%H:%M:%S", "%H:%M:%S%.f"]
+                .iter()
+                .find_map(|f| chrono::NaiveTime::parse_from_str(t, f).ok())
+                .map(of)
+        }
+        _ => None,
+    }
+}
+/// The bad ones are those from some hour on (`true`), or those before it: column, that, the hour.
+pub fn cut_off(r: &Items, sides: &[Side]) -> Option<(String, bool, String)> {
+    let mut out: Option<(usize, String, bool, i64)> = None;
+    let mut look = |name: String, t: Vec<(bool, i64)>| {
+        let n = t.iter().filter(|x| x.0).count();
+        let of = t.len() - n;
+        if n < 3 || of < 10 {
+            return;
+        }
+        let mut hours: Vec<i64> = t.iter().map(|x| x.1).collect();
+        hours.sort_unstable();
+        hours.dedup();
+        for h in &hours[1..] {
+            for on in [true, false] {
+                let hits = t.iter().filter(|x| x.0 && (x.1 >= *h) == on).count();
+                let wrong = t.iter().filter(|x| !x.0 && (x.1 >= *h) == on).count();
+                if hits * 10 >= n * 9
+                    && wrong * 20 <= of
+                    && wrong * 5 <= n
+                    && out.as_ref().is_none_or(|o| n - hits + wrong < o.0)
+                {
+                    // the round hour between the two sides
+                    let below = hours.iter().rev().find(|x| *x < h).copied().unwrap_or(0);
+                    let round = [60, 30, 15, 5].iter().find_map(|k| {
+                        let x = h - h % k;
+                        (x > below).then_some(x)
+                    });
+                    out = Some((n - hits + wrong, name.clone(), on, round.unwrap_or(*h)));
+                }
+            }
+        }
+    };
+    for (c, name) in r.names.iter().enumerate() {
+        let t = (r.bad.iter().zip(&r.cells)).filter_map(|(b, v)| Some((*b, minutes(v[c])?)));
+        look(name.clone(), t.collect());
+    }
+    for s in sides {
+        for (c, name) in s.columns.iter().enumerate() {
+            let t = r.bad.iter().zip(&s.rows);
+            let t = t.filter_map(|(b, v)| Some((*b, minutes(&v.first()?[c])?)));
+            look(format!("{}.{name}", s.name), t.collect());
+        }
+    }
+    out.map(|(_, name, on, h)| (name, on, format!("{:02}:{:02}", h / 60, h % 60)))
+}
+/// The rows of a table whose `column` holds a value of each item.
 fn fetch(
     s: &mut dyn source::Source,
-    r: &Rows,
+    r: &Items,
     table: &str,
     column: &str,
     lits: &[String],
-) -> Option<Fetched> {
+    of: &[Vec<&Value>],
+) -> Option<Side> {
     let d = s.dialect();
     let whole = hint::table(d, table);
     let text = lits.iter().any(|l| l.starts_with('\''));
@@ -226,11 +503,40 @@ fn fetch(
         seconds: 15,
         lock_seconds: 5,
     };
-    let q = format!("SELECT * FROM {whole} WHERE {c} IN ({})", lits.join(", "));
-    let t = s.select(&q, r.from, r.to).ok()?.table;
+    let mut ask = |c: &str| {
+        let q = format!("SELECT * FROM {whole} WHERE {c} IN ({})", lits.join(", "));
+        s.select(&q, r.from, r.to).ok().map(|r| r.table)
+    };
+    let mut t = ask(&c)?;
+    // 4711 in the workbook, 0004711 in the database
+    let digits = |l: &String| l.trim_matches('\'').bytes().all(|b| b.is_ascii_digit());
+    if t.rows == 0 && lits.iter().all(digits) {
+        t = ask(&match d {
+            source::Dialect::SqlServer => format!("TRY_CAST({c} AS DECIMAL(38, 0))"),
+            source::Dialect::MySql => format!("TRIM(LEADING '0' FROM {c})"),
+            _ => format!("LTRIM({c}, '0')"),
+        })?;
+    }
     let at = t.columns.iter().position(|x| x.name == column)?;
-    let rows = (0..t.rows)
-        .map(|i| t.columns.iter().map(|c| c.cells[i].clone()).collect())
+    let mut by: HashMap<Key, Vec<usize>> = HashMap::new();
+    for i in 0..t.rows {
+        by.entry(key(&t.columns[at].cells[i])).or_default().push(i);
+    }
+    let rows = of
+        .iter()
+        .map(|v| {
+            let mut had = HashSet::new();
+            v.iter()
+                .map(|v| key(v))
+                .filter(|k| had.insert(*k))
+                .flat_map(|k| by.get(&k).into_iter().flatten())
+                .map(|i| t.columns.iter().map(|c| c.cells[*i].clone()).collect())
+                .collect()
+        })
         .collect();
-    Some((t.columns.iter().map(|c| c.name.clone()).collect(), rows, at))
+    Some(Side {
+        name: table.to_string(),
+        columns: t.columns.iter().map(|c| c.name.clone()).collect(),
+        rows,
+    })
 }

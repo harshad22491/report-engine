@@ -27,6 +27,8 @@ pub struct Look {
     pub step: bool,
     /// Four or more lines in a row on the kept dates.
     pub run: bool,
+    /// Whole numbers a little off, up and down, here and there: people counted wrong.
+    pub count: bool,
 }
 
 /// What a miss has in common with others if a rule made it; true for a power of ten.
@@ -137,6 +139,38 @@ fn slip(f: &Fld, y: &Value, x: &Value, beside: &[&Value], known: bool, share: f6
         && !q.contains(&p)
 }
 
+fn lines_of(v: &[&Seen]) -> Vec<usize> {
+    v.iter().map(|s| s.line).collect()
+}
+/// A count kept by hand that is seldom wrong, now a little less and now a little more, early and late.
+fn miscounts(f: &Fld, seen: &[&Seen]) -> bool {
+    let whole = |v: &Value| number(v).filter(|x| x.fract() == 0.0);
+    let odd = |s: &&Seen| whole(s.made).is_none() && !s.made.is_blank();
+    if f.is != Is::Number || f.dec > 0 || seen.iter().any(odd) {
+        return false;
+    }
+    let misses: Vec<&&Seen> = seen.iter().filter(|s| !s.ok).collect();
+    let off: Vec<(f64, f64)> = misses
+        .iter()
+        .filter_map(|s| Some((whole(s.book)?, whole(s.made)?)))
+        .collect();
+    let up = off.iter().filter(|x| x.0 > x.1).count();
+    let mut size: Vec<f64> = off
+        .iter()
+        .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+        .collect();
+    size.sort_by(f64::total_cmp);
+    let mid = seen.len() / 2;
+    let early = seen[..mid].iter().filter(|s| !s.ok).count();
+    let late = misses.len() - early;
+    misses.len() * 10 <= seen.len()
+        && off.len() >= 4
+        && off.len() * 10 >= misses.len() * 8
+        && up.min(off.len() - up) >= 1 + off.len() / 8
+        && size[size.len() / 2] <= 0.25
+        && early.min(late) * 5 >= misses.len()
+}
+
 /// `seen` in any order; it is looked at in the order of the workbook. `tied`: do these lines share something the others do not?
 pub fn look(f: &Fld, seen: &[Seen], tied: &dyn Fn(&[usize]) -> bool) -> Look {
     let mut seen: Vec<&Seen> = seen.iter().collect();
@@ -153,6 +187,7 @@ pub fn look(f: &Fld, seen: &[Seen], tied: &dyn Fn(&[usize]) -> bool) -> Look {
         most = most.max(run);
     }
     out.run = most >= 4;
+    out.count = !out.step && most < 3 && miscounts(f, &seen) && !tied(&lines_of(&misses));
     if kept.is_empty() || most >= 2 {
         return out;
     }

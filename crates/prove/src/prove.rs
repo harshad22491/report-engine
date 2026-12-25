@@ -2,12 +2,15 @@
 //! Of the dates kept aside it says only how much is right.
 use crate::alarm;
 use crate::ask::{log, mask_of, problem, save_mask, short};
+use crate::cover::{Count, Cover};
 use crate::def::{load, same_name, Def, Verdict};
+use crate::habits::{habit, on, At};
+use crate::hint;
 use crate::join::{apart, together};
 use crate::look::{look, zeros, Look, Seen};
 use crate::mask::{amounts, Mask};
-use crate::span::span;
-use crate::ties::{lines_tied, tie, Rows};
+use crate::span::span_of;
+use crate::ties::{cut_off, lines_tied, seconds, sides, tie, Items};
 use crate::values::Values;
 use crate::work::{aside, Report, Work};
 use crate::{text, Args, Res};
@@ -229,6 +232,8 @@ struct Made {
     rows: Vec<Vec<Value>>,
     seconds: f64,
 }
+/// Longest a SELECT may take; for a longer period than a month, longest per month.
+pub const SECONDS: u32 = 60;
 fn run(
     s: &mut dyn source::Source,
     sql: &str,
@@ -237,7 +242,7 @@ fn run(
 ) -> Result<Made, source::Error> {
     *s.limits() = source::Limits {
         rows: 1_000_000,
-        seconds: 60,
+        seconds: SECONDS,
         ..source::Limits::default()
     };
     let r = match s.select(sql, from, to) {
@@ -245,6 +250,7 @@ fn run(
         // too much for one go: month by month
         Err(source::Error::Timeout(t)) if (to - from).num_days() > 31 => {
             let mut all: Option<Made> = None;
+            let began = std::time::Instant::now();
             let mut a = from;
             while a <= to {
                 let next = a
@@ -254,6 +260,9 @@ fn run(
                     return Err(source::Error::Timeout(t));
                 };
                 let z = (next - Days::new(1)).min(to);
+                if began.elapsed().as_secs() > 90 {
+                    return Err(source::Error::Timeout(t));
+                }
                 let part = run(s, sql, a, z)?;
                 match &mut all {
                     Some(m) => {
@@ -306,10 +315,12 @@ pub fn check(
     examples: usize,
     values: &dyn Fn() -> Option<Values>,
 ) -> Res<Proof> {
+    let values = Index(std::cell::OnceCell::new(), values);
     let mut reg = Reg::new(raw);
     let kept = aside(&mut reg, r);
     let n = reg.n();
-    let field = |h: &str| same_name(h, reg.f.iter().map(|f| f.heading.as_str()));
+    let heads: Vec<String> = reg.f.iter().map(|f| f.heading.clone()).collect();
+    let field = |h: &str| same_name(h, heads.iter().map(|h| h.as_str()));
     if let Some((h, ..)) = d.columns.iter().find(|c| field(&c.0).is_none()) {
         return Err(format!(
             "the workbook has no heading \"{h}\"; it has: {}",
@@ -320,6 +331,22 @@ pub fn check(
                 .join(" | ")
         ));
     }
+    // the report date is the one the definition names; the lines kept aside stay the same
+    let (mut day, mut cut) = (r.day.clone(), r.cut);
+    let named = d.day.as_deref().and_then(field);
+    if let Some(i) = named.filter(|i| reg.f[*i].is == Is::Date && Some(*i) != reg.day) {
+        reg.set_day(Some(i));
+        day = Some(heads[i].clone());
+        cut = r.cut.and_then(|_| new_cut(&reg.d, &kept));
+    }
+    // written once for several lines
+    if let Some(i) = reg.day {
+        for l in 1..n {
+            if reg.d[l].is_none() && reg.f[i].y[l].is_blank() && reg.sheet(l) == reg.sheet(l - 1) {
+                reg.d[l] = reg.d[l - 1];
+            }
+        }
+    }
     let mut verdicts: Vec<Option<Verdict>> = vec![None; reg.f.len()];
     for (h, v, _) in &d.columns {
         verdicts[field(h).unwrap()] = Some(v.clone());
@@ -329,7 +356,7 @@ pub fn check(
     // the dates the workbook covers, whatever single dates were mistyped
     let far = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
     let (mut from, mut to) = (far(1990, 1, 1), far(2099, 12, 31));
-    let dates = span(&reg.d);
+    let dates = span_of(&reg);
     let odd = |l: usize| dates.as_ref().is_some_and(|s| s.odd[l]);
     let mut days: Vec<NaiveDate> = (0..n)
         .filter(|l| !odd(*l))
@@ -380,12 +407,12 @@ pub fn check(
     }
 
     // the report date of each row made
-    let day_name = d.day.clone().or_else(|| r.day.clone());
+    let day_name = d.day.clone().or_else(|| day.clone());
     let day_col = day_name
         .as_deref()
         .and_then(col_of)
         .or_else(|| col_of("report date"));
-    if selects && r.day.is_some() && day_col.is_none() {
+    if selects && day.is_some() && day_col.is_none() {
         return Err(format!(
             "the SELECT must give the report date, in a column named \"{}\"",
             day_name.unwrap_or_default()
@@ -399,7 +426,7 @@ pub fn check(
             Some(if monthly { d.with_day(1)? } else { d })
         })
         .collect();
-    if selects && r.day.is_some() && made_day.iter().any(|d| d.is_none()) {
+    if selects && day.is_some() && made_day.iter().any(|d| d.is_none()) {
         return Err("the report date is empty or no date on some rows of the SELECT".into());
     }
     let outside = made_day
@@ -440,7 +467,7 @@ pub fn check(
         line_of.insert(*x, *l);
     });
     let paired: HashSet<usize> = pairs.iter().map(|p| p.0).collect();
-    let late = |x: usize| match r.cut {
+    let late = |x: usize| match cut {
         Some(c) => made_day[x].is_none_or(|d| d >= c),
         None => true,
     };
@@ -459,7 +486,28 @@ pub fn check(
         .filter(|x| !line_of.contains_key(x))
         .collect();
     // rows the workbook lacks count only on dates it covers
-    let cover = Cover::new(&days, &made_day, &pairs, monthly, r.cut);
+    let mut counts: BTreeMap<NaiveDate, Count> = BTreeMap::new();
+    for d in made_day.iter().flatten() {
+        counts.entry(*d).or_default().made += 1;
+    }
+    let mut row_day: HashMap<usize, Option<NaiveDate>> = HashMap::new();
+    for (l, x) in &pairs {
+        row_day.insert(*l, made_day[*x]);
+        if let Some(d) = made_day[*x] {
+            counts.entry(d).or_default().both += 1;
+        }
+    }
+    for l in (0..n).filter(|l| !odd(*l)) {
+        let Some(d) = reg.d[l] else { continue };
+        let c = counts.entry(d).or_default();
+        c.said += 1;
+        c.sure += match row_day.get(&l) {
+            Some(x) => *x == Some(d),
+            // its row was not found: the lines around it speak for its date, or they do not
+            None => true,
+        } as usize;
+    }
+    let cover = Cover::new(&counts, monthly, cut);
     let (beyond_book, forgotten): (Vec<usize>, Vec<usize>) = extra
         .iter()
         .partition(|x| made_day[**x].is_some_and(|d| cover.skips(d)));
@@ -468,35 +516,81 @@ pub fn check(
     rows.open_extra = forgotten.len() - rows.kept_extra;
     let mut tied = None;
     if selects && !d.rows_by_people && forgotten.len() > 1 {
-        let v = values();
-        let ask = Rows {
-            names: &made.names,
-            rows: &made.rows,
-            keys: keys.iter().map(|k| at[*k].unwrap()).collect(),
-            from,
-            to,
-        };
         let part = |v: &[usize], kept: bool| -> Vec<usize> {
             v.iter().copied().filter(|x| late(*x) == kept).collect()
         };
         let good: Vec<usize> = pairs.iter().map(|p| p.1).collect();
+        // the first row of a paper is in the workbook, the second is not
+        let twin = |bad: &[usize], good: &[usize]| -> Option<String> {
+            let all: Vec<usize> = good.iter().chain(bad).copied().collect();
+            let is: Vec<bool> = (0..all.len()).map(|i| i >= good.len()).collect();
+            let g: Vec<Vec<Key>> = (0..made.names.len())
+                .map(|c| all.iter().map(|x| key(&made.rows[*x][c])).collect())
+                .collect();
+            seconds(&made.names, &g, &is).map(|c| made.names[c].clone())
+        };
         // first what may be told: the open dates by themselves
-        tied = tie(
-            s,
-            v.as_ref(),
-            &ask,
-            &part(&forgotten, false),
-            &part(&good, false),
-            m,
-        )
-        .map(|t| format!("all extra rows have {t}: a filter is missing"));
-        if tied.is_none() && rows.kept_extra > 1 {
-            tied = tie(s, v.as_ref(), &ask, &forgotten, &good, m).map(|_| {
-                "the extra rows on the dates kept aside have something in common: a filter is missing"
-                    .to_string()
+        let (e, g) = (part(&forgotten, false), part(&good, false));
+        let items = of_rows(&made, &made_day, &at, &keys, &e, &g, (from, to));
+        tied = match twin(&e, &g) {
+            Some(h) => Some(format!("nearly all extra rows are a second row of the same {h}, which the workbook has once: a join that doubles, or only the first counts")),
+            None if e.len() > 1 => {
+                let more = sides(s, values.get(), &items);
+                tie(&items, &more, true, m)
+                    .map(|t| format!("{} have {}: a filter is missing", t.who("extra rows"), t.text))
+            }
+            None => None,
+        };
+        if tied.is_none() && rows.kept_extra > 0 && forgotten.len() > 1 {
+            let items = of_rows(&made, &made_day, &at, &keys, &forgotten, &good, (from, to));
+            let more = sides(s, values.get(), &items);
+            let all = tie(&items, &more, true, m);
+            if twin(&forgotten, &good).is_some() || all.is_some() {
+                // what the extra rows of the open dates show by themselves may be named
+                let which = Items::few(&forgotten, &good);
+                let seen =
+                    all.filter(|t| t.which.iter().filter(|i| !late(which[**i].1)).count() > 1);
+                tied = Some(match seen {
+                    Some(t) => format!("some extra rows have {}, and hardly a line that was found has it: a filter is missing", t.text),
+                    None => "the extra rows, with those on the dates kept aside, have something in common: a filter is missing".into(),
+                });
+            }
+        }
+    }
+    // lines the database has and the SELECT leaves out, by a filter too many
+    let k = |l: usize| keys.iter().map(|k| reg.f[*k].keys[l]).collect::<Vec<_>>();
+    let have: HashSet<Vec<Key>> = pairs.iter().map(|p| k(p.0)).collect();
+    let once: Vec<usize> = lines
+        .iter()
+        .copied()
+        .filter(|l| !paired.contains(l) && !have.contains(&k(*l)))
+        .collect();
+    let mut lost = None;
+    if selects && !d.rows_by_people && once.len() > 2 {
+        for whole in [false, true] {
+            let part = |v: &mut dyn Iterator<Item = usize>| -> Vec<usize> {
+                v.filter(|l| whole || !kept[*l]).collect()
+            };
+            let bad = part(&mut once.iter().copied());
+            if lost.is_some() || bad.len() < 3 {
+                continue;
+            }
+            let good = part(&mut pairs.iter().map(|p| p.0));
+            let mut items = of_lines(&reg, &keys, &bad, &good, (from, to));
+            let mut more = sides(s, values.get(), &items);
+            // what the database does not have is no fault of the SELECT
+            let there: Vec<bool> = (0..items.bad.len())
+                .map(|i| !items.bad[i] || more.iter().any(|m| !m.rows[i].is_empty()))
+                .collect();
+            items.keep(&there, &mut more);
+            lost = tie(&items, &more, false, m).map(|t| match whole {
+                false => format!("the database has lines that the SELECT leaves out, and they have {}: a filter too many", t.text),
+                true => "the lines the SELECT leaves out, with those on the dates kept aside, have something in common: a filter too many".to_string(),
             });
         }
     }
+    // a few of them may be papers cancelled after they were written down: told, not refused
+    let small = lost.take_if(|_| once.len() * 20 < lines.len());
     let share = |part: usize, of: usize| part as f64 / of.max(1) as f64;
     let (all, found) = (
         rows.open.all + rows.kept.all,
@@ -505,11 +599,11 @@ pub fn check(
     // much is known when there are many lines: then a few more may be amiss on the few dates kept aside
     let missing_ok =
         rows.kept.holds(0.95) || all >= 100 && share(found, all) >= 0.95 && rows.kept.rate() >= 0.9;
-    let (e, k) = (rows.kept_extra, rows.kept.all);
+    let (e, held) = (rows.kept_extra, rows.kept.all);
     let extra_ok = d.rows_by_people
-        || share(e, k) <= 0.05
-        || k >= 8 && e <= 1
-        || all >= 100 && share(forgotten.len(), all) <= 0.05 && share(e, k) <= 0.1;
+        || share(e, held) <= 0.05
+        || held >= 8 && e <= 1
+        || all >= 100 && share(forgotten.len(), all) <= 0.05 && share(e, held) <= 0.1;
     let open_ok = d.rows_by_people || share(rows.open_extra, rows.open.all) <= 0.1;
     rows.ok = selects
         && missing_ok
@@ -517,10 +611,11 @@ pub fn check(
         && extra_ok
         && open_ok
         && tied.is_none()
+        && lost.is_none()
         && !cover.nothing_kept;
     rows.why = if !selects {
         "nothing comes from the database".into()
-    } else if let Some(t) = tied {
+    } else if let Some(t) = tied.or(lost) {
         t
     } else if !missing_ok {
         "lines are missing on the dates kept aside".into()
@@ -531,7 +626,7 @@ pub fn check(
     } else if !open_ok {
         "too many extra rows on the open dates".into()
     } else if cover.nothing_kept {
-        "the only date kept aside is partly filled, so nothing proves the rows".into()
+        "the workbook covers too few of the dates kept aside to prove the rows (see below)".into()
     } else {
         String::new()
     };
@@ -540,6 +635,9 @@ pub fn check(
     if selects && !days.is_empty() {
         let mut uniq = days.clone();
         uniq.dedup();
+        if uniq.iter().any(|d| !cover.skips(*d)) {
+            uniq.retain(|d| !cover.skips(*d));
+        }
         let mut bad = vec![];
         let mut nothing = 0;
         for q in [uniq.len() / 3, uniq.len() / 2, uniq.len() - 1] {
@@ -571,7 +669,7 @@ pub fn check(
                 "one day alone gives other rows than the same day within a longer period".into();
             let shown: Vec<String> = bad
                 .iter()
-                .filter(|d| r.cut.is_none_or(|c| **d < c))
+                .filter(|d| cut.is_none_or(|c| **d < c))
                 .map(|d| d.to_string())
                 .collect();
             alarms.push((
@@ -631,7 +729,48 @@ pub fn check(
         ));
     }
 
+    // what an empty cell means
+    let mut unfilled: Vec<HashSet<usize>> = vec![HashSet::new(); reg.f.len()];
+    let mut above: Vec<HashMap<usize, usize>> = vec![HashMap::new(); reg.f.len()];
+    let mut habits: Vec<String> = vec![];
+    let sheets = |v: &[String]| match v.len() {
+        1 => format!("on sheet {}", v[0]),
+        n => format!("on {n} sheets ({}, ...)", v[0]),
+    };
+    for i in &cols {
+        let seen: Vec<At> = pairs
+            .iter()
+            .map(|(l, x)| At {
+                line: *l,
+                made: &made.rows[*x][at[*i].unwrap()],
+            })
+            .collect();
+        let h = habit(&reg, *i, &seen, &|y, x| same(&reg.f[*i], y, x));
+        if !h.once.is_empty() {
+            habits.push(format!(
+                "{}: {} the workbook writes it once and leaves the lines below empty; empty counts as the value above. Let the SELECT give it on every line",
+                heads[*i],
+                sheets(&h.once)
+            ));
+        }
+        for (l, head, v) in h.above {
+            above[*i].insert(l, head);
+            reg.f[*i].keys[l] = key(&v);
+            reg.f[*i].y[l] = v;
+        }
+        if !h.empty.is_empty() {
+            habits.push(format!(
+                "{}: {} it is empty or not there; those lines are not compared, whatever the SELECT gives",
+                heads[*i],
+                sheets(&h.empty)
+            ));
+            let none = on(&reg, &h.empty, 0..n);
+            unfilled[*i] = none;
+        }
+    }
+
     // columns
+    let began = std::time::Instant::now();
     let mut columns = vec![];
     let mut notes: Vec<String> = vec![];
     let mut all_differences = String::from("heading\tat\tdate\tkey\tworkbook\tselect\n");
@@ -657,20 +796,26 @@ pub fn check(
             Verdict::Sql | Verdict::First => {
                 let x = at[i].unwrap();
                 // one cell that stands for many lines (a name beside 31 days) counts once
-                let cell = cells(&reg, i);
+                let cell = cells(&reg, i, &above[i]);
                 let mut had = HashSet::new();
                 let once: Vec<Pair> = pairs
                     .iter()
+                    .filter(|(l, _)| !unfilled[i].contains(l))
                     .filter(|(l, q)| had.insert((cell[*l], kept[*l], key(&made.rows[*q][x]))))
                     .copied()
                     .collect();
                 for (l, q) in &once {
                     count(&mut c, *l, same(f, &f.y[*l], &made.rows[*q][x]));
                 }
-                let right = pairs
+                let there: Vec<Pair> = pairs
+                    .iter()
+                    .filter(|p| !unfilled[i].contains(&p.0))
+                    .copied()
+                    .collect();
+                let right = there
                     .iter()
                     .filter(|(l, q)| same(f, &f.y[*l], &made.rows[*q][x]));
-                c.beyond = beyond(f, &pairs, &made, x, right.count() as f64);
+                c.beyond = beyond(f, &there, &made, x, right.count() as f64);
                 let seen: Vec<Seen> = once
                     .iter()
                     .map(|(l, q)| Seen {
@@ -690,6 +835,46 @@ pub fn check(
                 };
                 let how = look(f, &seen, &tied);
                 judge(&mut c, v == &Verdict::First, single, how);
+                let asked = d.ask.iter().find(|a| field(&a.0) == Some(i));
+                if c.say == Say::NotSure && how.count && !single && c.beyond >= 0.8 {
+                    let near = c.open.rate() >= 0.9 && c.kept.rate() >= 0.85;
+                    match asked.filter(|_| near && v == &Verdict::Sql) {
+                        Some(a) => {
+                            c.say = Say::Accepted;
+                            c.why =
+                                format!("the misses look like miscounts; ask the client: {}", a.1);
+                        }
+                        None => {
+                            c.why += "; they look like miscounts (small, up and down, scattered)";
+                            if near {
+                                c.why += ": if nothing else explains them, accept it and ask the client: { is = \"sql\", ask = \"the question\" }";
+                            }
+                        }
+                    }
+                }
+                if c.say == Say::NotSure
+                    && c.why.starts_with("nearly always the same")
+                    && c.open.right + c.kept.right == c.open.all + c.kept.all
+                {
+                    if let Some(k) = day_col.filter(|_| f.is == Is::Date) {
+                        // one month in the whole workbook: do the months beside it give their own?
+                        if month_moves(s, &d.sql, (from, to), k, x) {
+                            c.say = Say::Accepted;
+                            c.beyond = 1.0;
+                            c.why = "the month of the report date; the workbook has only one month, but the SELECT gives others for the months beside it".into();
+                        }
+                    }
+                }
+                if c.say == Say::NotSure {
+                    let all: Vec<(NaiveDate, bool)> = seen
+                        .iter()
+                        .zip(&once)
+                        .filter_map(|(s, p)| Some((reg.d[p.0]?, s.ok)))
+                        .collect();
+                    if let Some((a, z)) = spell(&all) {
+                        c.why += &format!("; wrong only from {a} to {z} and right again after it: a rule that changed and changed back?");
+                    }
+                }
                 let bad: Vec<Pair> = once
                     .iter()
                     .zip(&seen)
@@ -727,7 +912,95 @@ pub fn check(
                 }
                 let settled = v == &Verdict::Sql && c.say == Say::Accepted;
                 if !bad.is_empty() && (!settled || bad.len() >= 8) {
-                    let t = differences(&reg, i, &pairs, &bad, &made, x, &kept, &keys, m, examples);
+                    let mut t = differences(
+                        &reg, i, &there, &bad, &made, x, &kept, &keys, m, examples, settled,
+                    );
+                    let open: Vec<Pair> = there.iter().filter(|p| !kept[p.0]).copied().collect();
+                    let wrong: HashSet<Pair> = bad.iter().copied().collect();
+                    if f.is == Is::Date {
+                        let by = |k: i64| -> (Vec<usize>, Vec<usize>) {
+                            let step = |p: &&Pair| {
+                                let (y, v) = (f.y[p.0].as_date(), as_day(&made.rows[p.1][x]));
+                                y.zip(v).map(|(y, v)| (y - v).num_days())
+                            };
+                            let of = |k: i64| open.iter().filter(move |p| step(p) == Some(k));
+                            (of(k).map(|p| p.1).collect(), of(0).map(|p| p.1).collect())
+                        };
+                        for k in [1, -1] {
+                            let (b, g) = by(k);
+                            if b.len() < 3 || b.len() * 2 < bad.len() {
+                                continue;
+                            }
+                            let side = if k > 0 { "after" } else { "before" };
+                            let on: HashSet<_> = b
+                                .iter()
+                                .filter_map(|q| as_day(&made.rows[*q][x]))
+                                .map(|d| d.weekday())
+                                .collect();
+                            let same_day = |w| {
+                                let of = |q: &&usize| {
+                                    as_day(&made.rows[**q][x]).is_some_and(|d| d.weekday() == w)
+                                };
+                                g.iter().filter(of).count() * 10 <= g.len()
+                            };
+                            if on.len() == 1 && same_day(*on.iter().next().unwrap()) {
+                                t += &format!(
+                                    "  -> {} rows of a {} stand under the day {side}\n",
+                                    b.len(),
+                                    hint::weekday(*on.iter().next().unwrap())
+                                );
+                                continue;
+                            }
+                            let items = of_rows(&made, &made_day, &at, &keys, &b, &g, (from, to));
+                            let more = sides(s, values.get(), &items);
+                            if let Some((name, late, h)) = cut_off(&items, &more) {
+                                t += &format!(
+                                    "  -> {} rows stand under the day {side}: those with {name} {} {h}\n",
+                                    b.len(),
+                                    if late { "from" } else { "before" }
+                                );
+                            }
+                        }
+                    }
+                    if !settled {
+                        let names: Vec<String> = heads.clone();
+                        let g: Vec<Vec<Key>> = reg
+                            .f
+                            .iter()
+                            .enumerate()
+                            .map(|(j, f)| {
+                                let own = j == i || Some(j) == reg.day || f.dec > 0;
+                                open.iter()
+                                    .map(|p| if own { BLANK } else { f.keys[p.0] })
+                                    .collect()
+                            })
+                            .collect();
+                        let is: Vec<bool> = open.iter().map(|p| wrong.contains(p)).collect();
+                        if let Some(h) = seconds(&names, &g, &is) {
+                            t += &format!(
+                                "  -> nearly all are the second line, or a later one, of the same {}\n",
+                                heads[h]
+                            );
+                        } else if !t.contains("nearly all have") && began.elapsed().as_secs() < 30 {
+                            let part = |w: bool| -> Vec<usize> {
+                                let v = open.iter().filter(|p| wrong.contains(p) == w);
+                                v.map(|p| p.1).collect()
+                            };
+                            let items = of_rows(
+                                &made,
+                                &made_day,
+                                &at,
+                                &keys,
+                                &part(true),
+                                &part(false),
+                                (from, to),
+                            );
+                            let more = sides(s, values.get(), &items);
+                            if let Some(h) = tie(&items, &more, false, m) {
+                                t += &format!("  -> nearly all have {}\n", h.text);
+                            }
+                        }
+                    }
                     // mistakes of people differ from each other: a pattern means a wrong rule nearby
                     if settled && t.lines().any(|l| l.starts_with("  ->")) {
                         c.why = "but its differences have something in common, see below: is another rule nearer?".into();
@@ -811,11 +1084,10 @@ pub fn check(
             if rows.ok { String::new() } else { format!(": {}", rows.why) }
         );
         if rows.not_covered > 0 {
-            out += &format!(
-                "{} rows are for dates the workbook does not cover{}, and count neither way\n",
-                rows.not_covered,
-                cover.told()
-            );
+            out += "Dates the workbook does not cover; they count neither way:\n";
+            for t in cover.told(monthly) {
+                out += &format!("  {t}\n");
+            }
         }
         if rows.ok && !d.rows_by_people && !forgotten.is_empty() {
             out += &format!(
@@ -862,6 +1134,12 @@ pub fn check(
             }
         );
     }
+    if let Some(t) = small {
+        out += &format!("NOTE {t}, or they changed after they were written down. They are few, so they pass: ask the client.\n");
+    }
+    for h in &habits {
+        out += &format!("NOTE {h}.\n");
+    }
     for (_, a) in &alarms {
         out += &format!("ALARM {}\n", m.message(a, &d.sql));
     }
@@ -889,7 +1167,34 @@ pub fn check(
                     .collect::<Vec<_>>(),
                 usize::MAX,
                 m,
+                false,
             );
+            let g: Vec<usize> = pairs.iter().map(|p| p.0).filter(|l| !kept[*l]).collect();
+            let k = |l: usize| keys.iter().map(|k| reg.f[*k].keys[l]).collect::<Vec<_>>();
+            let have: HashSet<Vec<Key>> = g.iter().map(|l| k(*l)).collect();
+            let twice = left.iter().filter(|l| have.contains(&k(**l))).count();
+            if twice > 0 {
+                out += &format!("  -> {twice} of them stand twice in the workbook (the same key as a line that was found): leave them\n");
+            }
+            if left.len() - twice > 2 {
+                let open: Vec<usize> = lines.iter().copied().filter(|l| !kept[*l]).collect();
+                let g: Vec<Vec<Key>> = (0..reg.f.len())
+                    .map(|j| {
+                        // amounts and measures are the same by chance
+                        let own = Some(j) == reg.day || keys == [j] || reg.f[j].dec > 0;
+                        open.iter()
+                            .map(|l| if own { BLANK } else { reg.f[j].keys[*l] })
+                            .collect()
+                    })
+                    .collect();
+                let is: Vec<bool> = open
+                    .iter()
+                    .map(|l| !paired.contains(l) && !have.contains(&k(*l)))
+                    .collect();
+                if let Some(h) = seconds(&heads, &g, &is) {
+                    out += &format!("  -> nearly all are the second line, or a later one, of the same {}: the SELECT gives one row for it\n", heads[h]);
+                }
+            }
         }
         let more: Vec<usize> = forgotten.iter().copied().filter(|x| !late(*x)).collect();
         if !more.is_empty() && !d.rows_by_people {
@@ -938,6 +1243,8 @@ pub fn check(
         s.dialect(),
         day_col,
         &(0..n).filter(|l| odd(*l)).collect::<Vec<_>>(),
+        &above,
+        &unfilled,
     );
     let open_places: HashSet<&str> = (0..n)
         .filter(|l| !kept[*l])
@@ -991,6 +1298,147 @@ pub fn check(
     })
 }
 
+/// From which date on lines are kept aside, when they are looked at by another date than the one they were
+/// chosen by: the date that parts them best.
+fn new_cut(d: &[Option<NaiveDate>], kept: &[bool]) -> Option<NaiveDate> {
+    let mut v: Vec<(NaiveDate, bool)> = (d.iter().zip(kept))
+        .filter_map(|(d, k)| Some(((*d)?, *k)))
+        .collect();
+    v.sort_unstable();
+    let mut right = v.iter().filter(|x| x.1).count();
+    let mut best = (right, v.first()?.0);
+    for (i, x) in v.iter().enumerate() {
+        // `right`: with the cut at this line's date
+        if i > 0 && v[i - 1].0 != x.0 && right > best.0 {
+            best = (right, x.0);
+        }
+        right = if x.1 { right - 1 } else { right + 1 };
+    }
+    Some(best.1)
+}
+/// The index of values, read when it is first asked for.
+struct Index<'a>(
+    std::cell::OnceCell<Option<Values>>,
+    &'a dyn Fn() -> Option<Values>,
+);
+impl Index<'_> {
+    fn get(&self) -> Option<&Values> {
+        self.0.get_or_init(|| (self.1)()).as_ref()
+    }
+}
+/// Rows of the SELECT in two parts, to look for what sets them apart.
+fn of_rows<'a>(
+    made: &'a Made,
+    day: &[Option<NaiveDate>],
+    at: &[Option<usize>],
+    keys: &[usize],
+    bad: &[usize],
+    good: &[usize],
+    dates: (NaiveDate, NaiveDate),
+) -> Items<'a> {
+    let all = Items::few(bad, good);
+    let row = |x: &(bool, usize)| &made.rows[x.1];
+    Items {
+        bad: all.iter().map(|x| x.0).collect(),
+        names: made.names.clone(),
+        cells: all.iter().map(|x| row(x).iter().collect()).collect(),
+        keys: all
+            .iter()
+            .map(|x| keys.iter().map(|k| &row(x)[at[*k].unwrap()]).collect())
+            .collect(),
+        day: all.iter().map(|x| day[x.1]).collect(),
+        from: dates.0,
+        to: dates.1,
+    }
+}
+/// Lines of the workbook in two parts.
+fn of_lines<'a>(
+    reg: &'a Reg,
+    keys: &[usize],
+    bad: &[usize],
+    good: &[usize],
+    dates: (NaiveDate, NaiveDate),
+) -> Items<'a> {
+    let all = Items::few(bad, good);
+    Items {
+        bad: all.iter().map(|x| x.0).collect(),
+        names: vec![],
+        cells: vec![vec![]; all.len()],
+        keys: all
+            .iter()
+            .map(|x| keys.iter().map(|k| &reg.f[*k].y[x.1]).collect())
+            .collect(),
+        day: all.iter().map(|x| reg.d[x.1]).collect(),
+        from: dates.0,
+        to: dates.1,
+    }
+}
+/// For the months before and after, does the column give the first of the row's own month?
+fn month_moves(
+    s: &mut dyn source::Source,
+    sql: &str,
+    dates: (NaiveDate, NaiveDate),
+    day: usize,
+    x: usize,
+) -> bool {
+    let Some(first) = dates.0.with_day(1) else {
+        return false;
+    };
+    let parts = [
+        (first - Months::new(2), first - Days::new(1)),
+        (
+            first + Months::new(1),
+            first + Months::new(3) - Days::new(1),
+        ),
+    ];
+    let mut n = 0;
+    for (a, z) in parts {
+        let Ok(made) = run(s, sql, a, z) else {
+            return false;
+        };
+        for r in &made.rows {
+            let own = as_day(&r[day]).and_then(|d| d.with_day(1));
+            if own.is_none() || as_day(&r[x]) != own {
+                return false;
+            }
+            n += 1;
+        }
+    }
+    n > 0
+}
+/// A stretch of days that holds nearly all misses and little else, with right lines after it.
+fn spell(all: &[(NaiveDate, bool)]) -> Option<(NaiveDate, NaiveDate)> {
+    let mut days: BTreeMap<NaiveDate, (f64, f64)> = BTreeMap::new();
+    for (d, ok) in all {
+        let e = days.entry(*d).or_default();
+        if *ok {
+            e.1 += 1.0
+        } else {
+            e.0 += 1.0
+        }
+    }
+    let bad: f64 = days.values().map(|x| x.0).sum();
+    let good: f64 = days.values().map(|x| x.1).sum();
+    if bad < 4.0 || good < 10.0 {
+        return None;
+    }
+    let d: Vec<(NaiveDate, f64, f64)> = days.iter().map(|(d, x)| (*d, x.0, x.1)).collect();
+    let (mut best, mut now) = ((0.0, 0, 0), (0.0, 0));
+    for (i, x) in d.iter().enumerate() {
+        if now.0 <= 0.0 {
+            now = (0.0, i);
+        }
+        now.0 += x.1 / bad - x.2 / good;
+        if now.0 > best.0 {
+            best = (now.0, now.1, i);
+        }
+    }
+    let v = &d[best.1..=best.2];
+    let (b, g): (f64, f64) = (v.iter().map(|x| x.1).sum(), v.iter().map(|x| x.2).sum());
+    let after: f64 = d[best.2 + 1..].iter().map(|x| x.2).sum();
+    let clear = b >= 0.85 * bad && b >= g && g <= 0.2 * good && v.len() > 1;
+    (clear && after >= 5.0).then(|| (v[0].0, v[v.len() - 1].0))
+}
 fn judge(c: &mut ColumnResult, first: bool, single: bool, how: Look) {
     let forgiven = c.kept.all >= 20
         && c.kept.rate() >= 0.9
@@ -1082,81 +1530,6 @@ fn beyond(f: &Fld, pairs: &[Pair], made: &Made, x: usize, right: f64) -> f64 {
         return 0.0;
     }
     ((right / n - p) / (1.0 - p)).clamp(-1.0, 1.0)
-}
-
-/// Which dates the workbook covers. A gap in it, or a last day that is only half filled, says nothing
-/// about the rows of the SELECT there.
-struct Cover {
-    gaps: Vec<(NaiveDate, NaiveDate)>,
-    half: Option<NaiveDate>,
-    cut: Option<NaiveDate>,
-    /// The last date is half filled and no other is kept aside.
-    nothing_kept: bool,
-}
-impl Cover {
-    fn new(
-        days: &[NaiveDate],
-        made_day: &[Option<NaiveDate>],
-        pairs: &[Pair],
-        monthly: bool,
-        cut: Option<NaiveDate>,
-    ) -> Cover {
-        let mut book = days.to_vec();
-        book.dedup();
-        let mut out = Cover {
-            gaps: vec![],
-            half: None,
-            cut,
-            nothing_kept: false,
-        };
-        let Some(last) = book.last().copied() else {
-            return out;
-        };
-        // a gap is far longer than the pauses the workbook usually makes, and the SELECT is busy in it
-        let mut pause: Vec<i64> = book.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
-        pause.sort_unstable();
-        let usual = pause
-            .get(pause.len().saturating_sub(1) * 9 / 10)
-            .copied()
-            .unwrap_or(1);
-        let mut busy: Vec<NaiveDate> = made_day.iter().flatten().copied().collect();
-        busy.sort();
-        busy.dedup();
-        for w in book.windows(2) {
-            let n = busy.iter().filter(|d| **d > w[0] && **d < w[1]).count();
-            let (long, many) = if monthly { (59, 1) } else { (7, 5) };
-            if n >= many && (w[1] - w[0]).num_days() > long.max(if monthly { 0 } else { 3 * usual })
-            {
-                out.gaps.push((w[0], w[1]));
-            }
-        }
-        // the last day (or month) was still being written
-        let there = made_day.iter().filter(|d| **d == Some(last)).count();
-        let written = pairs.iter().filter(|p| made_day[p.1] == Some(last)).count();
-        if written * 5 < there * 4 {
-            out.half = Some(last);
-            let kept = book.iter().filter(|d| cut.is_none_or(|c| **d >= c)).count();
-            out.nothing_kept = cut.is_some() && kept < 2;
-        }
-        out
-    }
-    fn skips(&self, d: NaiveDate) -> bool {
-        self.half == Some(d) || self.gaps.iter().any(|g| d > g.0 && d < g.1)
-    }
-    /// The gaps that may be told.
-    fn told(&self) -> String {
-        let g: Vec<String> = self
-            .gaps
-            .iter()
-            .filter(|g| self.cut.is_none_or(|c| g.1 < c))
-            .map(|g| format!("{} to {}", g.0 + Days::new(1), g.1 - Days::new(1)))
-            .collect();
-        if g.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", g.join(", "))
-        }
-    }
 }
 
 /// Puts lines and rows together: by the key, then what is left by everything else they share.
@@ -1303,12 +1676,26 @@ fn tell_line(reg: &Reg, l: usize, keys: &[usize], m: &mut Mask) -> String {
     p.join(", ")
 }
 /// What the wrong lines have in common that the others have not: a date, or a value of another column.
-fn common(reg: &Reg, bad: &[usize], all: &[usize], own: usize, m: &mut Mask) -> String {
+fn common(
+    reg: &Reg,
+    bad: &[usize],
+    all: &[usize],
+    own: usize,
+    m: &mut Mask,
+    settled: bool,
+) -> String {
     if bad.len() < 4 || bad.len() * 10 > all.len() * 9 {
         return String::new();
     }
     let is: HashSet<usize> = bad.iter().copied().collect();
     let good = all.len() - bad.len();
+    let tests = reg.f.iter().map(|f| 1 + f.distinct.min(60)).sum::<usize>();
+    // could it be chance? Asked more sternly of a column that is right
+    let sure = |b: f64, g: f64, tests: usize| {
+        let hits = (b * bad.len() as f64).round() as usize;
+        let p = crate::ties::chance(hits, bad.len(), (g * good as f64) as usize, good, tests);
+        p < if settled { 1e-4 } else { 0.05 }
+    };
     // the share of the wrong ones it covers, and of the right ones
     let fits = |test: &dyn Fn(usize) -> bool| {
         let (mut b, mut g) = (0, 0);
@@ -1327,11 +1714,11 @@ fn common(reg: &Reg, bad: &[usize], all: &[usize], own: usize, m: &mut Mask) -> 
     if d.len() * 10 >= bad.len() * 9 {
         let (lo, hi) = (d[d.len() / 20], d[d.len() - 1 - d.len() / 20]);
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x <= hi));
-        if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 {
+        if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 && sure(b, g, 20) {
             out += &format!("  -> only up to {hi}: did the rule change soon after? Look at the lines around it\n");
         }
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x >= lo));
-        if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 {
+        if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 && sure(b, g, 20) {
             out += &format!("  -> only from {lo} on: did the rule change then or shortly before? Look at the lines around it\n");
         }
     }
@@ -1352,7 +1739,7 @@ fn common(reg: &Reg, bad: &[usize], all: &[usize], own: usize, m: &mut Mask) -> 
             continue;
         }
         let (_, g) = fits(&|l| f.keys[l] == k);
-        if g <= 0.3 && told < 2 {
+        if g <= 0.3 && told < 2 && sure(n as f64 / bad.len() as f64, g, tests) {
             told += 1;
             out += &format!(
                 "  -> nearly all have {} = {}\n",
@@ -1377,6 +1764,7 @@ fn differences(
     keys: &[usize],
     m: &mut Mask,
     examples: usize,
+    settled: bool,
 ) -> String {
     let f = &reg.f[i];
     let am = m.factor.is_some() && (amounts(&f.y) || amounts(made.rows.iter().map(|r| &r[x])));
@@ -1392,7 +1780,8 @@ fn differences(
         );
     }
     let n = bad.len();
-    let most = |k: usize| k * 10 >= n * 7 && k >= 3;
+    // a settled column has only slips, unless they are very much alike
+    let most = |k: usize| k * 10 >= n * 7 && k >= if settled { 8 } else { 3 };
     let v: Vec<(&Value, &Value)> = bad
         .iter()
         .map(|(l, q)| (&f.y[*l], &made.rows[*q][x]))
@@ -1401,12 +1790,13 @@ fn differences(
     let empty = count(&|y, s| y.is_blank() && !s.is_blank());
     let zero = count(&|y, s| y.is_blank() && number(s) == Some(0.0));
     let nothing = count(&|y, s| s.is_blank() && !y.is_blank());
-    if zero > 2 && zero * 2 > n {
+    let few = if settled { 9 * n / 10 } else { 0 };
+    if zero > 2 && zero * 2 > n && zero > few {
         out += &format!("  -> {zero} times the workbook is empty where the SELECT gives 0\n");
-    } else if empty > 2 && empty * 4 > n {
+    } else if empty > 2 && empty * 4 > n && empty > few {
         out += &format!("  -> {empty} times the workbook is empty and the SELECT is not\n");
     }
-    if nothing > 2 && nothing * 4 > n {
+    if nothing > 2 && nothing * 4 > n && nothing > few {
         out += &format!("  -> {nothing} times the SELECT gives nothing\n");
     }
     // the same step or factor every time
@@ -1456,13 +1846,19 @@ fn differences(
     } else if most(part) {
         out += "  -> one is a part of the other\n";
     }
-    let open: Vec<usize> = pairs.iter().map(|p| p.0).filter(|l| !kept[*l]).collect();
+    // lines where neither has anything say nothing
+    let open: Vec<usize> = pairs
+        .iter()
+        .filter(|(l, q)| !kept[*l] && !(f.y[*l].is_blank() && made.rows[*q][x].is_blank()))
+        .map(|p| p.0)
+        .collect();
     out += &common(
         reg,
         &bad.iter().map(|p| p.0).collect::<Vec<_>>(),
         &open,
         i,
         m,
+        settled,
     );
     out
 }
@@ -1484,6 +1880,8 @@ fn report(
     dialect: source::Dialect,
     day_col: Option<usize>,
     odd: &[usize],
+    above: &[HashMap<usize, usize>],
+    unfilled: &[HashSet<usize>],
 ) -> Finding {
     let mut out = Finding {
         region: raw.id.clone(),
@@ -1544,7 +1942,17 @@ fn report(
             (Some(Verdict::Sql), true) if rows.ok => (
                 Source::Rule(from_sql()),
                 sure.min(c.beyond),
-                format!("From the database. {rate}"),
+                format!(
+                    "From the database. {rate}{}{}",
+                    match above[i].is_empty() {
+                        true => "",
+                        false => " The workbook writes it once and leaves the lines below empty.",
+                    },
+                    match c.why.split_once("ask the client: ") {
+                        Some((_, q)) => format!(" Some lines were counted otherwise. Ask: {q}"),
+                        None => String::new(),
+                    }
+                ),
             ),
             (Some(Verdict::First), true) if rows.ok => (
                 Source::RuleThenTyped(from_sql()),
@@ -1611,8 +2019,15 @@ fn report(
             },
         });
         if c.verdict == Some(Verdict::Sql) && ok {
+            // where nobody filled the column there is nothing to put right
+            let there: Vec<Pair> = pairs
+                .iter()
+                .filter(|p| !unfilled[i].contains(&p.0))
+                .copied()
+                .collect();
+            let x = at[i].unwrap();
             out.mistakes
-                .extend(wrong_cells(reg, i, pairs, made, at[i].unwrap()));
+                .extend(wrong_cells(reg, i, &there, made, x, &above[i]));
         }
     }
     if rows.ok {
@@ -1646,6 +2061,9 @@ fn odd_dates(
             continue;
         }
         let right = pairs.iter().find(|p| p.0 == *l).and_then(|p| made_day[p.1]);
+        if right.is_some() && right == reg.d[*l] {
+            continue;
+        }
         out.push(Mistake {
             at: at.to_string(),
             heading: reg.f[day].heading.clone(),
@@ -1661,12 +2079,12 @@ fn odd_dates(
     }
 }
 /// Per line, which cell of the column it has: the same number when lines share one cell.
-fn cells(reg: &Reg, i: usize) -> Vec<usize> {
+fn cells(reg: &Reg, i: usize, above: &HashMap<usize, usize>) -> Vec<usize> {
     let mut seen: HashMap<&str, usize> = HashMap::new();
     let mut next = 0;
     (0..reg.n())
         .map(|l| {
-            let at = reg.at(i, l);
+            let at = reg.at(i, *above.get(&l).unwrap_or(&l));
             if let Some(c) = seen.get(at).filter(|_| !at.is_empty()) {
                 return *c;
             }
@@ -1676,24 +2094,32 @@ fn cells(reg: &Reg, i: usize) -> Vec<usize> {
         })
         .collect()
 }
-fn wrong_cells(reg: &Reg, i: usize, pairs: &[Pair], made: &Made, x: usize) -> Vec<Mistake> {
+fn wrong_cells(
+    reg: &Reg,
+    i: usize,
+    pairs: &[Pair],
+    made: &Made,
+    x: usize,
+    above: &HashMap<usize, usize>,
+) -> Vec<Mistake> {
     let f = &reg.f[i];
     let known: HashSet<Key> = pairs
         .iter()
         .filter(|(l, q)| same(f, &f.y[*l], &made.rows[*q][x]))
         .map(|p| f.keys[p.0])
         .collect();
+    let at = |l: usize| reg.at(i, *above.get(&l).unwrap_or(&l));
     let mut out = vec![];
     let mut above: Option<(usize, &Value)> = None;
     let mut told = HashSet::new();
     for (l, q) in pairs {
         let v = &made.rows[*q][x];
-        if !same(f, &f.y[*l], v) && told.insert((reg.at(i, *l), key(v))) {
+        if !same(f, &f.y[*l], v) && told.insert((at(*l), key(v))) {
             let up = above.filter(|a| a.0 + 1 == *l).map(|a| a.1);
             let (kind, explain, confidence) =
                 find::mistakes::judge(f, &f.y[*l], v, up, known.contains(&f.keys[*l]));
             out.push(Mistake {
-                at: reg.at(i, *l).to_string(),
+                at: at(*l).to_string(),
                 heading: f.heading.clone(),
                 in_book: f.y[*l].clone(),
                 expected: match number(v) {

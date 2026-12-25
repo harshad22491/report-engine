@@ -314,6 +314,9 @@ impl Mask {
                 (v.as_f64().unwrap_or(0.0) * f * 1e4).round() / 1e4,
             )),
             (Value::Text(t), _) => self.text(t.trim_end()),
+            (Value::DateTime(t), _) if t.time() != chrono::NaiveTime::MIN => {
+                t.format("%Y-%m-%d %H:%M:%S").to_string()
+            }
             (Value::Int(_), _) if self.on => self.text(&show(v)),
             _ => show(v),
         }

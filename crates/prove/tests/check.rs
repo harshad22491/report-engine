@@ -21,7 +21,14 @@ impl Drop for World {
 }
 /// 80 days with 3 papers each; every tenth is cancelled and not in the list.
 fn world(name: &str) -> World {
-    let db = std::env::temp_dir().join(format!("prove-{}-{name}.sqlite", std::process::id()));
+    build(name, &(0..240).map(|i| i / 3).collect::<Vec<_>>(), 80)
+}
+/// The day of each paper; the list ends before the day `until`.
+fn build(name: &str, days: &[u64], until: u64) -> World {
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let db =
+        std::env::temp_dir().join(format!("prove-{}-{name}-{made}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db);
     let c = rusqlite::Connection::open(&db).unwrap();
     c.execute_batch("CREATE TABLE firm (id INTEGER PRIMARY KEY, nm TEXT); CREATE TABLE paper (no TEXT, dt DATE, firm INTEGER, amt DECIMAL(10,2), dead INTEGER)").unwrap();
@@ -33,10 +40,10 @@ fn world(name: &str) -> World {
         .unwrap();
     }
     let mut rows = vec![];
-    for i in 0..240u64 {
+    for i in 0..days.len() as u64 {
         let (no, d, firm, amt, dead) = (
             format!("P-{}", 1000 + i),
-            day(i / 3),
+            day(days[i as usize]),
             i * 7 % 12,
             100.0 + (i * 37 % 1000) as f64 + 0.25,
             i % 10 == 9,
@@ -46,7 +53,7 @@ fn world(name: &str) -> World {
             (&no, d.to_string(), firm as i64, amt, dead),
         )
         .unwrap();
-        if dead {
+        if dead || days[i as usize] >= until {
             continue;
         }
         let mut v = vec![
@@ -478,4 +485,336 @@ fn one_definition_for_several_lists() {
         .any(|c| c == &("Firm.".to_string(), "FIRM".to_string())));
     // two branches with the same dates are two reports
     assert_eq!(prove::join::groups(&[a.clone(), a]).len(), 2);
+}
+
+/// Papers of 90 days, `per` a day, and the lines of the first 76: a few of the last ones typed as later days.
+fn mistyped_end(name: &str, per: impl Fn(u64) -> u64) -> World {
+    let days: Vec<u64> = (0..90).flat_map(|d| (0..per(d)).map(move |_| d)).collect();
+    let mut w = build(name, &days, 76);
+    let n = w.region.rows.len();
+    for (k, to) in [(3, 76), (9, 79), (14, 82), (22, 78)] {
+        date(&mut w, n - k, day(to));
+    }
+    again(&mut w);
+    w
+}
+#[test]
+fn dates_typed_past_the_end_do_not_move_the_end() {
+    let sparse = |d: u64| [0, 2, 1, 3, 0, 1, 2][(d * d % 7) as usize];
+    let kinds: [(&str, &dyn Fn(u64) -> u64); 3] = [
+        ("dense", &|_| 40),
+        ("sparse", &sparse),
+        ("one", &|d| (d % 7 != 3) as u64),
+    ];
+    for (name, per) in kinds {
+        let w = mistyped_end(name, per);
+        let p = run(&w, TOML, RIGHT).unwrap();
+        // four wrong dates of eleven kept lines are too many for the column, not for the rows
+        assert!(
+            p.rows.ok && (p.done || name != "dense"),
+            "{name}: {}",
+            p.text
+        );
+        assert!(p.text.contains("ends on 2026-03-1"), "{name}: {}", p.text);
+        // a filter less, on all days, on one of four firms, or in the last month alone
+        for wrong in [
+            RIGHT.replace("dead = 0 AND", ""),
+            RIGHT.replace("dead = 0", "(dead = 0 OR dt > '2026-02-20')"),
+            RIGHT.replace("dead = 0", "dead = 0 AND firm <> 5"),
+        ] {
+            let p = run(&w, TOML, &wrong).unwrap();
+            assert!(!p.rows.ok, "{name}: {wrong}\n{}", p.text);
+        }
+    }
+}
+#[test]
+fn a_book_with_a_few_lines_of_many() {
+    // the last ten days hold two lines of forty: another rule, not a book that ended
+    let days: Vec<u64> = (0..80).flat_map(|d| [d; 40]).collect();
+    let mut w = build("few", &days, 80);
+    drop_lines(&mut w, |i| i / 40 >= 70 && i % 40 > 2);
+    again(&mut w);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok, "{}", p.text);
+}
+#[test]
+fn what_extra_and_missing_rows_share() {
+    // one spelling of a word
+    let mut w = world("spelt");
+    drop_lines(&mut w, |i| i % 29 == 4);
+    change(&w, "ALTER TABLE paper ADD COLUMN kind TEXT; UPDATE paper SET kind = CASE WHEN dead = 1 THEN 'Cancel' ELSE 'Sale' END; UPDATE paper SET kind = 'cancel', dead = 0 WHERE (CAST(substr(no, 3) AS INTEGER) - 1000) % 29 = 4");
+    let p = run(&w, TOML, &RIGHT.replace("dead = 0", "kind <> 'Cancel'")).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("kind = \"cancel\""),
+        "{}",
+        p.text
+    );
+    // lines left out for the way a word is written
+    let mut w = world("small");
+    change(&w, "ALTER TABLE paper ADD COLUMN kind TEXT; UPDATE paper SET kind = CASE WHEN CAST(substr(no, 3) AS INTEGER) % 17 = 4 THEN 'SALE' ELSE 'Sale' END");
+    again(&mut w);
+    let p = run(
+        &w,
+        TOML,
+        &RIGHT.replace("dead = 0", "dead = 0 AND kind = 'Sale'"),
+    )
+    .unwrap();
+    assert!(
+        !p.rows.ok
+            && p.text.contains("leaves out, and they have")
+            && p.text.contains("this very spelling"),
+        "{}",
+        p.text
+    );
+    // cancelled after they were written down: told, and no reason to refuse
+    let w = world("later");
+    change(
+        &w,
+        "UPDATE paper SET dead = 1 WHERE CAST(substr(no, 3) AS INTEGER) % 47 = 3",
+    );
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        p.rows.ok && p.text.contains("they have paper.dead"),
+        "{}",
+        p.text
+    );
+    // forgotten lines hide the lines of a missing filter
+    let days: Vec<u64> = (0..1200).map(|i| i / 15).collect();
+    let mut w = build("mixed", &days, 80);
+    drop_lines(&mut w, |i| i % 71 == 4 || i % 100 == 6);
+    change(&w, "ALTER TABLE paper ADD COLUMN state INTEGER; UPDATE paper SET state = CASE (CAST(substr(no, 3) AS INTEGER) - 1000) % 100 WHEN 6 THEN 9 ELSE 1 END");
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("extra rows have paper.state = \"9\""),
+        "{}",
+        p.text
+    );
+    let p = run(
+        &w,
+        TOML,
+        &RIGHT.replace("dead = 0", "dead = 0 AND state = 1"),
+    )
+    .unwrap();
+    assert!(p.done, "{}", p.text);
+    // a trait two tables away
+    let mut w = world("away");
+    drop_lines(&mut w, |i| i * 7 % 12 == 5 && i > 40);
+    change(&w, "ALTER TABLE paper RENAME COLUMN firm TO firm_id; ALTER TABLE firm ADD COLUMN grp TEXT; UPDATE firm SET grp = CASE id WHEN 5 THEN 'own' ELSE 'other' END; DELETE FROM paper WHERE firm_id = 5 AND CAST(substr(no, 3) AS INTEGER) <= 1040");
+    let q = RIGHT
+        .replace("firm WHERE", "firm_id WHERE")
+        .replace("nm \"FIRM\"", "nm \"FIRM\"");
+    let q = q.replace("id = firm_id", "firm.id = firm_id");
+    let toml = TOML.replace("FIRM = \"sql\"", "FIRM = \"typed\"");
+    let q = q.replace("nm \"FIRM\", ", "");
+    let p = run(&w, &toml, &q).unwrap();
+    assert!(
+        !p.rows.ok && (p.text.contains("firm_id = \"5\"") || p.text.contains("firm.")),
+        "{}",
+        p.text
+    );
+    // a join that doubles some
+    let w = world("double");
+    change(&w, "CREATE TABLE part (no TEXT, n INTEGER); INSERT INTO part SELECT no, 1 FROM paper; INSERT INTO part SELECT no, 2 FROM paper WHERE CAST(substr(no, 3) AS INTEGER) % 25 = 3");
+    let p = run(
+        &w,
+        TOML,
+        &RIGHT.replace("WHERE", "JOIN part USING (no) WHERE"),
+    )
+    .unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("second row of the same PAPER"),
+        "{}",
+        p.text
+    );
+}
+/// `f`: hour of a paper; the list has those from 18:00 on under the next day.
+#[test]
+fn a_day_that_ends_at_an_hour() {
+    let mut w = world("hour");
+    change(&w, "ALTER TABLE paper ADD COLUMN tm TEXT; UPDATE paper SET tm = printf('%02d:%02d', 8 + CAST(substr(no, 3) AS INTEGER) * 7 % 13, CAST(substr(no, 3) AS INTEGER) * 11 % 60)");
+    for l in 0..w.region.rows.len() {
+        let i = paper(&w.region.rows[l]);
+        if 8 + (1000 + i) * 7 % 13 >= 18 {
+            date(&mut w, l, day(i / 3 + 1));
+        }
+    }
+    again(&mut w);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        p.text
+            .contains("under the day after: those with paper.tm from 18:00"),
+        "{}",
+        p.text
+    );
+    // nothing on Sundays
+    let mut w = world("sunday");
+    for l in 0..w.region.rows.len() {
+        let d = day(paper(&w.region.rows[l]) / 3);
+        if d.format("%a").to_string() == "Sun" {
+            date(&mut w, l, d + Days::new(1));
+        }
+    }
+    again(&mut w);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        p.text
+            .contains("rows of a Sunday stand under the day after"),
+        "{}",
+        p.text
+    );
+}
+#[test]
+fn a_rule_that_changed_and_changed_back() {
+    let mut w = world("back");
+    for l in 0..w.region.rows.len() {
+        if (64..72).contains(&(paper(&w.region.rows[l]) / 3)) {
+            w.region.rows[l].cells[2].value = Value::text("COUNTER");
+        }
+    }
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert_eq!(say(&p, "FIRM"), Say::NotSure);
+    assert!(
+        p.text
+            .contains(&format!("from {} to {} and right again", day(64), day(71))),
+        "{}",
+        p.text
+    );
+    assert!(!p.text.contains("COUNTER"));
+}
+/// The date once per day, the lines below it empty, on some sheets and not on others.
+#[test]
+fn a_value_written_once() {
+    let mut w = world("once");
+    let mut had = NaiveDate::MIN;
+    for r in &mut w.region.rows {
+        let d = r.cells[0].value.as_date().unwrap();
+        let sheet = d.format("%b").to_string();
+        for c in &mut r.cells {
+            c.at = c.at.replace("Sheet", &sheet);
+        }
+        // the report date itself is known from elsewhere
+        r.cells.push(Cell {
+            value: Value::Date(d),
+            ..Default::default()
+        });
+        if d == had && sheet != "Feb" {
+            r.cells[0].value = Value::Null;
+        }
+        had = d;
+    }
+    w.region.fields.push(Field {
+        heading: "Day".into(),
+        derived: true,
+        ..Default::default()
+    });
+    w.report.day = Some("Day".into());
+    let toml = TOML.replace("day = \"DATE\"", "day = \"Day\"") + "Day = \"sql\"\n";
+    let q = RIGHT.replace("dt \"DATE\"", "dt \"DATE\", dt \"Day\"");
+    let p = run(&w, &toml, &q).unwrap();
+    assert!(p.done && p.text.contains("writes it once"), "{}", p.text);
+    assert!(!p.finding.mistakes.iter().any(|m| m.heading == "DATE"));
+    // another day is wrong all the same
+    let p = run(
+        &w,
+        &toml,
+        &q.replace("dt \"DATE\"", "date(dt, '+1 day') \"DATE\""),
+    )
+    .unwrap();
+    assert_eq!(say(&p, "DATE"), Say::NotSure, "{}", p.text);
+    // a note that is mostly empty is no such thing
+    let p = run(
+        &w,
+        &toml.replace("typed", "sql"),
+        &q.replace("amt \"", "'ok' \"NOTE\", amt \""),
+    )
+    .unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::NotSure, "{}", p.text);
+}
+#[test]
+fn one_month_proves_its_month() {
+    let mut w = world("month");
+    w.region.rows.retain(|r| paper(r) / 3 < 31);
+    for r in &mut w.region.rows {
+        r.cells.push(Cell {
+            value: Value::Date(day(0)),
+            ..Default::default()
+        });
+    }
+    w.region.fields.push(Field {
+        heading: "Month".into(),
+        derived: true,
+        ..Default::default()
+    });
+    again(&mut w);
+    w.report.day = Some("DATE".into());
+    w.report.cut = Some(day(23));
+    let toml = TOML.to_string() + "Month = \"sql\"\n";
+    let q = |m: &str| RIGHT.replace("amt \"", &format!("{m} \"Month\", amt \""));
+    let p = run(&w, &toml, &q("date(dt, 'start of month')")).unwrap();
+    assert_eq!(say(&p, "Month"), Say::Accepted, "{}", p.text);
+    let p = run(&w, &toml, &q("'2026-01-01'")).unwrap();
+    assert_eq!(say(&p, "Month"), Say::NotSure, "{}", p.text);
+}
+#[test]
+fn counted_wrong() {
+    let mut w = world("count");
+    change(&w, "ALTER TABLE paper ADD COLUMN pcs INTEGER; UPDATE paper SET pcs = 40 + CAST(substr(no, 3) AS INTEGER) * 37 % 60");
+    for l in 0..w.region.rows.len() {
+        let i = paper(&w.region.rows[l]);
+        let off = if i % 13 == 5 {
+            [2, -3, 5, -1][(i / 13 % 4) as usize]
+        } else {
+            0
+        };
+        w.region.rows[l].cells[4].value = Value::Int(40 + ((1000 + i) * 37 % 60) as i64 + off);
+    }
+    let q = |f: &str| RIGHT.replace("amt \"", &format!("{f} \"NOTE\", amt \""));
+    let toml = TOML.replace("\"typed\"", "\"sql\"");
+    let p = run(&w, &toml, &q("pcs")).unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::NotSure);
+    assert!(p.text.contains("look like miscounts"), "{}", p.text);
+    let ask = toml.replace(
+        "NOTE = \"sql\"",
+        "NOTE = { is = \"sql\", ask = \"counted by eye?\" }",
+    );
+    let p = run(&w, &ask, &q("pcs")).unwrap();
+    assert!(p.done && p.text.contains("counted by eye?"), "{}", p.text);
+    // always a little less is a rule nearby, whoever vouches for it
+    let p = run(
+        &w,
+        &ask,
+        &q("pcs - (CAST(substr(no, 3) AS INTEGER) % 9 = 3) * (1 + amt % 3)"),
+    )
+    .unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::NotSure, "{}", p.text);
+}
+
+/// Two dates in the list; the definition says which one the report goes by.
+#[test]
+fn the_definition_names_the_report_date() {
+    let mut w = world("two");
+    change(&w, "ALTER TABLE paper ADD COLUMN sent DATE; UPDATE paper SET sent = date(dt, '+' || (CAST(substr(no, 3) AS INTEGER) * 7 % 23) || ' days')");
+    for r in &mut w.region.rows {
+        let i = paper(r);
+        r.cells[4].value = Value::Date(day(i / 3 + (1000 + i) * 7 % 23));
+    }
+    w.region.fields[4].heading = "SENT".into();
+    again(&mut w);
+    assert_eq!(w.report.day.as_deref(), Some("DATE"));
+    let toml = TOML
+        .replace("day = \"DATE\"", "day = \"SENT\"")
+        .replace("NOTE = \"typed\"", "SENT = \"sql\"");
+    let q = RIGHT
+        .replace("amt \"", "sent \"SENT\", amt \"")
+        .replace("date(dt) BETWEEN", "date(sent) BETWEEN");
+    let p = run(&w, &toml, &q).unwrap();
+    assert!(p.done, "{}", p.text);
+    assert_eq!(p.finding.sql.as_ref().unwrap().day.as_deref(), Some("SENT"));
+    let p = run(&w, &toml, &q.replace("dead = 0 AND", "")).unwrap();
+    assert!(!p.rows.ok, "{}", p.text);
+    // what was hidden stays hidden
+    let p = run(&w, &toml, &q.replace("nm \"", "'?' || nm \"")).unwrap();
+    for i in 185..240 {
+        assert!(!p.text.contains(&format!("P-{}", 1000 + i)), "{}", p.text);
+    }
 }

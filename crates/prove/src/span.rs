@@ -1,5 +1,6 @@
 //! The dates a list really covers, whatever single dates in it were mistyped.
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct Span {
@@ -17,6 +18,49 @@ fn middle(v: &mut [i64]) -> i64 {
     v.get(v.len() / 2).copied().unwrap_or(0)
 }
 
+/// The dates of a list. Where every sheet is a month, a date well outside the month is a slip.
+pub fn span_of(reg: &find::reg::Reg) -> Option<Span> {
+    let mut d = reg.d.clone();
+    let mut slip = vec![];
+    if reg.day.is_some_and(|f| !reg.f[f].derived) {
+        let mut sheets: BTreeMap<&str, Vec<(usize, NaiveDate)>> = BTreeMap::new();
+        for (l, d) in reg.d.iter().enumerate() {
+            if let Some(d) = d {
+                sheets.entry(reg.sheet(l)).or_default().push((l, *d));
+            }
+        }
+        sheets.retain(|_, v| v.len() >= 5);
+        let month = |v: &Vec<(usize, NaiveDate)>| {
+            let mut n: BTreeMap<NaiveDate, usize> = BTreeMap::new();
+            v.iter()
+                .filter_map(|x| x.1.with_day(1))
+                .for_each(|m| *n.entry(m).or_default() += 1);
+            let (m, k) = n.into_iter().max_by_key(|x| x.1)?;
+            (k * 10 >= v.len() * 9).then_some(m)
+        };
+        let of: Vec<(NaiveDate, &Vec<(usize, NaiveDate)>)> = sheets
+            .values()
+            .filter_map(|v| Some((month(v)?, v)))
+            .collect();
+        let kinds: BTreeSet<NaiveDate> = of.iter().map(|x| x.0).collect();
+        if kinds.len() >= 2 && kinds.len() == sheets.len() {
+            for (m, v) in of {
+                let end = m + Months::new(1);
+                // days close by may be right: the last sheet is written on, a night is booked the day after
+                let near = Days::new(10);
+                slip.extend(
+                    v.iter()
+                        .filter(|x| x.1 + near < m || x.1 >= end + near)
+                        .map(|x| x.0),
+                );
+            }
+        }
+    }
+    slip.iter().for_each(|l| d[*l] = None);
+    let mut s = span(&d)?;
+    slip.iter().for_each(|l| s.odd[*l] = true);
+    Some(s)
+}
 /// `d`: the report date of each line, in the order of the workbook.
 pub fn span(d: &[Option<NaiveDate>]) -> Option<Span> {
     let zero = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();

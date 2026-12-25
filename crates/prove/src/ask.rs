@@ -13,6 +13,8 @@ use std::io::Write;
 
 /// Longest text shown in one cell of an answer.
 const WIDE: usize = 60;
+/// Most rows of one answer.
+const MOST: usize = 5000;
 
 pub fn short(s: &str) -> String {
     let s = s.replace(['\t', '\n', '\r'], " ");
@@ -51,7 +53,7 @@ pub fn problem(e: &source::Error, m: &mut Mask, sql: &str) -> String {
         source::Error::Refused(w) if w.contains("the word") => {
             " Put names of tables and columns in quotes."
         }
-        source::Error::Timeout(_) => " Ask for fewer days, or filter on an indexed column.",
+        source::Error::Timeout(_) => " Join a grouped child table instead of a subquery per line; write AS MATERIALIZED at a CTE that is used more than once (SQLite, PostgreSQL); filter by date before joining.",
         _ => "",
     };
     format!("{s}{hint}")
@@ -81,8 +83,8 @@ pub fn ask(a: &[String]) -> Res<()> {
     log(&w, "ask", &sql);
     let mut s = source::open(&w.p.db).map_err(text)?;
     *s.limits() = source::Limits {
-        rows: rows.clamp(1, 500),
-        bytes: 2 << 20,
+        rows: rows.clamp(1, MOST),
+        bytes: 8 << 20,
         seconds: 60,
         lock_seconds: 5,
     };
@@ -145,7 +147,17 @@ pub fn ask(a: &[String]) -> Res<()> {
         println!("{}", line.join("\t"));
     }
     let cut = match r.cut {
-        Some(_) => format!("first {} rows only, there are more", r.table.rows),
+        Some(_) if r.table.rows >= MOST => format!(
+            "CUT at {MOST} rows, the most one answer has; there are more: count or group in the SELECT"
+        ),
+        Some(_) if r.table.rows < rows.min(MOST) => format!(
+            "CUT after {} rows, the answer is too long; there are more: ask for fewer columns",
+            r.table.rows
+        ),
+        Some(_) => format!(
+            "CUT: the first {} rows only, there are more (--rows N, at most {MOST})",
+            r.table.rows
+        ),
         None => format!("{} rows", r.table.rows),
     };
     println!("({cut}, {:.1} s)", r.seconds);

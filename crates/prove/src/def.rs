@@ -49,6 +49,8 @@ pub struct Def {
     /// Why this list is no report to set up.
     pub skip: Option<String>,
     pub columns: Vec<(String, Verdict, String)>,
+    /// Columns the analyst vouches for though the workbook has many miscounts, and what to ask the client.
+    pub ask: Vec<(String, String)>,
     /// As it goes to the database (made-up words turned back).
     pub sql: String,
     /// As the analyst wrote it.
@@ -147,6 +149,7 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
     };
     let skip = t.get("skip").and_then(|s| s.as_str()).map(String::from);
     let mut columns = vec![];
+    let mut ask = vec![];
     let none = toml::Table::new();
     let cols = t
         .get("columns")
@@ -187,6 +190,9 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
+        if let Some(q) = more("ask").and_then(|x| x.as_str()) {
+            ask.push((h.clone(), q.to_string()));
+        }
         columns.push((h.clone(), v, note));
     }
     Ok(Def {
@@ -195,6 +201,7 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
         rows_by_people,
         skip,
         columns,
+        ask,
         sql: String::new(),
         shown: String::new(),
         source: s.to_string(),
