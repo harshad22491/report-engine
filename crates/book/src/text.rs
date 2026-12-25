@@ -575,6 +575,19 @@ pub(crate) fn total(s: &str) -> u8 {
     if words.iter().any(|w| is(w)) && words.iter().all(|w| is(w) || helper(w)) {
         return 2;
     }
+    // `TOTAL FOR JUNE 2026`, `Total 01/06/2026 to 30/06/2026`: the sum of a period
+    let time = |w: &str| {
+        month(w).is_some()
+            || weekday(w).is_some()
+            || w == "to"
+            || w.len() <= 4 && w.chars().all(|c| c.is_ascii_digit())
+    };
+    if words.iter().take(3).any(|w| is(w))
+        && words.iter().any(|w| time(w))
+        && words.iter().all(|w| is(w) || helper(w) || time(w))
+    {
+        return 2;
+    }
     if matches!(
         words.as_slice(),
         ["opening" | "closing", "balance" | "stock"] | ["brought" | "carried", "forward"]

@@ -45,11 +45,15 @@ impl Shift {
         };
         (y >= x).then_some((x, y))
     }
+    /// Whether a range stands beside what moves. When a list only gets rows, a range over all of it and more grows too.
+    fn beside(&self, a: u32, b: u32) -> bool {
+        (a < self.lo || b > self.hi) && !(self.n == 0 && a <= self.lo && b >= self.hi)
+    }
     /// `[row, column, row, column]` after the change.
     pub fn area(&self, m: [u32; 4], grow: bool) -> Option<[u32; 4]> {
         let k = usize::from(self.columns);
         let o = 1 - k;
-        if m[o] < self.lo || m[o + 2] > self.hi {
+        if self.beside(m[o], m[o + 2]) {
             return Some(m);
         }
         let mut out = m;
@@ -71,7 +75,7 @@ impl Shift {
                 let v = if self.columns { c } else { r };
                 v >= self.first && v < self.at
             });
-        formula::map_refs(f, |prefix, a, b| {
+        let out = formula::map_refs(f, |prefix, a, b| {
             let here = if prefix.is_empty() {
                 own
             } else {
@@ -108,7 +112,7 @@ impl Shift {
                 (Some(p), _) => (p.0, p.0),
                 _ => (self.lo, self.hi),
             };
-            if oa.min(ob) < self.lo || oa.max(ob) > self.hi {
+            if self.beside(oa.min(ob), oa.max(ob)) {
                 return Some((a, b));
             }
             match b {
@@ -127,7 +131,12 @@ impl Shift {
                     Some((put(a, p), Some(put(e, q))))
                 }
             }
-        })
+        });
+        if self.n < 0 && out.contains("#REF!") && !f.contains("#REF!") {
+            without_terms(&out)
+        } else {
+            out
+        }
     }
 }
 /// `'My sheet'!` to `My sheet`.
@@ -769,8 +778,134 @@ pub(crate) fn formula_of(inner: &str) -> Option<FormulaX> {
     })
 }
 
+/// `D5+#REF!+L5`, `SUM(D5,#REF!)`: a term whose cell is gone leaves the sum. Everything else stays broken, to be seen.
+fn without_terms(f: &str) -> String {
+    const GONE: &str = "#REF!";
+    let mut out = f.to_string();
+    let mut from = 0;
+    while let Some(k) = out[from..].find(GONE).map(|k| k + from) {
+        let end = k + GONE.len();
+        let before = out[..k].chars().next_back();
+        let after = out[end..].chars().next();
+        let plain = out[..k].chars().all(|c| c != '-' && c != '*' && c != '/');
+        match (before, after) {
+            (Some('+' | ','), None | Some('+' | ',' | ')')) if k >= 2 => {
+                out.replace_range(k - 1..end, "")
+            }
+            (None | Some('(' | '='), Some('+' | ',')) if plain => out.replace_range(k..end + 1, ""),
+            _ => from = end,
+        }
+        from = from.min(out.len());
+    }
+    out
+}
+/// What stands on cells alone and goes when its cells go: the element, and the one that holds them all.
+const HOLDERS: [(&str, &str); 6] = [
+    ("mergeCell", "mergeCells"),
+    ("hyperlink", "hyperlinks"),
+    ("conditionalFormatting", "conditionalFormattings"),
+    ("dataValidation", "dataValidations"),
+    ("ignoredError", "ignoredErrors"),
+    ("protectedRange", "protectedRanges"),
+];
+/// Where an element ends that starts with `t`; the reader stands right behind the tag.
+fn end_of(x: &str, t: &crate::xml::Tag) -> usize {
+    if t.kind == Kind::Empty {
+        return t.end;
+    }
+    let mut deep = 1;
+    let mut s = Scan::new(x);
+    s.at = t.end;
+    while let Some(n) = s.next() {
+        if n.name == t.name {
+            match n.kind {
+                Kind::Open => deep += 1,
+                Kind::Close => deep -= 1,
+                Kind::Empty => {}
+            }
+            if deep == 0 {
+                return n.end;
+            }
+        }
+    }
+    t.end
+}
+/// Takes out what stands on cells that are gone with a change: merged cells, rules, drop-downs, links, page breaks.
+fn without_gone(x: &str, sh: &Shift) -> String {
+    let left = |v: &str| {
+        v.split(' ')
+            .any(|p| formula::parse_range(p).is_none_or(|m| sh.area(m, true).is_some()))
+    };
+    let mut out = String::with_capacity(x.len());
+    let mut last = 0;
+    let mut s = Scan::new(x);
+    while let Some(t) = s.next() {
+        if t.kind == Kind::Close {
+            continue;
+        }
+        let gone = if t.name == "brk" && !sh.columns {
+            // a break stands above the row with its number
+            t.num("id")
+                .is_some_and(|id| id > sh.at && (id as i64) <= sh.at as i64 - sh.n)
+        } else if t.name == "mergeCell" {
+            let m = t.attr("ref").and_then(|v| formula::parse_range(&v));
+            m.is_some_and(|m| {
+                sh.area(m, false)
+                    .is_none_or(|m| m[0] == m[2] && m[1] == m[3])
+            })
+        } else if t.name == "autoFilter" || HOLDERS.iter().any(|h| h.0 == t.name) {
+            match t.attr("sqref").or_else(|| t.attr("ref")) {
+                Some(v) => !left(&v),
+                None => {
+                    // the newer kind has its cells in a tag of its own
+                    let mut inner = Scan::new(&x[t.end..end_of(x, &t)]);
+                    let at = inner.by_ref().find(|t| t.name == "sqref");
+                    at.is_some() && !left(&inner.text())
+                }
+            }
+        } else {
+            false
+        };
+        if gone {
+            out.push_str(&x[last..t.start]);
+            last = end_of(x, &t);
+            s.at = last;
+        }
+    }
+    if last == 0 {
+        return x.to_string();
+    }
+    out.push_str(&x[last..]);
+    // the count of what is left, and nothing around nothing
+    for name in HOLDERS.iter().map(|h| h.1).chain(["rowBreaks"]) {
+        let Some((a, b, end)) = Scan::new(&out)
+            .find(|t| t.name == name && t.kind == Kind::Open)
+            .map(|t| (t.start, t.end, end_of(&out, &t)))
+        else {
+            continue;
+        };
+        let item = HOLDERS.iter().find(|h| h.1 == name).map_or("brk", |h| h.0);
+        let inside = Scan::new(&out[b..end]).filter(|t| t.name == item && t.kind != Kind::Close);
+        let n = inside.count();
+        let tag = &out[a..b];
+        let tag = match n {
+            0 => String::new(),
+            _ if tag.contains(" count=") => with_attr(tag, "count", Some(&n.to_string())),
+            _ => continue,
+        };
+        out = if n == 0 {
+            out[..a].to_string() + &out[end..]
+        } else {
+            out[..a].to_string() + &tag + &out[b..]
+        };
+    }
+    out
+}
+
 /// Moves every `ref`, `sqref` and formula in a piece of XML that is not cells: rules, filters, links, tables, charts.
 pub(crate) fn follow(x: &str, sh: &Shift, name: &str, own: bool) -> String {
+    let kept = (own && sh.n < 0).then(|| without_gone(x, sh));
+    let x = kept.as_deref().unwrap_or(x);
     let mut out = String::with_capacity(x.len() + 64);
     let mut last = 0;
     let mut s = Scan::new(x);

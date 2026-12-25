@@ -4,6 +4,8 @@ mod blocks;
 mod calc;
 mod cross;
 mod detect;
+mod ditto;
+mod dress;
 mod formula;
 mod grid;
 mod join;
@@ -16,7 +18,7 @@ mod xml;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use model::{Region, Value};
 use std::collections::HashMap;
-pub use write::{write, Options};
+pub use write::{write, write_with_notes, Options};
 
 /// A workbook as read. `problem` says in plain words why nothing (or not everything) could be read.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +40,8 @@ pub struct Sheet {
     pub(crate) merges: Vec<[u32; 4]>,
     /// Heading rows Excel itself knows: tables and filters. Range and whether the last row is a total.
     pub(crate) known: Vec<([u32; 4], bool)>,
+    /// Cells that hold a mark for "the same as above": their value is the one above, the mark is here.
+    pub(crate) marks: HashMap<(u32, u32), String>,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Row {
@@ -105,6 +109,7 @@ pub fn read(name: &str, bytes: &[u8]) -> Book {
         problem: Some(e),
         ..Default::default()
     });
+    ditto::resolve(&mut book);
     book.name = name.rsplit(['/', '\\']).next().unwrap_or(name).to_string();
     book
 }

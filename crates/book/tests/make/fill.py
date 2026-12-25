@@ -4,7 +4,8 @@ The checks use openpyxl and LibreOffice, not only our own reader:
 1. every old record is still there and every new one can be read back;
 2. the file opens in openpyxl, and in LibreOffice without a new error value;
 3. a SUM that reached the last old row reaches the new rows;
-4. cells of other sheets, and of the same sheet outside the list, still hold what they held.
+4. cells of other sheets, and of the same sheet outside the list, still hold what they held;
+5. a new sheet has its own merged cells, totals, rules and titles, and nothing of last month (sheets.py).
 """
 import collections
 import copy
@@ -21,6 +22,7 @@ import zipfile
 
 import openpyxl
 
+import sheets
 from score import val
 from sound import problems
 
@@ -65,6 +67,10 @@ def blank(rec):
 def next_month(s):
     d = dt.date.fromisoformat(s[:10])
     return dt.date(d.year + d.month // 12, d.month % 12 + 1, min(d.day, 28))
+
+
+DAILY = {}
+KEEP = []
 
 
 def plans(region):
@@ -135,6 +141,18 @@ def plans(region):
                         o = dt.date.fromisoformat(n["cells"][d]["value"]["Date"])
                         n["cells"][d]["value"]["Date"] = (to.replace(day=min(o.day, 28)) if "onth" in step else to).isoformat()
                 yield "next", new
+                # a whole month, day by day
+                if "onth" in step and dated:
+                    more = []
+                    for k in range(12):
+                        n = clone(rows[-1 - k % min(len(rows), 7)], k + 1, False)
+                        n["cells"][p]["value"] = {"Date": to.replace(day=1).isoformat()}
+                        for d in dated:
+                            n["cells"][d]["value"] = {"Date": to.replace(day=1 + k // 3).isoformat()}
+                        more.append(n)
+                    DAILY[id(more)] = f[dated[0]]["heading"]
+                    KEEP.append(more)
+                    yield "monthdays", more
         return
     key = next((i for i in der), None)
     if key is None:
@@ -166,6 +184,10 @@ def plans(region):
     if not months:
         far = next_month(last).replace(day=3)
         yield "nextmonth", on(of, far)
+        more = [n for k in range(4) for n in on(of, next_month(last).replace(day=1 + k))]
+        DAILY[id(more)] = f[key]["heading"]
+        KEEP.append(more)
+        yield "monthdays", more
     who = [i for i in entity if i not in skip and any(isinstance(r["cells"][i]["value"], dict) and "Text" in r["cells"][i]["value"] for r in of)]
     if who:
         n = on(of[-1:], a)
@@ -203,6 +225,19 @@ def sums(path):
     return got
 
 
+def typed_sum(ws, at):
+    """A number typed under numbers of which it is the sum."""
+    m = re.match(r"([A-Z]+)(\d+)", at)
+    total, r = 0, int(m[2]) - 1
+    while r > 0:
+        v = ws[f"{m[1]}{r}"].value
+        total += v if isinstance(v, (int, float)) else 0
+        if total and abs(total - ws[at].value) < 0.01:
+            return True
+        r -= 1
+    return False
+
+
 def kept(a, b, changed):
     """Typed cells: the same everywhere on other sheets, and none lost on the sheet that was filled."""
     a, b = openpyxl.load_workbook(a), openpyxl.load_workbook(b)
@@ -215,7 +250,11 @@ def kept(a, b, changed):
             if x != y:
                 return f"{ws.title} changed: {[(k, x.get(k), y.get(k)) for k in {**x, **y} if x.get(k) != y.get(k)][:3]}"
         else:
-            left = collections.Counter(map(str, x.values())) - collections.Counter(map(str, y.values()))
+            # a count or a total typed under the records may say its new number
+            free = lambda v: sheets.number_text(v)[0] if sheets.number_text(v) else str(v)
+            left = collections.Counter(map(free, x.values())) - collections.Counter(map(free, y.values()))
+            gone = {free(v) for k, v in x.items() if y.get(k) != v and isinstance(v, (int, float)) and typed_sum(ws, k)}
+            left = {k: n for k, n in left.items() if k not in gone}
             if left:
                 return f"lost on {ws.title}: {list(left.items())[:3]}"
         widths = lambda w: {k: d.width for k, d in w.column_dimensions.items()}
@@ -257,8 +296,26 @@ def check(path, old, name, new, n):
     to = f"{out}/{base}.{n}.{name}.xlsx"
     if os.path.exists(to):
         os.remove(to)
+    parts = [new]
+    if name.endswith("days"):
+        # one day after the other, as the app does it
+        k = next(i for i, x in enumerate(old["fields"]) if x["heading"] == DAILY[id(new)])
+        by_day = collections.defaultdict(list)
+        for x in new:
+            by_day[str(x["cells"][k]["value"])].append(x)
+        parts = list(by_day.values())
+    at = path
+    for i, part in enumerate(parts):
+        json.dump(dict(region, rows=part), open(j, "w"))
+        r = subprocess.run([f"{programs}/fill", at, j, to], capture_output=True, text=True)
+        if r.returncode:
+            break
+        at = f"{out}/{base}.{n}.{name}.step"
+        if i + 1 < len(parts):
+            os.replace(to, at)
+    if at != path and os.path.exists(at):
+        os.remove(at)
     json.dump(region, open(j, "w"))
-    r = subprocess.run([f"{programs}/fill", path, j, to], capture_output=True, text=True)
     if r.returncode:
         return "refused: " + (r.stdout + r.stderr)[-300:].strip(), None
     try:
@@ -331,6 +388,16 @@ def check(path, old, name, new, n):
     if why:
         return why, to
     why = saved_sums(path, to)
+    if why:
+        return why, to
+    rows_at = lambda cells: [place(c["at"]) for r in cells for c in r["cells"] if c["at"]]
+    where, was_at = collections.defaultdict(set), collections.defaultdict(set)
+    for s, _, r in rows_at(g["rows"][i] for i in placed):
+        where[s].add(r)
+    for s, _, r in rows_at(old["rows"]):
+        was_at[s].add(r)
+    columns = {openpyxl.utils.column_index_from_string(c) for _, c, _ in rows_at(old["rows"])}
+    why = sheets.look(path, to, where, None if isinstance(old["layout"], dict) else was_at, columns)
     if why:
         return why, to
     # totals

@@ -16,6 +16,8 @@ pub(crate) struct Touched {
     pub cells: BTreeMap<String, BTreeMap<(u32, u32), bool>>,
     /// Sheets that were added: everything on them is new.
     pub new: BTreeSet<String>,
+    /// The same sheets, with what each was made from.
+    pub copied: Vec<crate::dress::Copied>,
 }
 
 type Area = [u32; 4];

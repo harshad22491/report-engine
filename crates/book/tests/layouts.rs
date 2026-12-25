@@ -33,6 +33,8 @@ fn books(set: &str, args: &[&str]) -> Option<String> {
     let script = match set {
         "made" => "make.py",
         "blocks" => "blocks.py",
+        "months" => "months.py",
+        "ditto" => "ditto.py",
         _ => "nasty.py",
     };
     python(script, &all)?;
@@ -72,6 +74,16 @@ fn nasty_layouts() {
 #[test]
 fn lists_in_blocks() {
     check("blocks", &["10", "1"]);
+}
+/// Month sheets with merged titles and totals, counts, rules, print areas, hidden rows, a list beside.
+#[test]
+fn dressed_month_sheets() {
+    check("months", &["10", "1"]);
+}
+/// Marks that stand for the value above.
+#[test]
+fn ditto_marks() {
+    check("ditto", &["10", "1"]);
 }
 /// Everything on one workbook: charts, pictures, rules, names, tables. Needs LibreOffice as well.
 #[test]

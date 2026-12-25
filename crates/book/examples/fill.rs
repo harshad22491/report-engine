@@ -9,7 +9,8 @@ fn main() {
         let options = book::Options {
             overwrite: args.iter().any(|a| a == "--overwrite"),
         };
-        let out = book::write(&bytes, &region, &region.rows, &options)?;
+        let (out, notes) = book::write_with_notes(&bytes, &region, &region.rows, &options)?;
+        notes.iter().for_each(|n| println!("{n}"));
         std::fs::write(&to, out).map_err(|e| e.to_string())
     };
     if let Err(e) = run() {

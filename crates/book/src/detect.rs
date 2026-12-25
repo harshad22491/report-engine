@@ -1127,7 +1127,11 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
         let numbers = (0..w)
             .filter(|j| full[i * w + j] && g.class_at(*r, cols[*j].c) == Class::Num)
             .count();
-        let texts = (0..w).filter(|j| full[i * w + j]).count() - numbers;
+        // a word over several merged cells is one word
+        let words = (0..w)
+            .filter(|j| full[i * w + j] && g.class_at(*r, cols[*j].c) != Class::Num)
+            .filter(|j| g.area(*r, cols[*j].c).is_none_or(|m| m[1] == cols[*j].c));
+        let texts = words.count().min(w - numbers);
         kind[i] = if count == 0 {
             Some(Kind::Other)
         } else if sums > 0 && (sums * 2 >= forms || said > 0) && texts <= 2 {

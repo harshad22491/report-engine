@@ -28,8 +28,18 @@ pub fn write(
     new: &[Record],
     options: &Options,
 ) -> Result<Vec<u8>, String> {
+    write_with_notes(book, region, new, options).map(|x| x.0)
+}
+/// The same, and in plain words what a person has to look at: a count or number on a new sheet that belonged to the old
+/// rows and could not be worked out for the new ones. Its cell is left blank.
+pub fn write_with_notes(
+    book: &[u8],
+    region: &Region,
+    new: &[Record],
+    options: &Options,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     if new.is_empty() {
-        return Ok(book.to_vec());
+        return Ok((book.to_vec(), vec![]));
     }
     let mut bytes = book.to_vec();
     // one sheet at a time: each step reads the workbook again as the step before left it
@@ -50,7 +60,8 @@ pub fn write(
         bytes = next;
         left = rest;
     }
-    crate::calc::refresh(&bytes, &touched)
+    let (bytes, notes) = crate::dress::dress(book, bytes, region, &mut touched)?;
+    Ok((crate::calc::refresh(&bytes, &touched)?, notes))
 }
 
 /// A sheet that was just added, still empty: its layout is known and need not be read from it.
@@ -132,6 +143,7 @@ fn step<'r>(
         samples: BTreeMap::new(),
         forms: vec![],
         serial: vec![],
+        again: BTreeMap::new(),
         touched,
     };
 
@@ -227,6 +239,7 @@ fn step<'r>(
         Some(i) => {
             job.samples = samples(&books[0], &places, i);
             job.forms = measure_forms(&books[0], &places, i);
+            job.again = again(&books[0], &places, i);
             if places[i].flat.table.body.is_empty() {
                 job.serial = places
                     .iter()
@@ -307,6 +320,32 @@ fn step<'r>(
         }
     }
 }
+/// Rows that were taken out of a sheet, in some columns or in all.
+struct Gone {
+    at: u32,
+    n: u32,
+    lo: u32,
+    hi: u32,
+}
+impl Gone {
+    fn follow(&self, t: &mut Table) {
+        if ends(t).is_none_or(|(a, b)| a < self.lo || b > self.hi) {
+            return;
+        }
+        let up = |r: u32| {
+            if r >= self.at + self.n {
+                r - self.n
+            } else {
+                r.min(self.at)
+            }
+        };
+        t.head = t.head.map(|h| (up(h.0), up(h.1)));
+        t.body.iter_mut().for_each(|l| l.r = up(l.r));
+        t.totals.retain(|r| *r < self.at || *r >= self.at + self.n);
+        t.totals.iter_mut().for_each(|r| *r = up(*r));
+        t.last_seen = up(t.last_seen);
+    }
+}
 /// The values of new records by column.
 fn values(p: &Place, new: &[&Record]) -> Vec<Vec<(u32, Value)>> {
     new.iter()
@@ -376,7 +415,7 @@ fn parts_of<'p, 'f>(places: &'p [Place<'f>], keys: &[usize], sheet: usize) -> Ve
     parts.sort_by_key(|p| p.body[0].r);
     parts
 }
-fn used(sheet: &Sheet, r: u32, c1: u32, c2: u32) -> bool {
+pub(crate) fn used(sheet: &Sheet, r: u32, c1: u32, c2: u32) -> bool {
     (c1..=c2).any(|c| {
         sheet
             .get(r, c)
@@ -477,6 +516,49 @@ fn label_of(p: &Place, keys: &[usize], row: Option<u32>) -> Vec<Value> {
         })
         .collect()
 }
+/// `D5+H5` with the cell of the next day behind the one of the last. `None` when the days are not named one by one.
+fn one_more(f: &str, days: (u32, u32), width: u32, by: i64) -> Option<String> {
+    let parts = formula::parts(f);
+    let col = |p: &formula::Part| match p {
+        formula::Part::Ref("", a, None) => Some((a.col?.0, a.row?.0)),
+        _ => None,
+    };
+    let sign = |p: Option<&formula::Part>| match p {
+        Some(formula::Part::Other(s)) if matches!(s.trim(), "+" | ",") => Some(s.to_string()),
+        _ => None,
+    };
+    let k = (2..parts.len()).find(|k| {
+        let on = |k: usize| parts.get(k).and_then(col);
+        let (Some((c, r)), Some((d, q))) = (on(*k), on(k - 2)) else {
+            return false;
+        };
+        (days.0..=days.1).contains(&c)
+            && d + width == c
+            && q == r
+            && sign(parts.get(k - 1)).is_some()
+    })?;
+    let (c, r) = col(&parts[k])?;
+    let next = (c as i64 + by) as u32;
+    if parts.iter().any(|p| col(p) == Some((next, r))) {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, p) in parts.into_iter().enumerate() {
+        match p {
+            formula::Part::Other(s) => out.push_str(s),
+            formula::Part::Ref(prefix, a, b) => {
+                out.push_str(prefix);
+                out.push_str(&formula::map_refs("A1", |_, _, _| Some((a, b))));
+            }
+        }
+        if i == k {
+            let s = formula::parts(f);
+            out.push_str(&sign(s.get(k - 1))?);
+            out.push_str(&formula::a1(r, next));
+        }
+    }
+    Some(out)
+}
 /// A formula that shows an error while its cells are still blank.
 fn risky(f: &str) -> bool {
     f.contains('/') && !f.to_ascii_uppercase().contains("IF")
@@ -522,6 +604,51 @@ fn measure_forms(book: &Book, places: &[Place], i: usize) -> Vec<Option<(String,
             })
         })
         .collect()
+}
+/// How the newest sheet writes a value that is the same as the one above: with a mark, or not at all (blank). Columns
+/// that write it in full are left out.
+fn again(book: &Book, places: &[Place], i: usize) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    if places[i].flat.cross.is_some() {
+        return out;
+    }
+    for k in 0..places[i].fields.len() {
+        let column = |p: &Place| {
+            let h = p.flat.fields.get(p.fields[k]?)?;
+            (!h.derived).then_some(h.c)
+        };
+        let Some(own) = column(&places[i]) else {
+            continue;
+        };
+        let order = std::iter::once(i).chain((0..places.len()).rev().filter(|j| *j != i));
+        for p in order.map(|j| &places[j]) {
+            let Some(c) = column(p) else { continue };
+            if p.flat.once.contains(&c) {
+                out.insert(own, String::new());
+                break;
+            }
+            let sheet = &book.sheets[p.flat.sheet];
+            let at = |r: u32| sheet.get(r, c).filter(|x| !x.value.is_blank());
+            let body = &p.flat.table.body;
+            let same = body.windows(2).filter(|w| {
+                let (a, b) = (at(w[0].r), at(w[1].r));
+                w[0].r + 1 == w[1].r && a.zip(b).is_some_and(|(a, b)| a.value == b.value)
+            });
+            let marks: Vec<Option<&String>> = same.map(|w| sheet.marks.get(&(w[1].r, c))).collect();
+            if marks.len() < 3 {
+                continue;
+            }
+            // the one used last, where it is the rule
+            let with = marks.iter().flatten().count();
+            if let Some(m) = marks.iter().rev().flatten().next() {
+                if with * 10 >= marks.len() * 8 {
+                    out.insert(own, m.to_string());
+                }
+            }
+            break;
+        }
+    }
+    out
 }
 fn samples(book: &Book, places: &[Place], i: usize) -> BTreeMap<u32, Value> {
     let mut out = BTreeMap::new();
@@ -584,7 +711,7 @@ fn covers(f: &Flat, kind: Period, day: NaiveDate) -> bool {
         },
     }
 }
-fn find(books: &[Book], region: &Region) -> Option<Family> {
+pub(crate) fn find(books: &[Book], region: &Region) -> Option<Family> {
     let mut all = join::families(books);
     if let Some(i) = all.iter().position(|f| f.region.id == region.id) {
         return Some(all.swap_remove(i));
@@ -636,6 +763,8 @@ struct Job<'a> {
     forms: Vec<Option<(String, u32, u32)>>,
     /// Columns that number the rows from 1, as the other sheets show, for a sheet that is still empty.
     serial: Vec<u32>,
+    /// Columns whose repeated values the newest sheet writes as a mark, or leaves blank.
+    again: BTreeMap<u32, String>,
     touched: &'a mut Touched,
 }
 impl Job<'_> {
@@ -767,9 +896,19 @@ impl Job<'_> {
         let (c1, c2) = all.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
         let is_total = |r: u32| parts.iter().any(|p| p.place.flat.table.totals.contains(&r));
         let after = |p: &Part| {
-            (p.body[p.body.len() - 1].r + 1..)
-                .take_while(|r| is_total(*r))
-                .count() as u32
+            let end = p.body[p.body.len() - 1].r + 1;
+            let n = (end..).take_while(|r| is_total(*r)).count() as u32;
+            // lines right under the total, with a free row before the next block, belong to it too
+            let next = parts.iter().map(|q| q.body[0].r).filter(|r| *r >= end);
+            let next = next.min().unwrap_or(u32::MAX);
+            let more = (end + n..next)
+                .take_while(|r| used(sheet, *r, c1, c2))
+                .count() as u32;
+            if n > 0 && end + n + more < next {
+                n + more
+            } else {
+                n
+            }
         };
         let first = part.body[0].r;
         let end = part.body[part.body.len() - 1].r;
@@ -929,33 +1068,6 @@ impl Job<'_> {
                         attrs: style_attr(x.style().unwrap_or(0)),
                         inner: format!("<f>{}</f>", escape(&moved(&f))),
                     };
-                } else if r > end
-                    && !matches!(sheet.get(r, c).map(|x| &x.value), Some(Value::Text(_)))
-                {
-                    // a total typed as a number: the sum of the new records
-                    let field = last
-                        .place
-                        .flat
-                        .fields
-                        .iter()
-                        .position(|h| !h.derived && h.c == c);
-                    let k =
-                        field.and_then(|f| last.place.fields.iter().position(|x| *x == Some(f)));
-                    let sum: Option<f64> = k.and_then(|k| {
-                        new.iter()
-                            .filter_map(|r| r.cells.get(k))
-                            .filter(|c| !c.value.is_blank())
-                            .map(|c| c.value.as_f64())
-                            .sum()
-                    });
-                    let style = x.style().unwrap_or(0);
-                    if !x.is_empty() {
-                        x = self.cell(
-                            &sum.map_or(Value::Null, |v| Value::Num((v * 1e6).round() / 1e6)),
-                            style,
-                            None,
-                        );
-                    }
                 }
                 s.put(q, c, x);
             }
@@ -1175,18 +1287,15 @@ impl Job<'_> {
             }
         }
         // ranges that end on the last row reach over the new ones
-        let grown = if stop.is_some() && need > free {
-            free
-        } else {
-            need
-        };
-        if grown > 0 && !(stop.is_some() && free == 0) {
+        // on a new sheet they still have its one row
+        let kept = u32::from(t.body.is_empty());
+        if need > kept && !(stop.is_some() && free <= kept) {
             let sh = Shift {
                 sheet: self.head.sheets[i].0.clone(),
                 columns: false,
-                at: from,
+                at: from + kept,
                 n: 0,
-                grow: grown,
+                grow: need - kept,
                 first,
                 lo: c1,
                 hi: c2,
@@ -1205,6 +1314,9 @@ impl Job<'_> {
                 .is_none_or(|x| x.attrs.is_empty() && x.cells.is_empty());
             if is_new && r != model {
                 s.row(r).attrs = drop_hidden(&model_row.attrs);
+            } else {
+                let shown = drop_hidden(&s.row(r).attrs);
+                s.row(r).attrs = shown;
             }
             for c in c1..=c2 {
                 let value = values
@@ -1285,6 +1397,31 @@ impl Job<'_> {
                 };
                 if value.is_blank() && have.is_some() {
                     continue;
+                }
+                if let Some(mark) = self.again.get(&c).filter(|_| !value.is_blank()) {
+                    let above = match k.checked_sub(1) {
+                        Some(q) => rows[q].iter().find(|v| v.0 == c).map(|v| v.1.clone()),
+                        // blank below its first row: the last one written holds
+                        None => t.body.iter().rev().find_map(|l| {
+                            let v = &sheet.get(l.r, c)?.value;
+                            (!v.is_blank()).then(|| v.clone())
+                        }),
+                    };
+                    let same = above.is_some_and(|v| match (&v, &value) {
+                        (Value::Text(t), Value::Date(_)) => {
+                            text::full_date(t, false).is_some_and(|d| d == value)
+                        }
+                        (a, b) => a == b,
+                    });
+                    if same {
+                        let v = match mark.is_empty() {
+                            true => Value::Null,
+                            false => Value::text(mark.as_str()),
+                        };
+                        let x = self.cell(&v, look, None);
+                        s.put(r, c, x);
+                        continue;
+                    }
                 }
                 let sample = recent
                     .iter()
@@ -1734,6 +1871,27 @@ impl Job<'_> {
         for (r, c, x) in new {
             s.put(r, c, x);
         }
+        // a total that names the days one by one, `D5+H5+L5`, names the new one too
+        let mut named = vec![];
+        for (r, row) in &s.rows {
+            for (c, x) in &row.cells {
+                if (a..a + width).contains(c) || (at..at + width).contains(c) {
+                    continue;
+                }
+                let Some(f) = formula_of(&x.inner).filter(|f| !f.text.is_empty()) else {
+                    continue;
+                };
+                if let Some(text) = one_more(&f.text, (a, a + width - 1), width, by) {
+                    named.push((*r, *c, x.inner.clone(), f.at, text));
+                }
+            }
+        }
+        for (r, c, inner, f, text) in named {
+            if let Some(x) = s.row(r).cells.get_mut(&c) {
+                x.inner = format!("{}<f>{}</f>{}", &inner[..f.0], escape(&text), &inner[f.1..]);
+            }
+            s.touched.insert((r, c), false);
+        }
         s.copy_widths(a, at, width);
         let merges: Vec<[u32; 4]> = s
             .merges()
@@ -1908,6 +2066,13 @@ impl Job<'_> {
         }
         self.pack.set(&to, s.text());
         self.touched.new.insert(to.clone());
+        self.touched.copied.push(crate::dress::Copied {
+            part: to.clone(),
+            from: old_name.clone(),
+            old,
+            new: day,
+            kind,
+        });
         self.pack.add_content_type(
             &to,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
@@ -1932,6 +2097,7 @@ impl Job<'_> {
         let mut flat = source.clone();
         flat.sheet = pos;
         let mut cut_done = false;
+        let mut wide = vec![];
         for t in &tables {
             let own = t.head == source.table.head && ends(t) == ends(&source.table);
             let part = |p: &Part| p.place.flat.table.head == t.head;
@@ -1952,12 +2118,14 @@ impl Job<'_> {
             if own {
                 flat.table.body.clear();
             }
-            if let Some((at, n)) = gone {
-                let up = |r: u32| if r >= at + n { r - n } else { r };
-                flat.table.head = flat.table.head.map(|h| (up(h.0), up(h.1)));
-                flat.table.body.iter_mut().for_each(|l| l.r = up(l.r));
-                flat.table.totals.iter_mut().for_each(|r| *r = up(*r));
-                flat.table.last_seen = up(flat.table.last_seen);
+            match gone {
+                Some(g) => g.follow(&mut flat.table),
+                None => wide.push(t),
+            }
+        }
+        for t in wide {
+            if let Some(g) = self.empty_rows(t, &mut s, pos) {
+                g.follow(&mut flat.table);
             }
         }
         // titles and lone dates above the lists
@@ -2065,7 +2233,7 @@ impl Job<'_> {
         };
         let gone = self
             .empty_list(&one, std::slice::from_ref(&one), s, pos)
-            .map_or(0, |g| g.1);
+            .map_or(0, |g| g.n);
         if broken(s) > before {
             return Err(NO.into());
         }
@@ -2079,13 +2247,7 @@ impl Job<'_> {
         Ok(())
     }
     /// Returns the first row taken out and how many.
-    fn empty_list(
-        &mut self,
-        t: &Table,
-        all: &[Table],
-        s: &mut SheetX,
-        pos: usize,
-    ) -> Option<(u32, u32)> {
+    fn empty_list(&mut self, t: &Table, all: &[Table], s: &mut SheetX, pos: usize) -> Option<Gone> {
         let (Some((c1, c2)), Some(first), Some(last)) = (
             ends(t),
             t.body.first().map(|l| l.r),
@@ -2094,26 +2256,43 @@ impl Job<'_> {
             return None;
         };
         let mut last = last;
-        let alone = !all.iter().any(|o| {
-            let Some((a, b)) = ends(o) else { return false };
-            (b < c1 || a > c2)
-                && o.body.last().is_some_and(|l| l.r >= first)
-                && o.head.is_some_and(|h| h.0 <= last)
-        });
+        // lists beside this one keep their rows: only the columns between them move
+        let (mut lo, mut hi) = (0, 16_383);
+        for o in all {
+            let Some((a, b)) = ends(o) else { continue };
+            let end = o.last_seen.max(o.body.last().map_or(0, |l| l.r));
+            if end >= first && o.head.is_some_and(|h| h.0 <= last) {
+                if b < c1 {
+                    lo = lo.max(b + 1);
+                } else if a > c2 {
+                    hi = hi.min(a - 1);
+                }
+            }
+        }
+        let alone = (lo, hi) == (0, 16_383);
+        let free = alone
+            || !s
+                .merges()
+                .iter()
+                .any(|m| m[2] > first && (m[1] < lo && m[3] >= lo || m[1] <= hi && m[3] > hi));
+        let part = Shift {
+            sheet: self.head.sheets[pos].0.clone(),
+            columns: false,
+            at: first,
+            n: 0,
+            grow: 0,
+            first,
+            lo,
+            hi,
+        };
         // totals between the records: the last group stays, its total still has rows to add up
         let inner = t.totals.iter().filter(|r| **r > first && **r < last).max();
         let group = inner.and_then(|q| t.body.iter().map(|l| l.r).find(|r| r > q));
         let count = last - first;
-        if let (true, Some(b)) = (alone, group) {
+        if let (true, Some(b)) = (free, group) {
             let sh = Shift {
-                sheet: self.head.sheets[pos].0.clone(),
-                columns: false,
-                at: first,
                 n: -((b - first) as i64),
-                grow: 0,
-                first,
-                lo: 0,
-                hi: 16_383,
+                ..part.clone()
             };
             self.close(pos, s.clone());
             self.shift(pos, s, &sh);
@@ -2121,9 +2300,8 @@ impl Job<'_> {
         }
         let sheet_rows: Vec<u32> = s.rows.range(first..=last).map(|r| *r.0).collect();
         for r in &sheet_rows {
-            let keep_formulas = *r == first || !alone;
             for c in c1..=c2 {
-                if !keep_formulas || s.cell(*r, c).is_some_and(|x| !x.has_formula()) {
+                if *r != first || s.cell(*r, c).is_some_and(|x| !x.has_formula()) {
                     s.clear(*r, c);
                 } else if s.cell(*r, c).is_some_and(|x| x.has_formula()) {
                     if let Some(x) = s.row(*r).cells.get_mut(&c) {
@@ -2134,26 +2312,59 @@ impl Job<'_> {
                     }
                 }
             }
+            if *r == first || !alone {
+                let row = s.row(*r);
+                row.attrs = drop_hidden(&row.attrs);
+            }
         }
-        if alone && last > first {
+        if free && last > first {
             let sh = Shift {
-                sheet: self.head.sheets[pos].0.clone(),
-                columns: false,
                 at: first + 1,
                 n: -((last - first) as i64),
-                grow: 0,
-                first,
-                lo: 0,
-                hi: 16_383,
+                ..part
             };
             // merged cells inside the records go with them
             self.close(pos, s.clone());
             self.shift(pos, s, &sh);
         }
-        if alone && count > 0 {
-            return Some((first + 1, count));
+        (free && count > 0).then_some(Gone {
+            at: first + 1,
+            n: count,
+            lo,
+            hi,
+        })
+    }
+    /// Rows of a list that hold nothing any more on the whole sheet, because something wide stands under two lists.
+    fn empty_rows(&mut self, t: &Table, s: &mut SheetX, pos: usize) -> Option<Gone> {
+        let (first, last) = (t.body.first()?.r, t.body.last()?.r);
+        let idle = |s: &SheetX, r: &u32| {
+            s.rows
+                .get(r)
+                .is_none_or(|x| x.cells.values().all(|x| x.is_empty()))
+        };
+        let n = (first + 1..=last).rev().take_while(|r| idle(s, r)).count() as u32;
+        if n == 0 {
+            return None;
         }
-        None
+        let at = last + 1 - n;
+        let sh = Shift {
+            sheet: self.head.sheets[pos].0.clone(),
+            columns: false,
+            at,
+            n: -(n as i64),
+            grow: 0,
+            first,
+            lo: 0,
+            hi: 16_383,
+        };
+        self.close(pos, s.clone());
+        self.shift(pos, s, &sh);
+        Some(Gone {
+            at,
+            n,
+            lo: 0,
+            hi: 16_383,
+        })
     }
     fn empty_days(&mut self, f: &Flat, s: &mut SheetX) {
         let Some(x) = &f.cross else { return };
@@ -2667,10 +2878,10 @@ fn runs(f: &Flat) -> Option<Vec<Vec<(u32, u32)>>> {
         .all(|w| w[1].iter().all(|l| w[0].iter().all(|r| l.0 + l.1 <= r.0)));
     clear.then_some(out)
 }
-fn ends(t: &Table) -> Option<(u32, u32)> {
+pub(crate) fn ends(t: &Table) -> Option<(u32, u32)> {
     Some((t.cols.first()?.c, t.cols.last()?.c))
 }
-fn style_attr(s: u32) -> String {
+pub(crate) fn style_attr(s: u32) -> String {
     if s == 0 {
         String::new()
     } else {
@@ -2877,7 +3088,13 @@ fn cased(like: &str, word: &str) -> String {
     }
 }
 /// A name or title that says one period, saying another: `JUL 26` to `AUG 26`. `None` when the old period is not in it.
-fn rename(s: &str, old: NaiveDate, new: NaiveDate, kind: Period, long: bool) -> Option<String> {
+pub(crate) fn rename(
+    s: &str,
+    old: NaiveDate,
+    new: NaiveDate,
+    kind: Period,
+    long: bool,
+) -> Option<String> {
     let cs: Vec<char> = s.chars().collect();
     let mut runs: Vec<(usize, usize, u8)> = vec![];
     let class = |c: char| {
@@ -3025,7 +3242,7 @@ fn last_of_month(d: NaiveDate) -> u32 {
         .unwrap_or(28)
 }
 /// A title over a list for the new period, when it says the old one.
-fn title_for(v: &Value, old: NaiveDate, new: NaiveDate, kind: Period) -> Option<Value> {
+pub(crate) fn title_for(v: &Value, old: NaiveDate, new: NaiveDate, kind: Period) -> Option<Value> {
     match v {
         Value::Date(d) if *d == old => Some(Value::Date(new)),
         Value::Date(d)

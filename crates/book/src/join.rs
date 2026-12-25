@@ -6,7 +6,7 @@ use crate::text::{self, readings, When};
 use crate::{formula, Book, Format};
 use chrono::{Datelike, NaiveDate};
 use model::{Cell, Field, Layout, Record, Region, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One list on one sheet, straightened, with what the writer needs to find its cells again.
 #[derive(Clone, Debug)]
@@ -36,6 +36,8 @@ pub(crate) struct Flat {
     pub over: Vec<Value>,
     /// Dates of headings that were written wrong, in words.
     notes: Vec<String>,
+    /// Columns whose value stands only on the first row it holds for.
+    pub once: Vec<u32>,
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Heading {
@@ -712,6 +714,7 @@ fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
                 marks: BTreeMap::new(),
                 over: vec![],
                 notes: vec![],
+                once: vec![],
             };
             if let Some(c) = &mut f.cross {
                 f.notes = std::mem::take(&mut c.notes);
@@ -738,6 +741,24 @@ fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
     for f in &mut out {
         let g = Grid::new(book, &book.sheets[f.sheet]);
         straighten(&g, f);
+    }
+    // a sheet with a few rows follows its sisters
+    let known: BTreeSet<String> = out
+        .iter()
+        .flat_map(|f| {
+            let name = |c: &u32| f.fields.iter().find(|h| h.c == *c && !h.derived);
+            f.once.iter().filter_map(name).map(|h| text::norm(&h.name))
+        })
+        .collect();
+    for f in out.iter_mut().filter(|f| f.cross.is_none()) {
+        let of: Vec<usize> = (0..f.table.cols.len().min(3))
+            .filter(|j| !f.once.contains(&f.table.cols[*j].c))
+            .filter(|j| known.contains(&text::norm(&f.fields[*j].name)))
+            .collect();
+        if !of.is_empty() && !f.rows.is_empty() {
+            let more = fill_down(&f.table, &mut f.rows, &of);
+            f.once.extend(more);
+        }
     }
     out
 }
@@ -915,7 +936,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 rows.push(t.cols.iter().map(|c| item(g, l.r, c.c)).collect::<Vec<_>>());
                 keys.push((l.r, None));
             }
-            fill_down(g, t, &mut rows);
+            f.once = fill_down(t, &mut rows, &[]);
         }
         Some(x) => {
             fields.extend(x.entity.iter().map(|i| Heading {
@@ -1021,9 +1042,10 @@ fn straighten(g: &Grid, f: &mut Flat) {
     f.keys = keys;
 }
 /// A date written only on the first line of its group holds for the lines below it.
-fn fill_down(g: &Grid, t: &Table, rows: &mut [Vec<Item>]) {
-    if rows.len() < 4 {
-        return;
+fn fill_down(t: &Table, rows: &mut [Vec<Item>], known: &[usize]) -> Vec<u32> {
+    let mut out = vec![];
+    if rows.len() < 4 && known.is_empty() {
+        return out;
     }
     for j in 0..t.cols.len().min(3) {
         let is_date = |i: &Item| class(&i.value) == Class::Date;
@@ -1033,11 +1055,14 @@ fn fill_down(g: &Grid, t: &Table, rows: &mut [Vec<Item>]) {
             .filter(|r| is_date(&r[j]))
             .filter_map(|r| day_of(&r[j].value))
             .collect();
+        // some write the day again now and then, or have a sheet with a few rows only
+        let again = dates.windows(2).filter(|w| w[1] == w[0]).count();
+        let sure = full * 10 <= rows.len() * 7 && dates.len() >= 2 && again * 4 <= dates.len();
         if full != dates.len()
-            || full * 10 > rows.len() * 7
-            || dates.len() < 2
+            || full == rows.len()
+            || !(sure || known.contains(&j))
             || !is_date(&rows[0][j])
-            || !dates.windows(2).all(|w| w[1] > w[0])
+            || !dates.windows(2).all(|w| w[1] >= w[0])
         {
             continue;
         }
@@ -1049,8 +1074,9 @@ fn fill_down(g: &Grid, t: &Table, rows: &mut [Vec<Item>]) {
                 now = r[j].clone();
             }
         }
-        let _ = g;
+        out.push(t.cols[j].c);
     }
+    out
 }
 fn day_of(v: &Value) -> Option<NaiveDate> {
     match v {
@@ -1246,6 +1272,24 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
         if noted == Some(k) {
             f.notes = parts.iter().flat_map(|p| p.notes.clone()).collect();
         }
+        // marks for the value above
+        let mut marks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (p, m) in parts.iter().zip(&maps) {
+            let sheet = &books[p.book].sheets[p.sheet];
+            let own = |i: &usize| m[*i] == k && !p.fields[*i].derived;
+            let Some(c) = (0..p.fields.len()).find(own).map(|i| p.fields[i].c) else {
+                continue;
+            };
+            for l in &p.table.body {
+                if let Some(mark) = sheet.marks.get(&(l.r, c)) {
+                    let on = marks.entry(mark.clone()).or_default();
+                    if on.last() != Some(&sheet.name) {
+                        on.push(sheet.name.clone());
+                    }
+                }
+            }
+        }
+        f.notes.extend(crate::ditto::note(&marks));
         fields.push(f);
     }
     let where_ = |p: &Flat| {
