@@ -615,6 +615,43 @@ async fn a_written_select_fills_the_report_and_is_proven_again_here() {
 }
 
 #[tokio::test]
+async fn hours_to_leave_the_server_alone() {
+    let dir = Folder::new("quiet");
+    let mut c = Client::start(&dir).await;
+    let info = c.ok("/api/setup/info", json!({})).await;
+    assert_eq!((&info["quiet"], &info["copy"]), (&Json::Null, &Json::Null));
+    for bad in [
+        json!({"from": "9", "to": "12:00"}),
+        json!({"from": "09:00", "to": ""}),
+    ] {
+        let (code, e) = c.ask("/api/setup/quiet", bad).await;
+        assert_eq!(code, 400, "{e}");
+    }
+    let to = json!({"from": "09:00", "to": "12:00"});
+    let info = c.ok("/api/setup/quiet", to.clone()).await;
+    assert_eq!(info["quiet"]["from"], "09:00:00", "{info}");
+    c.ok(
+        "/api/people/add",
+        json!({"name": "Binu", "password": "a long password"}),
+    )
+    .await;
+    c.ok(
+        "/api/login",
+        json!({"name": "Binu", "password": "a long password"}),
+    )
+    .await;
+    assert_eq!(c.ask("/api/setup/quiet", to).await.0, 403);
+    c.ok(
+        "/api/login",
+        json!({"name": "Asha", "password": "correct horse"}),
+    )
+    .await;
+    let info = c
+        .ok("/api/setup/quiet", json!({"from": "", "to": ""}))
+        .await;
+    assert_eq!(info["quiet"], Json::Null);
+}
+#[tokio::test]
 async fn files_that_are_not_workbooks_are_refused() {
     let dir = Folder::new("upload");
     let mut c = Client::start(&dir).await;

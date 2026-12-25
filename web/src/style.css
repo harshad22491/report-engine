@@ -74,6 +74,7 @@ main.waiting { opacity: .55; }
 .row.hours { align-items: flex-end; }
 .row.hours .field { width: 6.5rem; margin: 0; }
 .quiet-hours { margin-top: .9rem; }
+.quiet-hours p { margin: .5rem 0; }
 .row.end { justify-content: flex-end; }
 .row.tight { gap: .35rem; }
 .bar { align-items: flex-end; }
@@ -292,3 +293,4 @@ button.clock { min-height: 28px; padding: .1rem .6rem; font-size: .84rem; white-
 }
 @media print { .top, nav.bottom, .bar, .savebar, .notes { display: none !important; } }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: 2.5s !important; transition: none !important; } }
+@media (max-width: 720px) { .side .mini :is(th, td) { padding-left: .25rem; padding-right: .25rem; overflow-wrap: anywhere; } .side .mini code { font-size: .74rem; } }

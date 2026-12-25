@@ -98,7 +98,7 @@ class DayView {
         this.d = await app.back.call<Day>('renew', { report: this.d.report, day: this.d.day });
         this.draw();
         note('The figures are up to date.', 'good');
-      }), { class: 'quiet' }));
+      }), { class: 'small' }));
   }
   none() {
     const { d } = this;
