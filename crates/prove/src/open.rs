@@ -720,21 +720,28 @@ Setting up a company with an AI analyst, on this PC. The app needs no AI afterwa
 1. Ask the client for: a login that can only read, the old workbooks, and a written yes if an AI may see
    the data. Without that yes use --mask, and tell them what masking does not hide (docs/ANALYST.md).
 
-2. Make the work folder, outside the folder of the workbooks:
-     {me} open --db PLACE --books FOLDER --work WORK
-   PLACE is a file, a folder of CSV files, or mssql://user:password@server/database (postgres://, mysql://).
-   Better than a password on the command line: put the address in a variable and write --db env:NAME.
+2. Copy the tables. Everything after this works on the copy, never on the client's server:
+     {me} copy --db env:NAME
+     {me} copy --db env:NAME --out copy.db --tables LIST.txt --books FOLDER --not 09:00-13:00
+   The first line gives names and row counts only; choose from them with the client's IT. LIST.txt has one
+   table in a line (--all takes every table), --not names the busy hours. Read copy.db.txt: it says what was
+   left out. NAME is a variable with the address, mssql://user:password@server/database (postgres://,
+   mysql://), so that no password stands on the command line. Clear it afterwards and close the VPN.
+   Did the client give you a database file or a folder of CSV files? Then that is the copy.
+
+3. Make the work folder, outside the folder of the workbooks:
+     {me} open --db copy.db --books FOLDER --work WORK
    Add --mask for made-up names, --scale for amounts multiplied by a hidden number.
 
-3. Let the analyst work. `engine` must be on the PATH: {me}
+4. Let the analyst work. `engine` must be on the PATH: {me}
      cd WORK
      claude
      /setup-company
 
-4. Check and hand over, yourself (this prints the final state and writes the file for the app):
+5. Check and hand over, yourself (this prints the final state and writes the file for the app):
      {me} prove --work WORK --out proven.json
 
-Any other tool or a person can do step 3 as well: the method is in WORK/.claude/skills/setup-company/SKILL.md.
+Any other tool or a person can do step 4 as well: the method is in WORK/.claude/skills/setup-company/SKILL.md.
 "
     )
 }
