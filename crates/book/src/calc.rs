@@ -18,6 +18,8 @@ pub(crate) struct Touched {
     pub new: BTreeSet<String>,
     /// The same sheets, with what each was made from.
     pub copied: Vec<crate::dress::Copied>,
+    /// In plain words, what could not be worked out.
+    pub notes: Vec<String>,
 }
 
 type Area = [u32; 4];

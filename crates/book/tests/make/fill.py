@@ -133,6 +133,10 @@ def plans(region):
                 last = max(x["Date"] for x in v)
                 step = f[p]["heading"]
                 a = dt.date.fromisoformat(last)
+                on = sorted({dt.date.fromisoformat(x["Date"]) for x in v})
+                # `Mar-Apr`, `May-Jun`: two months on a sheet
+                two = "onth" in step and len(on) > 2 and all((b.month - a.month) % 12 == 2 for a, b in zip(on, on[1:]))
+                last = next_month(last).isoformat() if two else last
                 to = next_month(last) if "onth" in step else a + dt.timedelta(days=7 if "eek" in step else 1) if "ear" not in step else dt.date(a.year + 1, a.month, a.day)
                 new = [clone(rows[-1], i, False) for i in (1, 2, 3)]
                 for n in new:
@@ -154,11 +158,26 @@ def plans(region):
                     KEEP.append(more)
                     yield "monthdays", more
         return
-    key = next((i for i in der), None)
+    # the day is a column of its own when other sheets of the list are plain lines
+    sheet = [i for i in der if f[i]["heading"] in ("Month", "Sheet")]
+    key = next((i for i in der if i not in sheet), None)
+    own_day = key is None or f[key]["heading"] == "Group"
+    if own_day:
+        key = next(iter(dated), key)
     if key is None:
         return
-    measure = [i for i in own if i > key]
-    entity = [i for i in own if i < key]
+    word = lambda i: any(isinstance(r["cells"][i]["value"], dict) and "Text" in r["cells"][i]["value"] for r in rows)
+    if own_day:
+        entity = [i for i in range(len(f)) if i != key and i not in sheet and word(i)]
+        # a capacity: the same on every line of a name
+        said = lambda r, i: json.dumps(r["cells"][i]["value"])
+        fixed = lambda i: len({(tuple(said(r, e) for e in entity), said(r, i)) for r in rows if said(r, i) != '"Null"'}) <= len({tuple(said(r, e) for e in entity) for r in rows})
+        measure = [i for i in own if i != key and i not in entity]
+        entity += [i for i in measure if fixed(i)]
+        measure = [i for i in measure if i not in entity]
+    else:
+        measure = [i for i in own if i > key]
+        entity = [i for i in own if i < key]
     v = [r["cells"][key]["value"] for r in rows]
     if not all(isinstance(x, dict) and "Date" in x for x in v):
         return
@@ -173,6 +192,11 @@ def plans(region):
         for r in recs:
             n = blank(r)
             n["cells"][key]["value"] = {"Date": day.isoformat()}
+            for i in sheet:
+                if f[i]["heading"] == "Month":
+                    n["cells"][i]["value"] = {"Date": day.replace(day=1).isoformat()}
+                else:
+                    n["cells"][i]["value"] = copy.deepcopy(r["cells"][i]["value"])
             for m in measure:
                 c = n["cells"][m]
                 c["value"] = "Null" if f[m].get("formula") else bump(c["value"], 1)
@@ -196,7 +220,7 @@ def plans(region):
             if isinstance(t, dict) and "Text" in t:
                 t["Text"] = "Z" + t["Text"][1:] + "9"
         for i in entity:
-            if i not in who:
+            if i not in who and i not in der:
                 n[0]["cells"][i]["value"] = "Null"
         yield "entity", n
 
@@ -240,7 +264,9 @@ def typed_sum(ws, at):
 
 def kept(a, b, changed):
     """Typed cells: the same everywhere on other sheets, and none lost on the sheet that was filled."""
+    first = a
     a, b = openpyxl.load_workbook(a), openpyxl.load_workbook(b)
+    shown = openpyxl.load_workbook(first, data_only=True)
     typed = lambda ws: {c.coordinate: c.value for r in ws.iter_rows() for c in r if c.value is not None and c.data_type != "f"}
     for ws in a.worksheets:
         if ws.title not in b.sheetnames:
@@ -253,7 +279,7 @@ def kept(a, b, changed):
             # a count or a total typed under the records may say its new number
             free = lambda v: sheets.number_text(v)[0] if sheets.number_text(v) else str(v)
             left = collections.Counter(map(free, x.values())) - collections.Counter(map(free, y.values()))
-            gone = {free(v) for k, v in x.items() if y.get(k) != v and isinstance(v, (int, float)) and typed_sum(ws, k)}
+            gone = {free(v) for k, v in x.items() if y.get(k) != v and isinstance(v, (int, float)) and typed_sum(shown[ws.title], k)}
             left = {k: n for k, n in left.items() if k not in gone}
             if left:
                 return f"lost on {ws.title}: {list(left.items())[:3]}"
@@ -341,7 +367,8 @@ def check(path, old, name, new, n):
     names = [f["heading"] for f in old["fields"]]
     best, why = None, "list not found"
     for g in after:
-        have = [next((n for n in names if n.lower() == f["heading"].lower()), f["heading"]) for f in g["fields"]]
+        plain = lambda n: re.sub(r"[\W_]+", " ", n.lower()).strip()
+        have = [next((n for n in names if plain(n) == plain(f["heading"])), f["heading"]) for f in g["fields"]]
         if len(have) == len(names) and old['layout'] == 'SheetPerPeriod' and not all(h in have for h in names):
             have = names
         if not all(h in have for h in names):
@@ -380,6 +407,9 @@ def check(path, old, name, new, n):
     at = [f["heading"] for f in g["fields"]]
     for i, f in enumerate(old["fields"]):
         if f.get("formula") and f["formula"][1] > 0.9 and f["heading"] in at:
+            if old["rows"] and not old["rows"][-1]["cells"][i]["at"]:
+                # the newest sheet has no such column any more
+                continue
             k = at.index(f["heading"])
             if not all(g["rows"][r]["cells"][k]["formula"] for r in placed):
                 return f"no formula in {f['heading']} of a new row", to

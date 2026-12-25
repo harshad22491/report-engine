@@ -122,7 +122,12 @@ impl Shift {
                         return Some((a, b));
                     };
                     let grow = !inside || (fix_a && fix_b);
-                    let (p, q) = if x == y && !(grow && x == self.first) {
+                    // the total right under the last row, over that row alone
+                    let under = own
+                        && !self.columns
+                        && y + 1 == self.at
+                        && from.is_some_and(|f| f.0 == self.at);
+                    let (p, q) = if x == y && !(grow && (x == self.first || under)) {
                         let p = self.point(x)?;
                         (p, p)
                     } else {

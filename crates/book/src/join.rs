@@ -8,6 +8,9 @@ use chrono::{Datelike, NaiveDate};
 use model::{Cell, Field, Layout, Record, Region, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub(crate) mod spans;
+mod ways;
+
 /// One list on one sheet, straightened, with what the writer needs to find its cells again.
 #[derive(Clone, Debug)]
 pub(crate) struct Flat {
@@ -44,6 +47,8 @@ pub(crate) struct Heading {
     pub name: String,
     pub c: u32,
     pub derived: bool,
+    /// The day or the name of lists laid out in different ways: a column here, a heading there.
+    pub role: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct Item {
@@ -75,7 +80,8 @@ fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |x| x.0)
 }
 /// The period each name stands for, judged by all names together.
-fn name_periods(names: &[String]) -> Vec<Option<(Period, When)>> {
+/// `near`: a year the names can only be close to.
+fn name_periods(names: &[String], near: Option<i32>) -> Vec<Option<(Period, When)>> {
     let kind = |w: &When| {
         Some(match (w.y, w.m, w.d, w.week) {
             (_, _, _, Some(_)) => Period::Week,
@@ -89,10 +95,17 @@ fn name_periods(names: &[String]) -> Vec<Option<(Period, When)>> {
     let all: Vec<Vec<(Period, When)>> = names
         .iter()
         .map(|n| {
-            readings(n)
+            let far = |w: &When| w.y.zip(near).is_some_and(|(y, n)| (y - n).abs() > 3);
+            let r: Vec<_> = readings(n)
                 .into_iter()
                 .filter_map(|w| Some((kind(&w)?, w)))
-                .collect()
+                .collect();
+            let good: Vec<_> = r.iter().filter(|x| !far(&x.1)).cloned().collect();
+            if good.is_empty() {
+                r
+            } else {
+                good
+            }
         })
         .collect();
     // how many different periods a reading gives over the names with the same other words
@@ -116,7 +129,8 @@ fn name_periods(names: &[String]) -> Vec<Option<(Period, When)>> {
             seen.push(k);
         }
     }
-    all.into_iter()
+    let mut out: Vec<Option<(Period, When)>> = all
+        .into_iter()
         .zip(names)
         .map(|(r, name)| {
             let mut best: Option<(usize, (Period, When))> = None;
@@ -130,18 +144,75 @@ fn name_periods(names: &[String]) -> Vec<Option<(Period, When)>> {
                 {
                     continue;
                 }
-                if best.as_ref().is_none_or(|b| n > b.0) {
+                // `03 March`, `04 April`: the number of the month, not a day
+                let number = |b: &(usize, (Period, When))| {
+                    n == b.0 && n > 1 && p == Period::Month && b.1 .1.m == b.1 .1.d
+                };
+                if best.as_ref().is_none_or(|b| n > b.0 || number(b)) {
                     best = Some((n, (p, w)));
                 }
             }
             best.map(|b| b.1)
         })
-        .collect()
+        .collect();
+    // half a month among whole ones, or halves of every month: sheets of a month all the same
+    let part = |p: &(Period, When)| p.0 == Period::Week && p.1.days.is_some();
+    let long = |w: &When| w.days.is_some_and(|(a, b)| b - a >= 12);
+    let known: Vec<(Period, When)> = out.iter().flatten().cloned().collect();
+    for x in out.iter_mut().flatten().filter(|x| part(x)) {
+        let mut of = known.iter().filter(|k| k.1.rest == x.1.rest);
+        let all_long = of.clone().filter(|k| part(k)).all(|k| long(&k.1));
+        if all_long || of.any(|k| k.0 == Period::Month) {
+            x.0 = Period::Month;
+            x.1.d = None;
+        }
+    }
+    out
 }
 
+/// `Losses 04`, `Losses 05`: sheets with the number of the month whose dates they hold.
+fn numbered(book: &Book, periods: &mut [Option<(Period, When)>]) {
+    let own = |s: &crate::Sheet| -> Option<(String, u32)> {
+        let name = s.name.trim();
+        let word = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let m: u32 = name[word.len()..].parse().ok()?;
+        let day = |x: &crate::Raw| match x.value.as_date() {
+            None => match &x.value {
+                Value::Text(t) => text::full_date(t, false).and_then(|v| v.as_date()),
+                _ => None,
+            },
+            d => d,
+        };
+        // the first date of every row
+        let d: Vec<NaiveDate> = s
+            .rows
+            .iter()
+            .filter_map(|r| r.cells.iter().find_map(day))
+            .collect();
+        let good = d.iter().filter(|d| d.month() == m).count();
+        let is = word.chars().any(|c| c.is_alphabetic()) && good >= 3 && good * 10 >= d.len() * 8;
+        is.then(|| (text::norm(word), m))
+    };
+    let all: Vec<_> = book.sheets.iter().map(own).collect();
+    let rest = |i: usize| all[i].as_ref().map(|x| x.0.clone());
+    for i in 0..all.len() {
+        if periods[i].is_some() {
+            continue;
+        }
+        let same = (0..all.len()).filter(|j| rest(*j) == rest(i)).count();
+        if let Some((word, m)) = all[i].as_ref().filter(|_| same > 1) {
+            let when = When {
+                m: Some(*m),
+                rest: word.clone(),
+                ..Default::default()
+            };
+            periods[i] = Some((Period::Month, when));
+        }
+    }
+}
 pub(crate) fn families(books: &[Book]) -> Vec<Family> {
     let book_names: Vec<String> = books.iter().map(|b| stem(&b.name).to_string()).collect();
-    let book_periods = name_periods(&book_names);
+    let book_periods = name_periods(&book_names, None);
     let mut flats: Vec<Flat> = vec![];
     for (bi, book) in books.iter().enumerate() {
         flats.extend(flatten(book, bi, book_periods[bi].as_ref().map(|x| &x.1)));
@@ -169,6 +240,15 @@ pub(crate) fn families(books: &[Book]) -> Vec<Family> {
             }
         }
     }
+    let kin = ways::kin(&mut flats);
+    let mut house: Vec<Option<(usize, usize)>> = vec![None; flats.len()];
+    for (bi, book) in books.iter().enumerate() {
+        let of: Vec<usize> = (0..flats.len()).filter(|i| flats[*i].book == bi).collect();
+        let own: Vec<Flat> = of.iter().map(|i| flats[*i].clone()).collect();
+        for (i, h) in of.iter().zip(ways::houses(book, &own)) {
+            house[*i] = h.map(|h| (bi, h));
+        }
+    }
     // files that differ only by their period hold the same lists
     let book_key: Vec<String> = (0..books.len())
         .map(|i| match &book_periods[i] {
@@ -188,6 +268,8 @@ pub(crate) fn families(books: &[Book]) -> Vec<Family> {
         })
         .collect();
     let mut groups: Vec<(Vec<usize>, Vec<String>)> = vec![];
+    // lists that go on under a remark: the remark is no title
+    let mut plain: Vec<usize> = vec![];
     for (i, f) in flats.iter().enumerate() {
         let mine: Vec<String> = f
             .fields
@@ -198,8 +280,25 @@ pub(crate) fn families(books: &[Book]) -> Vec<Family> {
         let mut best: Option<(f64, usize)> = None;
         for (k, (parts, names)) in groups.iter().enumerate() {
             let first = &flats[parts[0]];
+            if kin[i].is_some() && kin[i] == kin[parts[0]] {
+                best = Some((10.0, k));
+                continue;
+            }
+            let last = &flats[parts[parts.len() - 1]];
+            if (last.book, last.sheet) == (f.book, f.sheet) && ways::goes_on(last, f) {
+                best = Some((9.5, k));
+                plain.extend([parts[parts.len() - 1], i]);
+                continue;
+            }
+            if house[i].is_some() && house[i] == house[parts[0]] {
+                let own = |p: &&usize| (flats[**p].book, flats[**p].sheet) == (f.book, f.sheet);
+                if !parts.iter().any(|p| own(&p)) && best.is_none() {
+                    best = Some((8.0, k));
+                }
+                continue;
+            }
             if book_key[first.book] != book_key[f.book]
-                || first.cross.is_some() != f.cross.is_some()
+                || first.cross.as_ref().map(|c| c.name) != f.cross.as_ref().map(|c| c.name)
             {
                 continue;
             }
@@ -265,6 +364,10 @@ pub(crate) fn families(books: &[Book]) -> Vec<Family> {
             }
             None => groups.push((vec![i], mine)),
         }
+    }
+    for i in plain {
+        flats[i].table.titles.clear();
+        flats[i].title = None;
     }
     let mut slots: Vec<Option<Flat>> = flats.into_iter().map(Some).collect();
     let mut out: Vec<Family> = vec![];
@@ -340,43 +443,71 @@ fn renamed(all: &[&Flat], old: &Flat, new: &Flat) -> Vec<(usize, usize)> {
             .iter()
             .position(|h| !h.derived && text::norm(&h.name) == text::norm(n))
     };
+    let column = |n: &str| -> Vec<&Item> {
+        all.iter()
+            .filter_map(|f| Some((f, place(f, n)?)))
+            .flat_map(|(f, k)| f.rows.iter().map(move |r| &r[k]))
+            .filter(|x| !x.value.is_blank())
+            .collect()
+    };
+    let both = |x: &str, y: &str| {
+        all.iter()
+            .any(|f| place(f, x).is_some() && place(f, y).is_some())
+    };
+    let start = |s: &str| {
+        text::norm(s.rsplit(" / ").next().unwrap_or(s))
+            .chars()
+            .next()
+    };
+    let free = |i: usize| i < b.len() && to[i].is_none() && !new.fields[i].derived;
     let mut out = vec![];
-    for i in 0..b.len() {
-        if to[i].is_some() || new.fields[i].derived {
+    let mut i = 0;
+    while i < b.len() {
+        if !free(i) {
+            i += 1;
             continue;
         }
+        let n = (i..).take_while(|k| free(*k)).count();
         let before = if i == 0 {
             Some(0)
         } else {
             to[i - 1].map(|k| k + 1)
         };
-        let after = if i + 1 == b.len() {
+        let after = if i + n == b.len() {
             Some(a.len())
         } else {
-            to[i + 1]
+            to[i + n]
         };
+        let own = i;
+        i += n;
         let (Some(j), Some(k)) = (before, after) else {
             continue;
         };
-        if j + 1 != k || old.fields[j].derived || to.contains(&Some(j)) || opposite(&a[j], &b[i]) {
+        if j + n != k {
             continue;
         }
-        if all
-            .iter()
-            .any(|f| place(f, &a[j]).is_some() && place(f, &b[i]).is_some())
-        {
-            continue;
-        }
-        let column = |n: &str| -> Vec<&Item> {
-            all.iter()
-                .filter_map(|f| Some((f, place(f, n)?)))
-                .flat_map(|(f, k)| f.rows.iter().map(move |r| &r[k]))
-                .filter(|x| !x.value.is_blank())
-                .collect()
+        let pairs: Vec<(usize, usize)> = (0..n).map(|d| (own + d, j + d)).collect();
+        // several at once: `SMALL MEDIUM LARGE` to `S M L`
+        let like = |p: &&(usize, usize)| start(&b[p.0]) == start(&a[p.1]);
+        let kinds = |i: usize, j: usize| same_kind(&column(&a[j]), &column(&b[i]));
+        // or their values say which is which
+        let plain = || {
+            let of = |p: &(usize, usize)| {
+                (own..own + n).all(|i| i == p.0 && kinds(i, p.1) || i != p.0 && !kinds(i, p.1))
+            };
+            pairs.iter().all(of)
         };
-        if same_kind(&column(&a[j]), &column(&b[i])) {
-            out.push((i, j));
+        if n > 1 && pairs.iter().filter(like).count() * 2 < n && !plain() {
+            continue;
         }
+        let good = |(i, j): &(usize, usize)| {
+            !old.fields[*j].derived
+                && !to.contains(&Some(*j))
+                && !opposite(&a[*j], &b[*i])
+                && !both(&a[*j], &b[*i])
+                && kinds(*i, *j)
+        };
+        out.extend(pairs.into_iter().filter(good));
     }
     out
 }
@@ -597,7 +728,6 @@ fn title_when(t: &Table) -> Option<When> {
 
 fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
     let names: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
-    let periods = name_periods(&names);
     // months seen in the dates of the workbook
     let mut seen: BTreeMap<(i32, u32), usize> = BTreeMap::new();
     for s in &book.sheets {
@@ -644,6 +774,11 @@ fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
         }
         seen.iter().max_by_key(|(_, n)| **n).map(|(k, _)| k.0)
     };
+    let usual = seen.iter().max_by_key(|(_, n)| **n).map(|(k, _)| k.0);
+    let near = name_year.or(fy).or(usual).or(book.saved);
+    let periods = name_periods(&names, near);
+    let mut periods = periods;
+    numbered(book, &mut periods);
     // sheets run from December into January
     let mut turn = 0;
     let mut before = 0;
@@ -738,6 +873,14 @@ fn flatten(book: &Book, bi: usize, book_when: Option<&When>) -> Vec<Flat> {
         }
     }
     sisters(book, &mut out);
+    // one name's block apart from the others
+    let names: Vec<cross::Names> = out
+        .iter()
+        .filter_map(|f| cross::Names::of(&f.table, f.cross.as_ref()?))
+        .collect();
+    for f in out.iter_mut().filter(|f| f.cross.is_none()) {
+        f.cross = names.iter().find_map(|n| cross::alone(&f.table, n));
+    }
     for f in &mut out {
         let g = Grid::new(book, &book.sheets[f.sheet]);
         straighten(&g, f);
@@ -931,6 +1074,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 name: name(c),
                 c: c.c,
                 derived: false,
+                role: false,
             }));
             for l in &t.body {
                 rows.push(t.cols.iter().map(|c| item(g, l.r, c.c)).collect::<Vec<_>>());
@@ -943,6 +1087,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 name: name(&t.cols[*i]),
                 c: t.cols[*i].c,
                 derived: false,
+                role: false,
             }));
             let first = x
                 .days
@@ -954,6 +1099,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 name: x.name.into(),
                 c: first,
                 derived: true,
+                role: false,
             });
             for (j, m) in x.measures.iter().enumerate() {
                 let c = x
@@ -965,6 +1111,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                     name: m.clone(),
                     c,
                     derived: false,
+                    role: false,
                 });
             }
             for l in &t.body {
@@ -1018,6 +1165,7 @@ fn straighten(g: &Grid, f: &mut Flat) {
                 name: name.clone(),
                 c: 0,
                 derived: true,
+                role: false,
             });
             for (row, k) in rows.iter_mut().zip(&keys) {
                 row.push(Item {
@@ -1057,7 +1205,9 @@ fn fill_down(t: &Table, rows: &mut [Vec<Item>], known: &[usize]) -> Vec<u32> {
             .collect();
         // some write the day again now and then, or have a sheet with a few rows only
         let again = dates.windows(2).filter(|w| w[1] == w[0]).count();
-        let sure = full * 10 <= rows.len() * 7 && dates.len() >= 2 && again * 4 <= dates.len();
+        let free = rows.len() - full;
+        let sure = full * 10 <= rows.len() * 7 && dates.len() >= 2 && again * 4 <= dates.len()
+            || again == 0 && free >= 3 && free * 10 >= rows.len();
         if full != dates.len()
             || full == rows.len()
             || !(sure || known.contains(&j))
@@ -1093,7 +1243,8 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
     let same_sheet = parts
         .iter()
         .all(|p| p.sheet == parts[0].sheet && p.book == parts[0].book);
-    add_period(&mut parts, many_books);
+    let on: Vec<&str> = book.sheets.iter().map(|s| s.name.as_str()).collect();
+    add_period(&mut parts, many_books, &on);
 
     // fields in the order of the first list, later ones slipped in behind their neighbour
     let mut names: Vec<String> = parts[0].fields.iter().map(|h| h.name.clone()).collect();
@@ -1122,7 +1273,12 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
                 other.push((text::norm(&new[i]), k));
             }
             let k = match t.or(old).as_ref() {
-                Some(k) if from[*k].derived == p.fields[i].derived => *k,
+                Some(k)
+                    if from[*k].derived == p.fields[i].derived
+                        || from[*k].role && p.fields[i].role =>
+                {
+                    *k
+                }
                 _ => {
                     names.push(new[i].clone());
                     from.push(p.fields[i].clone());
@@ -1180,7 +1336,7 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
                 Some(s) => s.1 += 1,
                 None => said[*k].push((h.name.clone(), 1)),
             }
-            if heads[*k].name.is_empty() {
+            if heads[*k].name.is_empty() || heads[*k].derived && !h.derived {
                 heads[*k] = h.clone();
             }
         }
@@ -1264,7 +1420,7 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
     let noted = heads
         .iter()
         .position(|h| h.derived && h.name.ends_with("Date"))
-        .or(heads.iter().position(|h| h.derived));
+        .or(heads.iter().position(|h| h.derived || h.role));
     for (k, (h, col)) in heads.iter().zip(columns.iter_mut()).enumerate() {
         let percent_text = give_type(h, col, |i| &parts[home[i]].ctx);
         let mut f = field(books, &parts, &home, h, col, percent_text);
@@ -1322,9 +1478,12 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
         }
     }
     let first = &parts[0];
+    let houses = !same_sheet && !many_books && parts.iter().all(|p| p.period.is_none());
     let per_period = !same_sheet
-        || (first.period.is_some() && first.cross.is_none() && heads.iter().any(|h| h.derived));
-    let layout = match &first.cross {
+        || (first.period.is_some()
+            && parts[latest].cross.is_none()
+            && heads.iter().any(|h| h.derived));
+    let layout = match &parts[latest].cross {
         Some(_) => Layout::Cross {
             measures: (0..w)
                 .filter(|k| measured.contains(k))
@@ -1348,6 +1507,7 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
                 format!("{} {k}", w.rest)
             }
         }
+        _ if houses => "sheets".to_string(),
         _ => books[first.book].sheets[first.sheet].name.clone(),
     };
     let region = Region {
@@ -1365,7 +1525,7 @@ fn family(books: &[Book], mut parts: Vec<Flat>) -> Family {
 }
 
 /// Adds the period of the sheet, file or title as a field of its own.
-fn add_period(parts: &mut [Flat], many_books: bool) {
+fn add_period(parts: &mut [Flat], many_books: bool, names: &[&str]) {
     let taken = |parts: &[Flat], n: &str| {
         parts.iter().any(|p| {
             p.fields
@@ -1384,6 +1544,7 @@ fn add_period(parts: &mut [Flat], many_books: bool) {
                 name: name.clone(),
                 c: 0,
                 derived: true,
+                role: false,
             });
             for r in &mut p.rows {
                 r.push(Item {
@@ -1393,7 +1554,9 @@ fn add_period(parts: &mut [Flat], many_books: bool) {
             }
         }
     };
-    let crossed = parts[0].cross.as_ref().is_some_and(|c| c.name != "Group");
+    let crossed = parts
+        .iter()
+        .any(|p| p.cross.as_ref().is_some_and(|c| c.name != "Group"));
     let day = |c: &Ctx| c.day().map(Value::Date).unwrap_or_default();
     let month = |c: &Ctx| {
         c.m.and_then(|m| NaiveDate::from_ymd_opt(c.year_of(m)?, m, 1))
@@ -1479,6 +1642,9 @@ fn add_period(parts: &mut [Flat], many_books: bool) {
                 .collect();
             push(parts, "Date", v);
         }
+    } else if on.len() > 1 && !many_books {
+        let v = parts.iter().map(|p| Value::text(names[p.sheet])).collect();
+        push(parts, "Sheet", v);
     } else if parts
         .iter()
         .all(|p| p.title.as_ref().is_some_and(|t| t.full().is_some()))
@@ -1508,7 +1674,9 @@ fn add_period(parts: &mut [Flat], many_books: bool) {
             .collect();
         push(parts, "Month", v);
     }
-    if !cut {
+    let named = |p: &Flat| p.cross.as_ref().is_some_and(|c| c.name == "Group");
+    let one = |v: &Vec<usize>| v.len() == 1 || v.iter().all(|i| named(&parts[*i]));
+    if !cut || on.values().all(one) {
         return;
     }
     // a day or a name in the line over each block

@@ -112,6 +112,13 @@ pub(crate) fn find(g: &Grid, t: &Table, ctx: &Ctx) -> Option<Cross> {
         ] {
             for us in [false, true] {
                 if let Some(c) = try_level(g, t, ctx, k, how, us) {
+                    // `01/02` over a sheet for February is no 2nd of January
+                    let own = |b: &&Block| {
+                        b.key
+                            .as_date()
+                            .is_some_and(|d| ctx.m.is_none_or(|m| m == d.month()))
+                    };
+                    let good = !us || c.days.iter().filter(own).count() * 10 >= c.days.len() * 9;
                     let n = c
                         .days
                         .iter()
@@ -119,7 +126,7 @@ pub(crate) fn find(g: &Grid, t: &Table, ctx: &Ctx) -> Option<Cross> {
                         .sum::<usize>()
                         * 1000
                         + c.days.len();
-                    if best.as_ref().is_none_or(|b| n > b.0) {
+                    if good && best.as_ref().is_none_or(|b| n > b.0) {
                         best = Some((n, c));
                     }
                 }
@@ -547,6 +554,75 @@ fn groups(t: &Table) -> Option<Cross> {
         name: "Group",
         notes: vec![],
     })
+}
+/// What the lists with names across of one workbook have in common.
+pub(crate) struct Names {
+    entity: Vec<String>,
+    measures: Vec<String>,
+}
+impl Names {
+    pub fn of(t: &Table, c: &Cross) -> Option<Self> {
+        let norm = |i: &usize| text::norm(&heading(&t.cols[*i]));
+        (c.name == "Group").then(|| Names {
+            entity: c.entity.iter().map(norm).collect(),
+            measures: c.measures.iter().map(|m| text::norm(m)).collect(),
+        })
+    }
+}
+/// A block for one or two names that stands alone, below or beside those of `like`.
+pub(crate) fn alone(t: &Table, like: &Names) -> Option<Cross> {
+    let n = like.entity.len();
+    let w = like.measures.len();
+    let head = |i: usize| text::norm(&heading(&t.cols[i]));
+    if t.cols.len() < n + w || (0..n).any(|i| head(i) != like.entity[i]) {
+        return None;
+    }
+    let rest: Vec<usize> = (n..t.cols.len()).collect();
+    let cross = |days: Vec<Block>, measures: Vec<String>| Cross {
+        entity: (0..n).collect(),
+        measures,
+        days,
+        months: false,
+        name: "Group",
+        notes: vec![],
+    };
+    let block = |name: &str, cols: &[usize]| Block {
+        key: Value::text(name),
+        was: None,
+        cols: cols.iter().map(|i| Some(*i)).collect(),
+    };
+    let short = |s: &str| {
+        s.chars().any(|c| c.is_alphabetic())
+            && s.split_whitespace().count() < 5
+            && text::total(s) == 0
+    };
+    // the name in a line over the block
+    if rest.len() == w && rest.iter().zip(&like.measures).all(|(i, m)| head(*i) == *m) {
+        let name = t.titles.first().filter(|s| short(s))?;
+        let words = rest.iter().map(|i| heading(&t.cols[*i])).collect();
+        return Some(cross(vec![block(name, &rest)], words));
+    }
+    // the name in the headings
+    if rest.len() % w != 0 {
+        return None;
+    }
+    let depth = t.cols[0].levels.len();
+    let under = |i: usize| show(&t.cols[i].levels[depth - 1]);
+    let over = |i: usize| (0..depth - 1).rev().map(move |k| &t.cols[i].levels[k]);
+    let name = |i: usize| over(i).map(show).find(|s| !s.is_empty());
+    let mut days = vec![];
+    for cols in rest.chunks(w) {
+        let who = name(cols[0]).filter(|s| short(s))?;
+        let good = cols
+            .iter()
+            .zip(&like.measures)
+            .all(|(i, m)| text::norm(&under(*i)) == *m && name(*i).is_none_or(|x| x == who));
+        if !good {
+            return None;
+        }
+        days.push(block(&who, cols));
+    }
+    Some(cross(days, rest[..w].iter().map(|i| under(*i)).collect()))
 }
 fn value_is_text(g: &Grid, t: &Table, cols: &[usize]) -> bool {
     let mut n = [0usize; 4];

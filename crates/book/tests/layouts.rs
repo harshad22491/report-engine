@@ -35,6 +35,7 @@ fn books(set: &str, args: &[&str]) -> Option<String> {
         "blocks" => "blocks.py",
         "months" => "months.py",
         "ditto" => "ditto.py",
+        "across" => "across.py",
         _ => "nasty.py",
     };
     python(script, &all)?;
@@ -84,6 +85,21 @@ fn dressed_month_sheets() {
 #[test]
 fn ditto_marks() {
     check("ditto", &["10", "1"]);
+}
+/// Days, machines, people or houses across the sheet, one block each, and month sheets that differ in that.
+#[test]
+fn across_the_sheet() {
+    check("across", &["10", "1"]);
+}
+/// Three periods written one after the other, each into the book the write before gave: a total after each month, week
+/// or day inside one sheet, and month sheets with a hidden column that is nearly empty.
+#[test]
+fn period_after_period() {
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chain");
+    let _ = std::fs::remove_dir_all(&to);
+    let programs = programs().to_string_lossy().into_owned();
+    let said = python("chain.py", &[&to.to_string_lossy(), &programs, "15", "1"]);
+    assert!(said.is_none_or(|t| t.contains("right")));
 }
 /// Everything on one workbook: charts, pictures, rules, names, tables. Needs LibreOffice as well.
 #[test]

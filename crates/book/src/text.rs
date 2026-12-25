@@ -10,6 +10,10 @@ pub(crate) struct When {
     pub week: Option<u32>,
     /// `1-7 Jul`: more than one day.
     pub span: bool,
+    /// `Apr 1-15`: the first and last day.
+    pub days: Option<(u32, u32)>,
+    /// `Mar-Apr`: the last month, when more than one; 99 for `Jul-`, which has no end yet.
+    pub until: Option<u32>,
     /// Everything that is not part of the date, small letters.
     pub rest: String,
     /// Read as month/day instead of day/month.
@@ -41,6 +45,165 @@ pub(crate) const MONTHS: [&str; 12] = [
     "november",
     "december",
 ];
+/// The months in other languages, small letters.
+const TONGUES: [[&str; 12]; 10] = [
+    [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ],
+    [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ],
+    [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ],
+    [
+        "januar",
+        "februar",
+        "märz",
+        "april",
+        "mai",
+        "juni",
+        "juli",
+        "august",
+        "september",
+        "oktober",
+        "november",
+        "dezember",
+    ],
+    [
+        "gennaio",
+        "febbraio",
+        "marzo",
+        "aprile",
+        "maggio",
+        "giugno",
+        "luglio",
+        "agosto",
+        "settembre",
+        "ottobre",
+        "novembre",
+        "dicembre",
+    ],
+    [
+        "januari",
+        "februari",
+        "maret",
+        "april",
+        "mei",
+        "juni",
+        "juli",
+        "agustus",
+        "september",
+        "oktober",
+        "november",
+        "desember",
+    ],
+    [
+        "januari",
+        "februari",
+        "maart",
+        "april",
+        "mei",
+        "juni",
+        "juli",
+        "augustus",
+        "september",
+        "oktober",
+        "november",
+        "december",
+    ],
+    [
+        "ocak", "şubat", "mart", "nisan", "mayıs", "haziran", "temmuz", "ağustos", "eylül", "ekim",
+        "kasım", "aralık",
+    ],
+    [
+        "enero",
+        "pebrero",
+        "marso",
+        "abril",
+        "mayo",
+        "hunyo",
+        "hulyo",
+        "agosto",
+        "setyembre",
+        "oktubre",
+        "nobyembre",
+        "disyembre",
+    ],
+    [
+        "styczeń",
+        "luty",
+        "marzec",
+        "kwiecień",
+        "maj",
+        "czerwiec",
+        "lipiec",
+        "sierpień",
+        "wrzesień",
+        "październik",
+        "listopad",
+        "grudzień",
+    ],
+];
+/// Names of months that are other words as well: they count beside numbers or alone.
+const ALSO_WORDS: [&str; 9] = [
+    "mars", "mart", "mai", "mei", "maj", "mayo", "luty", "ocak", "maret",
+];
+/// The letters without their accents, as many type them: `marco`, `fevrier`.
+fn bare(w: &str) -> String {
+    w.chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'ę' => 'e',
+            'í' | 'î' | 'ı' => 'i',
+            'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ş' | 'ś' => 's',
+            'ğ' => 'g',
+            'ń' => 'n',
+            'ź' => 'z',
+            c => c,
+        })
+        .collect()
+}
+/// How many letters of a name stand for the month: `Abr`, `Dez`.
+fn short(m: &str) -> String {
+    m.chars().take(3).collect()
+}
 fn month(w: &str) -> Option<u32> {
     if w == "sept" {
         return Some(9);
@@ -52,6 +215,91 @@ fn month(w: &str) -> Option<u32> {
         .iter()
         .position(|m| *m == w || (w.len() == 3 && m.starts_with(w)))
         .map(|i| i as u32 + 1)
+}
+/// The month a word of another language names, `with` what stands beside it in the same text.
+fn foreign(w: &str, with: Beside) -> Option<u32> {
+    if w.len() < 3 {
+        return None;
+    }
+    let plain = bare(w);
+    let full = |m: &&str| *m == w || bare(m) == plain;
+    let hit = TONGUES.iter().find_map(|t| t.iter().position(|m| full(&m)));
+    if let Some(i) = hit {
+        let doubt = ALSO_WORDS.contains(&w) || plain == "marco";
+        return (!doubt || with != Beside::Words).then_some(i as u32 + 1);
+    }
+    let kept = match with {
+        // `Set 26`, `Out 26`: short words that are others as well
+        Beside::Year => true,
+        Beside::Numbers => !matches!(w, "set" | "out" | "des" | "mag" | "gen" | "jui"),
+        _ => false,
+    };
+    if !kept || w.chars().count() != 3 || w == "jui" {
+        return (w == "juil" && with != Beside::Words).then_some(7);
+    }
+    TONGUES[..6]
+        .iter()
+        .find_map(|t| t.iter().position(|m| bare(&short(m)) == plain))
+        .map(|i| i as u32 + 1)
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Beside {
+    Nothing,
+    /// One number that can only be a year.
+    Year,
+    Numbers,
+    Words,
+}
+thread_local! {
+    /// The language the workbook being written names its months in; `abril` is two of them.
+    static TONGUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Sets the language of the months from the texts of a workbook.
+pub(crate) fn learn_months<'a>(texts: impl Iterator<Item = &'a str>) {
+    let mut n = [0usize; TONGUES.len() + 1];
+    for t in texts {
+        for w in t.to_lowercase().split(|c: char| !c.is_alphabetic()) {
+            if w.len() < 3 {
+                continue;
+            }
+            let has = |m: &[&str; 12]| m.iter().any(|m| bare(m) == bare(w));
+            n[0] += has(&MONTHS) as usize;
+            for (i, t) in TONGUES.iter().enumerate() {
+                n[i + 1] += has(t) as usize;
+            }
+        }
+    }
+    TONGUE.set((0..n.len()).rev().max_by_key(|i| n[*i]).unwrap_or(0));
+}
+/// The word for month `to` where `w` stands for month `from`, in the same language and as long or short.
+/// `None` when `w` does not name `from`.
+pub(crate) fn month_word(w: &str, from: u32, to: u32, long: bool) -> Option<String> {
+    let low = w.to_lowercase();
+    let (a, b) = (from.checked_sub(1)? as usize, to.checked_sub(1)? as usize);
+    let plain = bare(&low);
+    let mut all = vec![&MONTHS];
+    all.extend(&TONGUES);
+    let mut order = vec![TONGUE.get()];
+    order.extend(0..all.len());
+    for k in order {
+        let names = all[k];
+        if low == names[a] || bare(names[a]) == plain {
+            let cut = k == 0 && a == 4 && !long;
+            // without accents where the old word leaves them out
+            let accents = names[a] == low && names[a] != bare(names[a]) || !names[b].is_ascii();
+            let to = if names[a] != low && accents {
+                bare(names[b])
+            } else {
+                names[b].to_string()
+            };
+            return Some(if cut { short(&to) } else { to });
+        }
+        let brief = low.chars().count() == 3 && bare(&short(names[a])) == plain;
+        if brief {
+            return Some(short(names[b]));
+        }
+    }
+    (low == "sept" && from == 9).then(|| short(MONTHS[b]))
 }
 pub(crate) fn weekday(w: &str) -> Option<u32> {
     let w = w.trim().trim_end_matches('.').to_lowercase();
@@ -67,6 +315,26 @@ pub(crate) fn weekday(w: &str) -> Option<u32> {
     .iter()
     .position(|d| *d == w || (w.len() >= 3 && w.len() <= 5 && d.starts_with(&w)))
     .map(|i| i as u32)
+}
+/// What else a text holds than the word from `a` to `b`.
+fn beside(cs: &[char], a: usize, b: usize) -> Beside {
+    let rest: String = cs[..a].iter().chain(&[' ']).chain(&cs[b..]).collect();
+    let words: Vec<&str> = rest
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !matches!(*w, "de" | "del" | "di"))
+        .collect();
+    let digits = |w: &str| w.chars().all(|c| c.is_ascii_digit());
+    match words.as_slice() {
+        [] => Beside::Nothing,
+        [w] if digits(w)
+            && w.parse()
+                .is_ok_and(|n: u32| year(n, w.len()).is_some() && n > 19) =>
+        {
+            Beside::Year
+        }
+        w if w.iter().all(|w| digits(w)) => Beside::Numbers,
+        _ => Beside::Words,
+    }
 }
 /// Tokens, each with the separator text in front of it.
 fn tokens(s: &str) -> Vec<(String, Tok)> {
@@ -100,6 +368,7 @@ fn tokens(s: &str) -> Vec<(String, Tok)> {
                 continue;
             }
             let k = month(&t)
+                .or_else(|| foreign(&t, beside(&cs, j0, i)))
                 .map(Tok::Month)
                 .or(weekday(&t).map(|_| Tok::Day))
                 .unwrap_or(Tok::Word(t));
@@ -139,6 +408,14 @@ pub(crate) fn readings(s: &str) -> Vec<When> {
     {
         // the name of the weekday adds nothing
         t.retain(|x| x.1 != Tok::Day);
+    }
+    // `15 de abril de 2026`
+    let of = |x: &Tok| matches!(x, Tok::Word(w) if matches!(w.as_str(), "de" | "del"));
+    for i in (1..t.len().saturating_sub(1)).rev() {
+        let date = |x: &Tok| matches!(x, Tok::Num(..) | Tok::Month(_));
+        if of(&t[i].1) && date(&t[i - 1].1) && date(&t[i + 1].1) {
+            t.remove(i);
+        }
     }
     let mut out: Vec<When> = vec![];
     let word = |x: &Tok| match x {
@@ -199,13 +476,34 @@ pub(crate) fn readings(s: &str) -> Vec<When> {
                         out.push(when(Some(y), Some(*m), Some(d), i, e));
                     }
                 }
-                [(_, Tok::Month(m)), (_, Tok::Num(b, lb)), (_, Tok::Num(c, lc))] => {
-                    if let (Some(d), Some(y)) = (day(*b, *lb), year(*c, *lc)) {
-                        out.push(when(Some(y), Some(*m), Some(d), i, e));
-                    }
+                [(_, Tok::Month(m)), (_, Tok::Num(b, lb)), (s2, Tok::Num(c, lc))] => {
+                    let one = day(*b, *lb)
+                        .zip(year(*c, *lc))
+                        .map(|(d, y)| when(Some(y), Some(*m), Some(d), i, e));
+                    // `Apr 1-15`: the first half of April, unless the sheets around it say 2015
+                    let half = day(*b, *lb)
+                        .zip(day(*c, *lc))
+                        .filter(|(a, b)| a < b && matches!(s2.trim(), "-" | "–"))
+                        .map(|(d, to)| {
+                            let y = t.get(e).and_then(|x| match x.1 {
+                                Tok::Num(n, l) => year(n, l),
+                                _ => None,
+                            });
+                            When {
+                                span: true,
+                                days: Some((d, to)),
+                                ..when(y, Some(*m), Some(d), i, e + y.is_some() as usize)
+                            }
+                        });
+                    let spaced = t[i + 1].0.contains(' ');
+                    out.extend(
+                        if spaced { [half, one] } else { [one, half] }
+                            .into_iter()
+                            .flatten(),
+                    );
                 }
                 [(_, Tok::Num(a, la)), (_, Tok::Num(b, lb)), (_, Tok::Month(m))] if a < b => {
-                    if let (Some(d), Some(_)) = (day(*a, *la), day(*b, *lb)) {
+                    if let (Some(d), Some(to)) = (day(*a, *la), day(*b, *lb)) {
                         let y = t.get(e).and_then(|x| {
                             if let Tok::Num(n, l) = x.1 {
                                 year(n, l)
@@ -215,6 +513,7 @@ pub(crate) fn readings(s: &str) -> Vec<When> {
                         });
                         out.push(When {
                             span: true,
+                            days: Some((d, to)),
                             ..when(y, Some(*m), Some(d), i, e + y.is_some() as usize)
                         });
                     }
@@ -222,6 +521,9 @@ pub(crate) fn readings(s: &str) -> Vec<When> {
                 [(_, Tok::Num(a, la)), (_, Tok::Month(m))] => {
                     if let Some(d) = day(*a, *la) {
                         out.push(when(None, Some(*m), Some(d), i, e));
+                    }
+                    if a == m && *la == 2 {
+                        out.push(when(None, Some(*m), None, i, e));
                     }
                     if let Some(y) = year(*a, *la).filter(|_| *la == 4 || *a >= 20) {
                         out.push(when(Some(y), Some(*m), None, i, e));
@@ -276,7 +578,24 @@ pub(crate) fn readings(s: &str) -> Vec<When> {
                     }
                     out.insert(0, w);
                 }
-                [(_, Tok::Month(m))] => out.push(when(None, Some(*m), None, i, e)),
+                [(_, Tok::Month(m)), (s1, Tok::Month(b))]
+                    if (*b + 12 - *m) % 12 <= 6
+                        && b != m
+                        && matches!(s1.trim(), "-" | "–" | "/" | "&") =>
+                {
+                    let y = t.get(e).and_then(|x| match x.1 {
+                        Tok::Num(n, l) => year(n, l),
+                        _ => None,
+                    });
+                    out.push(When {
+                        until: Some(*b),
+                        ..when(y, Some(*m), None, i, e + y.is_some() as usize)
+                    });
+                }
+                [(_, Tok::Month(m))] => out.push(When {
+                    until: (t.len() == 1 && s.trim_end().ends_with(['-', '–'])).then_some(99),
+                    ..when(None, Some(*m), None, i, e)
+                }),
                 [(_, Tok::Num(a, 8))] => {
                     let (y, m, d) = (a / 10000, a / 100 % 100, a % 100);
                     let (d2, m2, y2) = (a / 1_000_000, a / 10_000 % 100, a % 10_000);

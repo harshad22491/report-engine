@@ -218,9 +218,12 @@ def look(before, after, placed, month_sheets=None, columns=None):
             behind = blocks([r for r in t0 if r > max(rec)])
             now = blocks([r for r in t1 if r > max(mine)])
             if len(rec) and not [r for r in t0 if min(rec) < r < max(rec)]:
-                if now != behind:
+                # a total that was typed there may be a formula here
+                foot = [r for (r, c), v in o.cells.items() if r > max(rec) and (r, c) not in o.formulas and isinstance(v, float)]
+                if now != behind and not (foot and now <= behind + blocks(sorted(set(foot)))):
                     return f"{n}: {now} total blocks behind the rows, {behind} on {src}"
-                if [r for r in t1 if min(mine) <= r <= max(mine)]:
+                among = [r for (r, c), v in o.cells.items() if min(rec) < r < max(rec) and r not in rec and isinstance(v, float)]
+                if not among and [r for r in t1 if min(mine) <= r <= max(mine)]:
                     return f"{n}: a total between the new rows"
                 gap0 = min([r for r in t0 if r > max(rec)], default=0) - max(rec)
                 gap1 = min([r for r in t1 if r > max(mine)], default=0) - max(mine)

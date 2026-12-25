@@ -5,12 +5,14 @@ use crate::detect::{Line, Table};
 use crate::grid::{follow, formula_of, prefix_of, CellX, SheetX, Shift};
 use crate::join::{self, align, Family, Flat, Period};
 use crate::pack::{relation, rels_name, with_attr, Pack};
-use crate::text::{self, readings, MONTHS};
+use crate::text::{self, readings};
 use crate::xml::{escape, Kind, Scan};
 use crate::{formula, Book, Format, Sheet};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use model::{Record, Region, Value};
 use std::collections::BTreeMap;
+
+mod turns;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -60,7 +62,9 @@ pub fn write_with_notes(
         bytes = next;
         left = rest;
     }
-    let (bytes, notes) = crate::dress::dress(book, bytes, region, &mut touched)?;
+    let (bytes, more) = crate::dress::dress(book, bytes, region, &mut touched)?;
+    let mut notes = std::mem::take(&mut touched.notes);
+    notes.extend(more);
     Ok((crate::calc::refresh(&bytes, &touched)?, notes))
 }
 
@@ -72,6 +76,8 @@ struct Made {
     fields: Vec<Option<usize>>,
     /// What the line over its first block says, when the list is cut into blocks.
     label: Option<(Vec<usize>, Vec<Value>)>,
+    /// Further blocks with other names across, still empty too.
+    others: Vec<(Flat, Vec<Option<usize>>)>,
 }
 type Step<'r> = (Vec<u8>, Vec<&'r Record>, Option<Made>);
 /// A pay month that starts on the 26th: the first day that already belongs to the next sheet.
@@ -92,6 +98,10 @@ fn month_of(day: NaiveDate, turn: Option<u32>) -> NaiveDate {
         first
     }
 }
+/// The days of a sheet that holds a part of a month.
+fn half(f: &Flat) -> Option<(u32, u32)> {
+    f.period.as_ref().filter(|p| p.0 == Period::Month)?.1.days
+}
 /// The place of one list on one sheet.
 struct Place<'a> {
     flat: &'a Flat,
@@ -99,6 +109,16 @@ struct Place<'a> {
     fields: Vec<Option<usize>>,
 }
 
+/// Whether the record's name stands over a block with names across.
+fn named(f: &Flat, fields: &[Option<usize>], r: &Record) -> bool {
+    let of = |c: &crate::cross::Cross| {
+        let k = fields.iter().position(|x| *x == Some(c.entity.len()))?;
+        let name = text::norm(&show(&r.cells.get(k)?.value));
+        Some(c.days.iter().any(|b| text::norm(&show(&b.key)) == name))
+    };
+    let c = f.cross.as_ref().filter(|c| c.name == "Group");
+    c.and_then(of) == Some(true)
+}
 fn step<'r>(
     bytes: &[u8],
     region: &Region,
@@ -114,6 +134,18 @@ fn step<'r>(
         return Err(p.clone());
     }
     let books = [book];
+    let texts = |s: &Sheet| -> Vec<String> {
+        let first = s.rows.iter().take(6).flat_map(|r| &r.cells);
+        first
+            .filter_map(|x| match &x.value {
+                Value::Text(t) if t.len() < 90 => Some(t.to_string()),
+                _ => None,
+            })
+            .chain([s.name.clone()])
+            .collect()
+    };
+    let said: Vec<String> = books[0].sheets.iter().flat_map(texts).collect();
+    text::learn_months(said.iter().map(|t| t.as_str()));
     let family = find(&books, region).ok_or("This list was not found in the workbook.")?;
     let mut places: Vec<Place> = family
         .parts
@@ -126,6 +158,18 @@ fn step<'r>(
     if let Some(m) = &mut made {
         let at = books[0].sheets.iter().position(|s| s.name == m.name);
         m.flat.sheet = at.ok_or("The new sheet was not found again.")?;
+        let sheet = m.flat.sheet;
+        m.others.iter_mut().for_each(|o| o.0.sheet = sheet);
+        // of blocks with names across the lowest that gets a record, so that the others stay where they are
+        if !m.others.is_empty() {
+            let mut all = std::mem::take(&mut m.others);
+            all.push((m.flat.clone(), m.fields.clone()));
+            all.sort_by_key(|(f, _)| (f.table.head, ends(&f.table)));
+            let asked = |x: &(Flat, Vec<Option<usize>>)| new.iter().any(|r| named(&x.0, &x.1, r));
+            let k = all.iter().rposition(asked).unwrap_or(0);
+            (m.flat, m.fields) = all.remove(k);
+            m.others = all;
+        }
     }
     let made = made;
     if let Some(m) = &made {
@@ -142,8 +186,10 @@ fn step<'r>(
         options,
         samples: BTreeMap::new(),
         forms: vec![],
-        serial: vec![],
+        serial: BTreeMap::new(),
         again: BTreeMap::new(),
+        recent: vec![],
+        like: None,
         touched,
     };
 
@@ -157,10 +203,10 @@ fn step<'r>(
         f.derived
             && f.heading != "Section"
             && f.heading != "Group"
+            && f.heading != "Sheet"
             && !family.said.iter().any(names)
     });
     let first = new[0];
-    let crossed = places[0].flat.cross.as_ref();
     let day_of = |r: &Record| {
         derived
             .and_then(|i| r.cells.get(i))
@@ -182,10 +228,31 @@ fn step<'r>(
         .iter()
         .find_map(|p| turn(p.flat))
         .filter(|_| kind == Some(Period::Month));
+    // sheets for half a month: the row's own day says which
+    let halves = places.iter().any(|p| half(p.flat).is_some());
+    let own_day = |r: &Record| -> Option<u32> {
+        let own = region.fields.iter().zip(&r.cells);
+        own.filter(|(f, _)| !f.derived || f.heading == "Date")
+            .find_map(|(_, c)| Some(c.value.as_date()?.day()))
+    };
+    let in_half = |f: &Flat, r: &Record| match (half(f), own_day(r)) {
+        (Some((a, b)), Some(d)) => a <= d && (d <= b || b >= 28),
+        _ => true,
+    };
+    // a sheet for each house: the row says which
+    let by_sheet = region
+        .fields
+        .iter()
+        .position(|f| f.derived && f.heading == "Sheet");
     let home = |r: &Record| -> Option<usize> {
         let day = period(r);
-        let days = crossed.is_some_and(|c| c.name != "Group");
-        if days {
+        let days = |p: &Place| p.flat.cross.as_ref().is_some_and(|c| c.name != "Group");
+        if let Some(i) = by_sheet {
+            let name = r.cells.get(i).map(|c| show(&c.value)).unwrap_or_default();
+            let on = |p: &Place| books[0].sheets[p.flat.sheet].name.trim() == name.trim();
+            return places.iter().rposition(on);
+        }
+        if places.iter().any(days) {
             let day = day?;
             let has = |p: &Place| {
                 p.flat
@@ -211,7 +278,12 @@ fn step<'r>(
                 } else {
                     day?
                 };
-                places.iter().position(|p| covers(p.flat, k, day))
+                let on = |p: &Place| covers(p.flat, k, day) && in_half(p.flat, r);
+                // names across in several blocks: the one with this name
+                places
+                    .iter()
+                    .position(|p| on(p) && named(p.flat, &p.fields, r))
+                    .or_else(|| places.iter().position(on))
             }
         }
     };
@@ -231,9 +303,15 @@ fn step<'r>(
     let (mine, rest): (Vec<&Record>, Vec<&Record>) = new.iter().partition(|r| match &made {
         Some(m) => {
             same_sheet_new(kind, Some(m.day), at(r))
+                && in_half(&m.flat, r)
+                && (m.others.is_empty() || named(&m.flat, &m.fields, r))
                 && m.label.as_ref().is_none_or(|(k, l)| said_by(r, k) == *l)
         }
-        None => home(r) == to && (to.is_some() || same_sheet_new(kind, at(first), at(r))),
+        None => {
+            let early = |r: &Record| own_day(r).map(|d| d < 16);
+            let side = !halves || early(first) == early(r);
+            home(r) == to && (to.is_some() || side && same_sheet_new(kind, at(first), at(r)))
+        }
     });
     match to {
         Some(i) => {
@@ -241,22 +319,20 @@ fn step<'r>(
             job.forms = measure_forms(&books[0], &places, i);
             job.again = again(&books[0], &places, i);
             if places[i].flat.table.body.is_empty() {
-                job.serial = places
-                    .iter()
-                    .rfind(|p| p.flat.table.body.len() >= 3 && p.flat.cross.is_none())
-                    .map_or(vec![], |p| {
-                        let mut t = p.flat.table.clone();
-                        let block = t.body[0].section.clone();
-                        t.body.retain(|l| l.section == block);
-                        let sheet = &books[0].sheets[p.flat.sheet];
-                        let one = |c: &u32| {
-                            let x = sheet.get(t.body[0].r, *c);
-                            x.is_some_and(|x| x.value.as_f64() == Some(1.0))
-                        };
-                        serial_columns(sheet, &t).into_iter().filter(one).collect()
-                    });
+                job.serial = turns::serials(&books[0], &places);
+                let to = &places[i].flat.table;
+                let same = |p: &&Place| {
+                    let t = &p.flat.table;
+                    let names = |t: &Table| t.cols.iter().map(heading).collect::<Vec<_>>();
+                    t.body.len() >= 4 && ends(t) == ends(to) && names(t) == names(to)
+                };
+                job.like = places.iter().rfind(same).map(|p| {
+                    let rows = p.flat.table.body.iter().rev().take(30);
+                    (p.flat.sheet, rows.map(|l| l.r).collect())
+                });
             }
             if places[i].flat.cross.is_none() {
+                job.left_out(region, &places[i], &mine);
                 let keys = label_fields(&places, region, &family, i);
                 if !keys.is_empty() && made.is_none() {
                     // the parts under one label row each; one label at a time
@@ -269,10 +345,48 @@ fn step<'r>(
                 }
             }
             if places[i].flat.cross.is_some() {
-                if job.cross(&places[i], region, &mine)? {
+                if job.cross(&places[i], &mine)? {
                     return Ok((job.finish()?, new.to_vec(), None));
                 }
+                // the blocks that are still empty
+                if let Some(m) = &made {
+                    let same = |r: &&Record| same_sheet_new(kind, Some(m.day), at(r));
+                    let mut left = m.others.clone();
+                    left.retain(|o| {
+                        rest.iter()
+                            .filter(|r| same(r))
+                            .any(|r| named(&o.0, &o.1, r))
+                    });
+                    if let Some((flat, fields)) = left.pop() {
+                        let next = Made {
+                            name: m.name.clone(),
+                            day: m.day,
+                            flat,
+                            fields,
+                            label: None,
+                            others: left,
+                        };
+                        return Ok((job.finish()?, rest, Some(next)));
+                    }
+                }
             } else {
+                // a total after each month or week: one of them at a time, the earliest first
+                if let Some(t) = turns::turns(&books[0], &places, i) {
+                    let p = &places[i];
+                    let of = |r: &Record| t.start(p, r).or(t.parts.last().map(|q| q.start));
+                    let start = mine.iter().filter_map(|r| of(r)).min();
+                    let (now, later): (Vec<&Record>, Vec<&Record>) =
+                        mine.iter().partition(|r| of(r) == start || of(r).is_none());
+                    match start {
+                        Some(start) if !t.parts.is_empty() => {
+                            if !job.turn(p, &t, start, &now)? {
+                                return Ok((job.finish()?, new.to_vec(), None));
+                            }
+                        }
+                        _ => job.list(p, &now)?,
+                    }
+                    return Ok((job.finish()?, later.into_iter().chain(rest).collect(), None));
+                }
                 job.list(&places[i], &mine)?;
             }
             Ok((job.finish()?, rest, None))
@@ -289,32 +403,56 @@ fn step<'r>(
             } else {
                 day
             };
+            if by_sheet.is_some() {
+                return Err("A new row names a sheet that is not in this workbook.".into());
+            }
             let Some(kind) = kind else {
                 return Err("The day of a new row has no place in this workbook.".into());
             };
             let days: Vec<NaiveDate> = mine.iter().filter_map(|r| day_of(r)).collect();
-            let keys = match crossed {
-                Some(_) => vec![],
-                None => (0..places.len())
+            let keys = match places.iter().any(|p| p.flat.cross.is_some()) {
+                true => vec![],
+                false => (0..places.len())
                     .map(|i| label_fields(&places, region, &family, i))
                     .find(|k| !k.is_empty())
                     .unwrap_or_default(),
             };
             let label = (!keys.is_empty()).then(|| (keys.clone(), said_by(first, &keys)));
-            let (name, k, flat) = job.new_sheet(&places, &family, kind, day, &days, &label)?;
+            // the sheet before it ends with a total
+            if made.is_none() {
+                let all = (0..places.len())
+                    .filter_map(|k| turns::turns(&books[0], &places, k).map(|t| (k, t)));
+                let last = |t: &turns::Turns| t.parts.last().map(|q| q.start);
+                let newest = all
+                    .filter(|(_, t)| last(t).is_some())
+                    .max_by_key(|(_, t)| last(t));
+                if let Some((k, t)) = newest.filter(|(k, t)| t.start(&places[*k], first) > last(t))
+                {
+                    if job.last_total(&places[k], &t)? {
+                        return Ok((job.finish()?, new.to_vec(), None));
+                    }
+                }
+            }
+            let fits: Vec<bool> = places.iter().map(|p| in_half(p.flat, first)).collect();
+            let (name, k, flat, others) =
+                job.new_sheet(&places, &family, kind, day, &days, &label, &fits, &mine)?;
             // a sheet with several lists across is read again
             let plain = label.is_some()
                 || places
                     .iter()
                     .filter(|p| p.flat.sheet == places[k].flat.sheet)
                     .count()
-                    == 1;
+                    == others.len() + 1;
             let made = plain.then(|| Made {
                 name,
                 day,
                 flat,
                 fields: places[k].fields.clone(),
                 label,
+                others: others
+                    .into_iter()
+                    .map(|(k, f)| (f, places[k].fields.clone()))
+                    .collect(),
             });
             Ok((job.finish()?, new.to_vec(), made))
         }
@@ -700,7 +838,18 @@ fn covers(f: &Flat, kind: Period, day: NaiveDate) -> bool {
     let c = &f.ctx;
     match kind {
         Period::Day => c.day() == Some(day),
-        Period::Month => c.m == Some(day.month()) && c.year_of(day.month()) == Some(day.year()),
+        Period::Month => {
+            let until = f.period.as_ref().and_then(|p| p.1.until);
+            let of = |y: i32, m: u32| y * 12 + m as i32 - 1;
+            let own = c.m.and_then(|m| Some(of(c.year_of(m)?, m)));
+            let day = of(day.year(), day.month());
+            let last = own.map(|a| match (until, c.m) {
+                (Some(99), _) => i32::MAX,
+                (Some(u), Some(m)) => a + (u as i32 + 12 - m as i32) % 12,
+                _ => a,
+            });
+            own.is_some_and(|a| a <= day) && last.is_some_and(|b| day <= b)
+        }
         Period::Year => c.y == Some(day.year()),
         Period::Week => match (c.day(), c.week) {
             (Some(d), _) => day >= d && day < d + Duration::days(7),
@@ -761,10 +910,15 @@ struct Job<'a> {
     samples: BTreeMap<u32, Value>,
     /// For each measure of a list with days across: the formula most of its cells hold, and where one stands.
     forms: Vec<Option<(String, u32, u32)>>,
-    /// Columns that number the rows from 1, as the other sheets show, for a sheet that is still empty.
-    serial: Vec<u32>,
+    /// Columns that number the rows, as the other sheets show, for a sheet that is still empty, and the number its
+    /// first row gets.
+    serial: BTreeMap<u32, f64>,
     /// Columns whose repeated values the newest sheet writes as a mark, or leaves blank.
     again: BTreeMap<u32, String>,
+    /// Records that show the formulas of the columns, when the list itself has too few.
+    recent: Vec<u32>,
+    /// The same for a new sheet: the sheet it was made after, and its records.
+    like: Option<(usize, Vec<u32>)>,
     touched: &'a mut Touched,
 }
 impl Job<'_> {
@@ -881,11 +1035,80 @@ impl Job<'_> {
         let rows = values(p, new);
         let i = p.flat.sheet;
         let mut s = self.open(i)?;
-        self.append(p.flat, &mut s, &rows, &|_| false)?;
+        let at = self.append(p.flat, &mut s, &rows, &|_| false)?;
+        self.typed_totals(p.flat, &mut s, &rows, &at);
         self.close(i, s);
         Ok(())
     }
 
+    /// Says which columns of the new rows the sheet does not have.
+    fn left_out(&mut self, region: &Region, p: &Place, new: &[&Record]) {
+        for (k, f) in region.fields.iter().enumerate() {
+            let has = |r: &&Record| r.cells.get(k).is_some_and(|c| !c.value.is_blank());
+            if f.derived || p.fields[k].is_some() || !new.iter().any(has) {
+                continue;
+            }
+            let note = format!(
+                "{}: this sheet has no column \"{}\", so what the new rows say there was not written.",
+                self.book.sheets[p.flat.sheet].name, f.heading
+            );
+            if !self.touched.notes.contains(&note) {
+                self.touched.notes.push(note);
+            }
+        }
+    }
+
+    /// A total under the list that was typed, not a formula, adds up the new rows too.
+    fn typed_totals(&mut self, f: &Flat, s: &mut SheetX, rows: &[Vec<(u32, Value)>], at: &[u32]) {
+        let sheet = &self.book.sheets[f.sheet];
+        let (Some(last), Some(new)) = (f.table.body.last(), at.last()) else {
+            return;
+        };
+        // the first total under them; it moved down as far as the rows did not fit
+        let under = f.table.totals.iter().copied().filter(|r| *r > last.r);
+        let Some(r) = under.min() else { return };
+        let Some(k) = sheet.index.get(&r) else { return };
+        let row = &sheet.rows[*k].cells;
+        let same = |q: &u32| {
+            q > new
+                && row.iter().filter(|x| !x.value.is_blank()).all(|x| {
+                    s.cell(*q, x.c)
+                        .is_some_and(|y| y.has_formula() == x.formula.is_some() && !y.is_empty())
+                })
+        };
+        let Some(to) = (r..=r + at.len() as u32).find(same) else {
+            return;
+        };
+        for c in &f.table.cols {
+            let typed = sheet.get(r, c.c).filter(|x| x.formula.is_none());
+            let Some((raw, v)) = typed.and_then(|x| Some((x, x.value.as_f64()?))) else {
+                continue;
+            };
+            let had = turns::added(sheet, &f.table.body, c.c);
+            let more = rows.iter().flat_map(|r| r.iter().find(|x| x.0 == c.c));
+            let more: f64 = more.filter_map(|x| x.1.as_f64()).sum();
+            if (v - had).abs() <= 0.011 + had.abs() * 1e-9 {
+                let like = self.like.as_ref().filter(|_| f.table.body.is_empty());
+                let like = like.is_some_and(|(j, rows)| {
+                    column_formula(&self.book.sheets[*j], rows, c.c).is_some()
+                });
+                if like || turns::formula_in(sheet, &f.table.body, c.c) {
+                    // the results of the new rows are not known here
+                    s.put(to, c.c, sum_of(c.c, (f.table.body[0].r, *new), raw.style));
+                    continue;
+                }
+                let v = Value::Num(((v + more) * 1e6).round() / 1e6);
+                let x = self.cell(&v, raw.style, Some(&raw.value));
+                s.put(to, c.c, x);
+            } else {
+                self.touched.notes.push(format!(
+                    "{}!{}: this total was typed and is not a formula, so it does not hold the new rows.",
+                    sheet.name,
+                    formula::a1(to, c.c)
+                ));
+            }
+        }
+    }
     /// Where block `at` of a sheet stands, or `None` when there is no line over it.
     fn shape(&self, places: &[Place], keys: &[usize], parts: &[Part], at: usize) -> Option<Shape> {
         let part = &parts[at];
@@ -1230,11 +1453,10 @@ impl Job<'_> {
         let last = t.body.last().map(|l| l.r);
         let model = last.unwrap_or(first);
         let from = last.map_or(first, |l| l + 1);
-        let serial = if t.body.is_empty() {
-            self.serial.clone()
-        } else {
-            serial_columns(sheet, t)
-        };
+        let mut serial: Vec<u32> = self.serial.keys().copied().collect();
+        if !t.body.is_empty() {
+            serial.extend(serial_columns(sheet, t));
+        }
         // lines below that are ready to be filled: only formulas, numbers of the row, or just borders
         let mut free = 0u32;
         let mut stop = None;
@@ -1303,7 +1525,10 @@ impl Job<'_> {
             self.shift(i, s, &sh);
         }
         let model_row = s.rows.get(&model).cloned().unwrap_or_default();
-        let recent: Vec<u32> = t.body.iter().rev().take(30).map(|l| l.r).collect();
+        let mut recent: Vec<u32> = t.body.iter().rev().take(30).map(|l| l.r).collect();
+        if !self.recent.is_empty() {
+            recent = std::mem::take(&mut self.recent);
+        }
         let mut used = vec![];
         for (k, values) in rows.iter().enumerate() {
             let r = from + k as u32;
@@ -1364,8 +1589,19 @@ impl Job<'_> {
                     s.put(r, c, x);
                     continue;
                 }
+                // the first row of a new sheet has a formula of its own when it starts a balance
+                let like = self
+                    .like
+                    .as_ref()
+                    .filter(|_| t.body.is_empty() && r != first);
+                let like = like.and_then(|(j, rows)| {
+                    let x = column_formula(&self.book.sheets[*j], rows, c)?;
+                    (!x.0.contains('!')).then_some(x)
+                });
+                let waits = || ready(sheet, first, c, t.body.is_empty());
                 if let Some((f, r0)) = column_formula(sheet, &recent, c)
-                    .or_else(|| ready(sheet, first, c, t.body.is_empty()))
+                    .or_else(|| waits().and(like))
+                    .or_else(waits)
                 {
                     let f = formula::shift(&f, r as i64 - r0 as i64, 0);
                     s.put(
@@ -1391,7 +1627,7 @@ impl Job<'_> {
                     if have.as_ref().is_some_and(|x| !x.is_empty()) {
                         continue;
                     }
-                    Value::Int(before.unwrap_or(1.0) as i64)
+                    Value::Int(before.or(self.serial.get(&c).copied()).unwrap_or(1.0) as i64)
                 } else {
                     value
                 };
@@ -1609,7 +1845,7 @@ impl Job<'_> {
 
     // ------------------------------------------------------------ days across
     /// Fills a cross list. `true` when a day was added first and the step must be taken again.
-    fn cross(&mut self, p: &Place, region: &Region, new: &[&Record]) -> Result<bool, String> {
+    fn cross(&mut self, p: &Place, new: &[&Record]) -> Result<bool, String> {
         let flat = p.flat;
         let i = flat.sheet;
         let Some(x) = &flat.cross else {
@@ -1617,10 +1853,10 @@ impl Job<'_> {
         };
         let sheet = &self.book.sheets[i];
         let n = x.entity.len();
-        let key_field = region
+        let key_field = p
             .fields
             .iter()
-            .position(|f| f.derived && f.heading == x.name)
+            .position(|f| *f == Some(n))
             .ok_or("The day of the new rows is missing.")?;
         let key = |r: &Record| -> Value {
             r.cells
@@ -1702,6 +1938,13 @@ impl Job<'_> {
             let Some(row) = rows.get(&name_of(r)).copied() else {
                 continue;
             };
+            let lost = |m: usize| {
+                let v = field_of(n + 1 + m).and_then(|i| r.cells.get(i));
+                b.cols[m].is_none() && v.is_some_and(|v| !v.value.is_blank())
+            };
+            if (0..b.cols.len()).any(lost) {
+                return Err("A new row has a value for which its day has no column.".into());
+            }
             for (m, col) in b.cols.iter().enumerate() {
                 let (Some(col), Some(v)) = (col, field_of(n + 1 + m).and_then(|i| r.cells.get(i)))
                 else {
@@ -1969,6 +2212,7 @@ impl Job<'_> {
 
     // ------------------------------------------------------------ new sheets
     /// Adds a sheet for a new period: a copy of the latest one, without its records.
+    #[allow(clippy::too_many_arguments)]
     fn new_sheet(
         &mut self,
         places: &[Place],
@@ -1977,7 +2221,9 @@ impl Job<'_> {
         day: NaiveDate,
         days: &[NaiveDate],
         label: &Option<(Vec<usize>, Vec<Value>)>,
-    ) -> Result<(String, usize, Flat), String> {
+        fits: &[bool],
+        new: &[&Record],
+    ) -> Result<(String, usize, Flat, Vec<(usize, Flat)>), String> {
         let order = |f: &Flat| -> (i32, u32, u32) {
             let c = &f.ctx;
             let y = c.m.and_then(|m| c.year_of(m)).or(c.y).unwrap_or(0);
@@ -1985,7 +2231,9 @@ impl Job<'_> {
         };
         let source = places
             .iter()
-            .map(|p| p.flat)
+            .zip(fits)
+            .filter(|p| *p.1)
+            .map(|p| p.0.flat)
             .max_by_key(|f| order(f))
             .ok_or("There is no sheet to copy.")?;
         let i = source.sheet;
@@ -2007,7 +2255,16 @@ impl Job<'_> {
         }
         .ok_or("The period of the last sheet is not known, so no new one was made.")?;
         let day = match kind {
-            Period::Month => day.with_day(1).unwrap_or(day),
+            Period::Month => {
+                // a sheet for two months at a time
+                let until = source.period.as_ref().and_then(|p| p.1.until);
+                let n = until.map_or(1, |u| (u + 12 - old.month()) % 12 + 1) as i32;
+                let far = (day.year() - old.year()) * 12 + day.month() as i32 - old.month() as i32;
+                let far = far.div_euclid(n) * n;
+                let to = old.year() * 12 + old.month0() as i32 + far;
+                NaiveDate::from_ymd_opt(to.div_euclid(12), to.rem_euclid(12) as u32 + 1, 1)
+                    .unwrap_or(day)
+            }
             Period::Year => NaiveDate::from_ymd_opt(day.year(), old.month(), 1).unwrap_or(day),
             Period::Week => old + Duration::days((day - old).num_days().div_euclid(7) * 7),
             Period::Day => day,
@@ -2015,7 +2272,7 @@ impl Job<'_> {
         let old_name = self.head.sheets[i].0.clone();
         let long = family.parts.iter().any(|p| {
             let n = self.head.sheets[p.0.sheet].0.to_lowercase();
-            MONTHS.iter().any(|m| m.len() > 4 && n.contains(m)) && p.0.sheet != i
+            text::MONTHS.iter().any(|m| m.len() > 4 && n.contains(m)) && p.0.sheet != i
         });
         let name = rename(&old_name, old, day, kind, long)
             .filter(|n| !self.head.sheets.iter().any(|s| s.0.eq_ignore_ascii_case(n)))
@@ -2096,10 +2353,31 @@ impl Job<'_> {
         let crossed = source.cross.as_ref();
         let mut flat = source.clone();
         flat.sheet = pos;
+        // further blocks with names across
+        let group = |f: &Flat| f.sheet == i && f.cross.as_ref().is_some_and(|c| c.name == "Group");
+        let mut others: Vec<(usize, Flat)> = (0..places.len())
+            .map(|k| (k, places[k].flat))
+            .filter(|(_, f)| group(source) && group(f) && !std::ptr::eq(*f, source))
+            .map(|(k, f)| (k, f.clone()))
+            .collect();
+        others.iter_mut().for_each(|o| o.1.sheet = pos);
+        // a list with several totals keeps the first
+        let at = places.iter().position(|p| std::ptr::eq(p.flat, source));
+        let turns = at
+            .and_then(|k| Some((turns::turns(self.book, places, k)?, &places[k])))
+            .filter(|(t, _)| t.parts.len() > 1);
+        let first = turns
+            .as_ref()
+            .and_then(|(t, p)| new.iter().filter_map(|r| t.start(p, r)).min());
+        let turns = turns.map(|t| t.0);
         let mut cut_done = false;
         let mut wide = vec![];
         for t in &tables {
             let own = t.head == source.table.head && ends(t) == ends(&source.table);
+            if let (true, Some(turns)) = (own && label.is_none(), &turns) {
+                self.first_turn(i, turns, first, &tables, &mut s, pos, &mut flat)?;
+                continue;
+            }
             let part = |p: &Part| p.place.flat.table.head == t.head;
             if let (Some((keys, label)), true) = (label, parts.iter().any(part)) {
                 if !std::mem::replace(&mut cut_done, true) {
@@ -2118,14 +2396,23 @@ impl Job<'_> {
             if own {
                 flat.table.body.clear();
             }
+            for (_, o) in &mut others {
+                if o.table.head == t.head && ends(&o.table) == ends(t) {
+                    o.table.body.clear();
+                }
+            }
             match gone {
-                Some(g) => g.follow(&mut flat.table),
+                Some(g) => {
+                    g.follow(&mut flat.table);
+                    others.iter_mut().for_each(|o| g.follow(&mut o.1.table));
+                }
                 None => wide.push(t),
             }
         }
         for t in wide {
             if let Some(g) = self.empty_rows(t, &mut s, pos) {
                 g.follow(&mut flat.table);
+                others.iter_mut().for_each(|o| g.follow(&mut o.1.table));
             }
         }
         // titles and lone dates above the lists
@@ -2141,7 +2428,9 @@ impl Job<'_> {
                     continue;
                 }
                 let mine = label.is_some() && flat.table.last_seen == row.r;
-                if let Some(v) = title_for(&raw.value, old, day, kind).filter(|_| !mine) {
+                // `May` is short and long: the titles of the other sheets say which
+                let full = long || long_month(self.book, places, row.r, raw.c);
+                if let Some(v) = title_for(&raw.value, old, day, kind, full).filter(|_| !mine) {
                     let x = self.cell(&v, raw.style, None);
                     s.put(row.r, raw.c, x);
                 }
@@ -2155,7 +2444,7 @@ impl Job<'_> {
             .iter()
             .position(|p| std::ptr::eq(p.flat, source))
             .unwrap_or(0);
-        Ok((name, k, flat))
+        Ok((name, k, flat, others))
     }
     /// Leaves only the first block of a copied sheet, empty and under its new line.
     #[allow(clippy::too_many_arguments)]
@@ -2490,14 +2779,16 @@ impl Job<'_> {
             let width = run[0].1;
             let first = run.iter().map(|r| r.0).min().unwrap_or(0);
             let mut starts: Vec<u32> = run.iter().map(|r| r.0).collect();
+            // the free column before each day goes with it
+            let gap = free_between(&self.book.sheets[f.sheet], &f.table, &starts, width);
             while starts.len() > want.len() {
                 let Some(a) = starts.pop() else { break };
                 self.close(pos, s.clone());
                 let sh = Shift {
                     sheet: self.head.sheets[pos].0.clone(),
                     columns: true,
-                    at: a,
-                    n: -(width as i64),
+                    at: a - gap,
+                    n: -((width + gap) as i64),
                     grow: 0,
                     first,
                     lo: 0,
@@ -2509,8 +2800,9 @@ impl Job<'_> {
                 let a = starts[starts.len() - 1];
                 self.close(pos, s.clone());
                 // the copy has the same cells as the sheet that was read, so its formulas can be looked up there
-                self.insert_block(&here, s, pos, (a, a + width - 1), a + width, first)?;
-                starts.push(a + width);
+                let block = (a - gap, a + width - 1);
+                self.insert_block(&here, s, pos, block, a + width, first)?;
+                starts.push(a + width + gap);
             }
             // every block says its new day
             for (k, d) in want.iter().enumerate() {
@@ -2878,6 +3170,28 @@ fn runs(f: &Flat) -> Option<Vec<Vec<(u32, u32)>>> {
         .all(|w| w[1].iter().all(|l| w[0].iter().all(|r| l.0 + l.1 <= r.0)));
     clear.then_some(out)
 }
+/// Empty columns between one day and the next, the same number everywhere.
+fn free_between(sheet: &Sheet, t: &Table, starts: &[u32], width: u32) -> u32 {
+    let gap = |w: &[u32]| w[1].checked_sub(w[0] + width);
+    let Some(Some(n)) = starts.windows(2).map(gap).next().filter(|n| *n > Some(0)) else {
+        return 0;
+    };
+    let (Some((top, _)), true) = (t.head, starts.windows(2).all(|w| gap(w) == Some(n))) else {
+        return 0;
+    };
+    let mut free = starts.windows(2).flat_map(|w| w[0] + width..w[1]);
+    let free = free.all(|c| {
+        (top..=t.last_seen).all(|r| {
+            let x = sheet.get(r, c);
+            x.is_none_or(|x| x.value.is_blank() && x.formula.is_none())
+        })
+    });
+    if free {
+        n
+    } else {
+        0
+    }
+}
 pub(crate) fn ends(t: &Table) -> Option<(u32, u32)> {
     Some((t.cols.first()?.c, t.cols.last()?.c))
 }
@@ -3114,20 +3428,21 @@ pub(crate) fn rename(
         }
     }
     let text = |r: &(usize, usize, u8)| cs[r.0..r.1].iter().collect::<String>();
+    // `Mar-Apr` to `May-Jun`
+    let more = readings(s)
+        .iter()
+        .find(|w| w.m == Some(old.month()))
+        .and_then(|w| w.until.filter(|u| *u <= 12))
+        .map_or(0, |u| (u + 12 - old.month()) % 12);
     let month_of = |w: &str| {
-        let w = w.to_lowercase();
-        if w == "sept" {
-            Some(9)
-        } else {
-            MONTHS
-                .iter()
-                .position(|m| *m == w || (w.len() == 3 && m.starts_with(&w)))
-                .map(|i| i as u32 + 1)
-        }
+        (0..=more).find_map(|k| {
+            let on = |m: u32| (m + k - 1) % 12 + 1;
+            text::month_word(w, on(old.month()), on(new.month()), long)
+        })
     };
     let words = runs
         .iter()
-        .any(|r| r.2 == 2 && month_of(&text(r)) == Some(old.month()));
+        .any(|r| r.2 == 2 && month_of(&text(r)).is_some());
     let numbers: Vec<usize> = (0..runs.len()).filter(|i| runs[*i].2 == 1).collect();
     let value = |i: usize| text(&runs[i]).parse::<i64>().unwrap_or(-1);
     let us = readings(s).first().is_some_and(|w| w.us);
@@ -3176,6 +3491,20 @@ pub(crate) fn rename(
         } else if us && is_month(did_m) {
             did_m = true;
             Some(pad(new.month() as i64))
+        } else if kind == Period::Month
+            && words
+            && i == 0
+            && is_month(false)
+            && runs
+                .iter()
+                .find(|r| r.2 == 2)
+                .map(&text)
+                .as_deref()
+                .and_then(month_of)
+                .is_some()
+        {
+            // `06 June`: the number of the month in front
+            Some(pad(new.month() as i64))
         } else if is_day(did_d) {
             did_d = true;
             Some(pad(new.day() as i64))
@@ -3210,20 +3539,10 @@ pub(crate) fn rename(
     }
     for (i, r) in runs.iter().enumerate().filter(|(_, r)| r.2 == 2) {
         let w = text(r);
-        if month_of(&w) == Some(old.month()) {
-            let full = MONTHS[new.month0() as usize];
-            let short =
-                w.len() == 3 && !(old.month() == 5 && long) || w.len() == 4 && old.month() == 9;
-            let t: String = if short {
-                full[..3].to_string()
-            } else {
-                full.to_string()
-            };
-            let mut t = t;
-            if let Some(c) = t.get_mut(0..1) {
-                c.make_ascii_uppercase();
-            }
-            out[i] = cased(&w, &t);
+        if let Some(t) = month_of(&w) {
+            let mut c = t.chars();
+            let t: String = c.next().into_iter().flat_map(char::to_uppercase).collect();
+            out[i] = cased(&w, &(t + c.as_str()));
             changed = true;
         } else if matches!(kind, Period::Day)
             && text::weekday(&w) == Some(old.weekday().num_days_from_monday())
@@ -3242,7 +3561,29 @@ fn last_of_month(d: NaiveDate) -> u32 {
         .unwrap_or(28)
 }
 /// A title over a list for the new period, when it says the old one.
-pub(crate) fn title_for(v: &Value, old: NaiveDate, new: NaiveDate, kind: Period) -> Option<Value> {
+pub(crate) fn sum_of(c: u32, (a, b): (u32, u32), style: u32) -> CellX {
+    CellX {
+        attrs: style_attr(style),
+        inner: format!("<f>SUM({}:{})</f>", formula::a1(a, c), formula::a1(b, c)),
+    }
+}
+fn long_month(book: &Book, places: &[Place], r: u32, c: u32) -> bool {
+    places.iter().any(|p| {
+        let x = book.sheets[p.flat.sheet].get(r, c).map(|x| &x.value);
+        let Some(Value::Text(t)) = x else {
+            return false;
+        };
+        let low = t.to_lowercase();
+        text::MONTHS.iter().any(|m| m.len() > 4 && low.contains(m))
+    })
+}
+pub(crate) fn title_for(
+    v: &Value,
+    old: NaiveDate,
+    new: NaiveDate,
+    kind: Period,
+    long: bool,
+) -> Option<Value> {
     match v {
         Value::Date(d) if *d == old => Some(Value::Date(new)),
         Value::Date(d)
@@ -3263,7 +3604,7 @@ pub(crate) fn title_for(v: &Value, old: NaiveDate, new: NaiveDate, kind: Period)
             if !says || day {
                 return None;
             }
-            rename(t, old, new, kind, false)
+            rename(t, old, new, kind, long)
                 .filter(|n| **n != **t)
                 .map(Value::text)
         }

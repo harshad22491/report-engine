@@ -284,8 +284,17 @@ fn below(g: &Grid, r: u32, c1: u32, c2: u32, n: usize) -> Vec<u32> {
     let start = g.sheet.rows.partition_point(|x| x.r <= r);
     let mut out = vec![];
     let mut last = r;
+    // the first heading said again under free rows: the next list
+    let first = |r: u32| {
+        g.at(r, c1)
+            .map(|x| &x.0.value)
+            .filter(|v| label(v))
+            .map(txt)
+    };
+    let head = first(r);
     for x in &g.sheet.rows[start..] {
-        if x.r > last + 4 || out.len() >= n {
+        let again = x.r > last + 1 && head.is_some() && first(x.r) == head;
+        if x.r > last + 4 || out.len() >= n || again {
             break;
         }
         let i = x.cells.partition_point(|y| y.c < c1);
@@ -348,6 +357,14 @@ fn spans(g: &Grid, r: u32) -> Vec<(u32, u32)> {
         own.iter().min().copied().unwrap_or(0),
         own.iter().max().copied().unwrap_or(0),
     );
+    // the names of the last block reach further than the day over its first column
+    let hi = (hi + 1..)
+        .take_while(|c| {
+            let x = |r: u32| g.sheet.get(r, *c).map(|x| &x.value);
+            x(r + 1).is_some_and(label) && x(r).is_none_or(|v| v.is_blank())
+        })
+        .last()
+        .map_or(hi, |c| c + 1);
     let l = look(g, r + 1, lo, hi);
     if l.data == 0 && l.labels >= 4 && l.labels > own.len() / 2 {
         if let Some(k) = g.sheet.index.get(&(r + 1)) {
@@ -359,6 +376,20 @@ fn spans(g: &Grid, r: u32) -> Vec<(u32, u32)> {
                     .map(|x| x.c),
             );
         }
+    }
+    // names of groups over a line of headings that reaches further: also over a column that is nearly empty
+    let wide = own
+        .iter()
+        .any(|c| g.area(r, *c).is_some_and(|m| m[3] > m[1]));
+    if l.data == 0 && l.labels >= 2 && (wide || own.len() * 2 <= l.labels) {
+        let named = |c: &u32| {
+            let x = |r: u32| g.sheet.get(r, *c).map(|x| &x.value);
+            x(r + 1).is_some_and(label)
+                && x(r).is_none_or(|v| v.is_blank())
+                && g.area(r, *c).is_none()
+        };
+        has.extend((0..lo).rev().take_while(named));
+        has.extend((hi + 1..).take_while(named));
     }
     has.sort_unstable();
     has.dedup();
@@ -380,6 +411,20 @@ fn together(g: &Grid, r: u32, a: (u32, u32), b: (u32, u32)) -> bool {
             .map(|x| text::norm(&txt(&x.0.value)))
             .collect::<Vec<_>>()
     };
+    // the total of the line, behind a free column
+    if b.0 == b.1 {
+        let rows = below(g, r, b.0, b.1, 40);
+        let sums = |r: &&u32| {
+            let f = g.sheet.get(**r, b.0).and_then(|x| x.formula.as_ref());
+            f.is_some_and(|f| {
+                let f = crate::formula::relative(f, **r, b.0);
+                f.matches("RC[-").count() >= 2 && !f.contains("R[")
+            })
+        };
+        if rows.len() >= 2 && rows.iter().filter(sums).count() * 10 >= rows.len() * 6 {
+            return true;
+        }
+    }
     let (na, nb) = (names(a), names(b));
     let same = nb.iter().filter(|x| na.contains(x)).count();
     if same > 0 {
@@ -408,6 +453,78 @@ fn together(g: &Grid, r: u32, a: (u32, u32), b: (u32, u32)) -> bool {
         .iter()
         .any(|k| k.0[0] == r && k.0[1] <= a.0 && k.0[3] >= b.1);
     known || (rows.len() >= 3 && both * 100 >= rows.len() * 92 && !serial_start(g, &rows, a, b))
+}
+/// A free column between days or names across: `b` has the headings of the last block of `a` again and no
+/// column of its own that says whose or which day's line it is; `a` starts with one.
+fn next_block(g: &Grid, r: u32, a: (u32, u32), b: (u32, u32)) -> bool {
+    let word = |r: u32, c: u32| {
+        g.sheet
+            .get(r, c)
+            .filter(|x| !x.value.is_blank())
+            .map(|x| text::norm(&txt(&x.value)))
+            .unwrap_or_default()
+    };
+    // `01/04 KG`: the day and the measure in one cell
+    let day = |c: u32| match g.sheet.get(r, c).map(|x| &x.value) {
+        Some(Value::Text(t)) => readings(t)
+            .into_iter()
+            .find(|w| w.d.is_some() && w.m.is_some() && !w.rest.is_empty()),
+        _ => None,
+    };
+    // the names or days themselves in this row, the measures one or two rows further down
+    for down in [0, 1, 2] {
+        let line = |s: (u32, u32)| {
+            let of = |c: u32| match down {
+                0 => day(c).map(|w| w.rest).unwrap_or_default(),
+                _ => word(r + down, c),
+            };
+            let v: Vec<(u32, String)> = (s.0..=s.1).map(|c| (c, of(c))).collect();
+            v.into_iter()
+                .filter(|x| !x.1.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let (under, over) = (line(b), line(a));
+        let n = under.len();
+        if n == 0 || under[0].0 != b.0 || over.len() < n {
+            continue;
+        }
+        let last = &over[over.len() - n..];
+        let same = last.iter().zip(&under).all(|(x, y)| x.1 == y.1);
+        let run = last[n - 1].0 - last[0].0 == under[n - 1].0 - under[0].0;
+        if !same || !run || !under.iter().any(|x| x.1.chars().any(|c| c.is_alphabetic())) {
+            continue;
+        }
+        let (x, y) = (word(r, last[0].0), word(r, b.0));
+        if y.is_empty() || x == y || g.area(r, b.0).is_some_and(|m| m[2] > r) {
+            continue;
+        }
+        // the first column of the list, with a heading of another kind and values in it
+        let key = (a.0..last[0].0).find(|c| {
+            let own = |r: u32| {
+                let v = g.at(r, *c).filter(|x| !x.0.value.is_blank())?;
+                Some(text::norm(&txt(&v.0.value)))
+            };
+            let h = own(r).or(own(r + down)).unwrap_or_default();
+            !h.is_empty() && !under.iter().any(|u| u.1 == h)
+        });
+        let Some(key) = key else { continue };
+        let rows = below(g, r + down, a.0, b.1, 40);
+        let full = |c: u32| {
+            rows.iter()
+                .filter(|r| g.class_at(**r, c) != Class::Blank)
+                .count()
+        };
+        let named = rows.is_empty() || full(key) * 10 >= rows.len() * 6;
+        // a second list has names or dates of its own in its first column
+        let own = rows.iter().filter(|r| {
+            let k = g.class_at(**r, b.0);
+            k == Class::Date || k == Class::Text && g.class_at(**r, last[0].0) != Class::Text
+        });
+        if named && own.count() * 4 <= rows.len() {
+            return true;
+        }
+    }
+    false
 }
 /// Both parts count their own rows.
 fn serial_start(g: &Grid, rows: &[u32], a: (u32, u32), b: (u32, u32)) -> bool {
@@ -772,9 +889,11 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
         // narrow empty columns inside one list
         let mut k = 0;
         while k + 1 < ss.len() {
-            if ss[k + 1].0 - ss[k].1 <= 2
+            let gap = ss[k + 1].0 - ss[k].1;
+            if gap <= 5
                 && !open.iter().any(|o| r <= o.head.bottom)
-                && together(g, r, ss[k], ss[k + 1])
+                && (next_block(g, r, ss[k], ss[k + 1])
+                    || gap <= 2 && together(g, r, ss[k], ss[k + 1]))
             {
                 ss[k].1 = ss[k + 1].1;
                 ss.remove(k + 1);
@@ -814,6 +933,24 @@ pub(crate) fn tables(g: &Grid) -> Vec<Table> {
                 };
                 while h.top < h.bottom && title_row(g, &h) {
                     h.top += 1;
+                }
+                // the last day has only its first column under it when it is still empty
+                let name =
+                    |r: u32, c: u32| g.sheet.get(r, c).map(|x| &x.value).filter(|v| label(v));
+                let more = (h.c2 + 1..)
+                    .take_while(|c| {
+                        let t = name(h.bottom, *c).map(txt);
+                        t.is_some()
+                            && (h.top..h.bottom)
+                                .all(|r| g.sheet.get(r, *c).is_none_or(|x| x.value.is_blank()))
+                            && (h.c1..=h.c2)
+                                .filter(|k| name(h.bottom, *k).map(txt) == t)
+                                .count()
+                                > 1
+                    })
+                    .last();
+                if let Some(c) = more.filter(|_| h.top < h.bottom) {
+                    h.c2 = c;
                 }
                 // the columns of the headings themselves may differ from those under a title
                 if h.top > r && spans(g, h.top).iter().any(|s| s.0 <= h.c1 && s.1 > h.c2) {
@@ -1132,7 +1269,7 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
             .filter(|j| full[i * w + j] && g.class_at(*r, cols[*j].c) != Class::Num)
             .filter(|j| g.area(*r, cols[*j].c).is_none_or(|m| m[1] == cols[*j].c));
         let texts = words.count().min(w - numbers);
-        kind[i] = if count == 0 {
+        kind[i] = if count == 0 && sums == 0 {
             Some(Kind::Other)
         } else if sums > 0 && (sums * 2 >= forms || said > 0) && texts <= 2 {
             Some(Kind::Total)
@@ -1294,9 +1431,17 @@ fn records(g: &Grid, rows: &[u32], cols: &[Col], open: Option<&Open>) -> Vec<Kin
                     && g.class_at(r, cols[**j].c) == main[**j]
             })
             .count();
+        // the next day under a week's total, with a figure for one name only
+        let next_day = || {
+            let day =
+                |i: usize, j: usize| g.at(rows[i], cols[j].c).and_then(|x| x.0.value.as_date());
+            let last = |j: usize| (0..i).rev().find_map(|k| day(k, j));
+            let mut of = keys.iter().filter(|j| main[**j] == Class::Date);
+            of.any(|j| day(i, *j).zip(last(*j)).is_some_and(|(a, b)| a > b))
+        };
         if !rec
             && !gap
-            && !after_total
+            && (!after_total || next_day())
             && named > 0
             && if lead.is_some() {
                 said * 2 >= named

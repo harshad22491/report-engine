@@ -7,7 +7,7 @@ use crate::detect::{tables, Grid};
 use crate::grid::{CellX, SheetX};
 use crate::join::{Family, Period};
 use crate::pack::Pack;
-use crate::text::{readings, MONTHS};
+use crate::text::{month_word, readings};
 use crate::write::{find, rename, title_for};
 use crate::xml::{escape, Kind, Scan};
 use crate::{formula, Book, Sheet};
@@ -36,6 +36,8 @@ struct Run {
 enum Edit {
     Text(String),
     Number(f64),
+    /// The first and last record, for a column whose results are not known here.
+    Sum(u32, u32),
     Clear,
 }
 
@@ -97,10 +99,7 @@ fn shape(t: &str) -> String {
     let mut word = String::new();
     let close = |word: &mut String, out: &mut String| {
         let w = word.to_lowercase();
-        let month = MONTHS
-            .iter()
-            .any(|m| *m == w || w.len() == 3 && m.starts_with(&w));
-        if month || w == "sept" {
+        if (1..=12).any(|m| month_word(&w, m, m, true).is_some()) {
             out.push('@');
         } else if crate::text::weekday(&w).is_some() {
             out.push('%');
@@ -373,7 +372,7 @@ pub(crate) fn dress(
                     if !source_has {
                         continue;
                     }
-                    let period = title_for(v, copy.old, copy.new, copy.kind);
+                    let period = title_for(v, copy.old, copy.new, copy.kind, false);
                     if let Some(Value::Text(t)) = period {
                         edits.push((r, c, Edit::Text(t.to_string())));
                     } else if date_in(t, copy.new).is_none() {
@@ -386,6 +385,16 @@ pub(crate) fn dress(
                     let n = v.as_f64().unwrap_or(0.0);
                     if let Some(q) = run.filter(|q| (q.ends.0..=q.ends.1).contains(&c)) {
                         if habits.sums.iter().any(|x| x.0 == c && x.1 == n) {
+                            let open = |r: &&u32| {
+                                let x = sheet.get(**r, c);
+                                x.is_some_and(|x| x.formula.is_some() && x.value.is_blank())
+                            };
+                            if q.rows.iter().any(|r| open(&r)) {
+                                let (a, b) = (q.rows.iter().min(), q.rows.iter().max());
+                                let ends = a.zip(b).map(|(a, b)| Edit::Sum(*a, *b));
+                                edits.extend(ends.map(|e| (r, c, e)));
+                                continue;
+                            }
                             let s = (sum(sheet, &q.rows, c) * 1e6).round() / 1e6;
                             if !near(s, n) {
                                 edits.push((r, c, Edit::Number(s)));
@@ -453,6 +462,7 @@ pub(crate) fn dress(
                     attrs,
                     inner: format!("<v>{n}</v>"),
                 },
+                Edit::Sum(a, b) => crate::write::sum_of(c, (a, b), style),
                 Edit::Clear => {
                     let what = sheet.get(r, c).map(|x| crate::cross::show(&x.value));
                     told.push(format!(
