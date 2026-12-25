@@ -297,8 +297,56 @@ pub fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Some(x), Some(y)) = (time(a), time(b)) {
         return x.cmp(&y);
     }
-    if let (Some(x), Some(y)) = (number(a), number(b)) {
-        return x.partial_cmp(&y).unwrap_or(Equal);
+    // Each kind stands apart: "10", "9A" and "9" compared two by two, now as numbers and now as
+    // text, have no order at all, and a sort may stop the program on that.
+    let kind = |v: &Value| match (time(v), number(v)) {
+        (Some(_), _) => 1,
+        (_, Some(_)) => 0,
+        _ => 2,
+    };
+    match (kind(a), kind(b)) {
+        (0, 0) => {}
+        (2, 2) => return show(a).to_uppercase().cmp(&show(b).to_uppercase()),
+        (x, y) => return x.cmp(&y),
     }
-    show(a).to_uppercase().cmp(&show(b).to_uppercase())
+    let (x, y) = (number(a).unwrap_or(0.0), number(b).unwrap_or(0.0));
+    x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y))
+}
+
+#[cfg(test)]
+mod order {
+    use super::*;
+
+    #[test]
+    fn mixed_values_have_one_order() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut all: Vec<Value> = [
+            "9",
+            "10",
+            "9A",
+            "10B",
+            "1",
+            "100",
+            "A",
+            "-5",
+            "0.5",
+            "",
+            "2026-01-02",
+        ]
+        .iter()
+        .map(|t| Value::text(*t))
+        .collect();
+        all.extend([Value::Null, Value::Int(7), Value::Date(day)]);
+        all.push(Value::DateTime(day.and_hms_opt(3, 4, 5).unwrap()));
+        for a in &all {
+            for b in &all {
+                assert_eq!(cmp(a, b), cmp(b, a).reverse(), "{a:?} {b:?}");
+                for c in &all {
+                    if cmp(a, b).is_le() && cmp(b, c).is_le() {
+                        assert!(cmp(a, c).is_le(), "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+    }
 }
