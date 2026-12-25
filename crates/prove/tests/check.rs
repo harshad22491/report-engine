@@ -1328,3 +1328,162 @@ fn the_expression_for_each_form_of_a_date() {
         assert_eq!(wrong, 0, "{c} {e}");
     }
 }
+/// A list by day: `of(day, item)` gives the figure and the state, None: no such line. `book` may change a line
+/// of the workbook, or leave it out.
+fn daily(
+    name: &str,
+    items: u64,
+    of: impl Fn(u64, u64) -> Option<(i64, &'static str)>,
+    book: impl Fn(u64, u64, i64) -> Option<i64>,
+) -> World {
+    let mut w = build(name, &[0, 1, 2, 3], 80);
+    change(
+        &w,
+        "CREATE TABLE work (dt DATE, item TEXT, qty INTEGER, state TEXT)",
+    );
+    let c = rusqlite::Connection::open(&w.db).unwrap();
+    c.execute_batch("BEGIN").unwrap();
+    let mut rows = vec![];
+    for d in 0..100 {
+        for i in 0..items {
+            let Some((qty, state)) = of(d, i) else {
+                continue;
+            };
+            let item = format!("T{:03}", 100 + i);
+            c.execute(
+                "INSERT INTO work VALUES (?1, ?2, ?3, ?4)",
+                (day(d).to_string(), &item, qty, state),
+            )
+            .unwrap();
+            let Some(qty) = book(d, i, qty) else { continue };
+            let n = rows.len() + 2;
+            let v = [
+                Value::Date(day(d)),
+                Value::text(&item),
+                Value::Int(qty),
+                Value::text(state),
+            ];
+            let cells = v.into_iter().zip(["A", "B", "C", "D"]);
+            let cells = cells.map(|(value, a)| Cell {
+                value,
+                at: format!("Sheet!{a}{n}"),
+                formula: false,
+            });
+            rows.push(Record {
+                cells: cells.collect(),
+            });
+        }
+    }
+    c.execute_batch("COMMIT").unwrap();
+    w.region.fields = ["DATE", "ITEM", "QTY", "STATE"]
+        .iter()
+        .map(|h| Field {
+            heading: h.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    w.region.rows = rows;
+    again(&mut w);
+    w
+}
+const DAILY: &str = "key = [\"DATE\", \"ITEM\"]\nday = \"DATE\"\n[columns]\nDATE = \"sql\"\nITEM = \"sql\"\nQTY = \"sql\"\nSTATE = \"sql\"\n";
+const BY_DAY: &str = "SELECT dt \"DATE\", item \"ITEM\", qty \"QTY\", state \"STATE\" FROM work WHERE date(dt) BETWEEN :from AND :to";
+fn qty(d: u64, i: u64) -> i64 {
+    (100 + (d * 131 + i * 977) % 7919) as i64
+}
+/// Two documents stand in the list for eight days each and nobody wrote them down. By lines something ties
+/// them, by documents nothing can.
+#[test]
+fn documents_forgotten_for_days() {
+    let live = |d: u64, i: u64| (i / 2..i / 2 + 8).contains(&d);
+    let of = |d, i| {
+        let state = match i {
+            40 | 77 | 5 => "held",
+            _ => ["new", "cut", "set", "sent"][(d % 4) as usize],
+        };
+        live(d, i).then_some((qty(d, i), state))
+    };
+    let w = daily("papers", 180, of, |_, i, q| {
+        (i != 40 && i != 77).then_some(q)
+    });
+    let p = run(&w, DAILY, BY_DAY).unwrap();
+    assert!(p.rows.ok && p.done, "{}", p.text);
+    assert!(
+        p.text
+            .contains("16 of the 16 lines that are missing or too many belong to these 2 ITEM: T140 (8 too many), T177 (8 too many)"),
+        "{}",
+        p.text
+    );
+    // documents that a trait sets apart are a filter that is missing
+    let of = |d, i| {
+        let state = match i {
+            _ if i % 17 == 3 => "held",
+            _ => ["new", "cut", "set", "sent"][(d % 4) as usize],
+        };
+        live(d, i).then_some((qty(d, i), state))
+    };
+    let w = daily("held", 180, of, |_, i, q| (i % 17 != 3).then_some(q));
+    let p = run(&w, DAILY, BY_DAY).unwrap();
+    assert!(
+        !p.rows.ok && p.rows.why.contains("a filter is missing"),
+        "{}",
+        p.text
+    );
+    // the columns were right on what was found, and are kept for the day somebody says yes to the rows
+    assert!(p.finding.sql.is_none());
+    let later = p.waiting.as_ref().unwrap();
+    assert!(later.sql.is_some());
+    assert!(matches!(later.fields[2].source, Source::Rule(_)));
+    assert!(p.text.contains("wait for the rows"), "{}", p.text);
+    assert!(!p.done);
+    let asked = format!("rows_ask = \"are held ones left out?\"\n{DAILY}");
+    assert!(run(&w, &asked, BY_DAY).unwrap().done);
+    // a wrong SELECT waits for nobody
+    let q = BY_DAY.replace("BETWEEN", "NOT BETWEEN");
+    assert!(run(&w, &asked, &q).map_or(true, |p| p.waiting.is_none() && !p.done));
+}
+/// From some day on the work of one hand is booked under another: slips lie anywhere, this does not.
+#[test]
+fn codes_that_part_from_the_book() {
+    let slip = |d: u64, i: u64| (d * 16 + i) % 211 == 7;
+    let of = |d, i| (i != 15 || d >= 78).then_some((qty(d, i), "ok"));
+    let w = daily("codes", 16, of, |d, i, q| {
+        if d >= 78 && i == 15 || (d * 16 + i) % 307 == 5 {
+            None
+        } else if d >= 78 && i == 4 {
+            Some(q + 300 + d as i64)
+        } else if slip(d, i) {
+            Some(q + d as i64 * 3 + 1)
+        } else {
+            Some(q)
+        }
+    });
+    let toml = DAILY.replace("STATE = \"sql\"", "STATE = \"typed\"");
+    let p = run(&w, &toml, BY_DAY).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+    let c = p.columns.iter().find(|c| c.heading == "QTY").unwrap();
+    assert_ne!(c.say, Say::NotSure, "{}", p.text);
+    assert!(c.doubt.as_ref().unwrap().contains("T104"), "{}", p.text);
+    let q = p.doubts.iter().find(|q| q.heading.is_some()).unwrap();
+    assert_eq!((q.by.as_str(), q.from), ("ITEM", Some(day(78))));
+    assert_eq!(q.values, [Value::text("T104")]);
+    let q = p.doubts.iter().find(|q| q.heading.is_none()).unwrap();
+    assert_eq!(q.values, [Value::text("T115")]);
+    // no app uses the column before somebody has answered
+    let f = p
+        .finding
+        .fields
+        .iter()
+        .find(|f| f.heading == "QTY")
+        .unwrap();
+    assert!(f.confidence < 0.9 && f.explain.contains("ITEM"), "{f:?}");
+    // the same slips without it ask nothing
+    let w = daily(
+        "slips",
+        16,
+        |d, i| Some((qty(d, i), "ok")),
+        |d, i, q| Some(if slip(d, i) { q + d as i64 * 3 + 1 } else { q }),
+    );
+    let p = run(&w, &toml, BY_DAY).unwrap();
+    assert!(p.doubts.is_empty() && p.done, "{}", p.text);
+}

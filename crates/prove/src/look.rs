@@ -10,6 +10,7 @@ use model::*;
 use std::collections::{HashMap, HashSet};
 
 /// One line that was paired with a row: its place in the workbook, what both say.
+#[derive(Clone, Copy)]
 pub struct Seen<'a> {
     pub line: usize,
     pub book: &'a Value,

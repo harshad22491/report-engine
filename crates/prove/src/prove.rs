@@ -14,6 +14,7 @@ use crate::mask::{amounts, Mask};
 use crate::span::span_of;
 use crate::ties::{cut_off, lines_tied, seconds, sides, tie, Items};
 use crate::values::Values;
+use crate::whose;
 use crate::words::{self, Words};
 use crate::work::{aside, Report, Work};
 use crate::{text, Args, Res};
@@ -21,6 +22,7 @@ use chrono::{Datelike, Days, Months, NaiveDate};
 use find::cell::{agree, clean, decimals, key, number, round, show, text_date, Key, BLANK};
 use find::reg::{Fld, Is, Reg};
 use model::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Right and all.
@@ -54,12 +56,13 @@ impl Tally {
         self.rate() >= share || self.all >= 8 && self.all - self.right <= 1
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Say {
     Accepted,
     /// Nothing is left to find out from the workbook, but somebody must answer first. The app does not fill
     /// the column before that.
     Waits,
+    #[default]
     NotSure,
 }
 #[derive(Clone, Debug)]
@@ -76,6 +79,8 @@ pub struct ColumnResult {
     pub words: Option<Words>,
     /// Misses on the kept dates that are slips of the hand, each by itself.
     pub explained: usize,
+    /// Right but for a few codes, where the workbook goes another way: what to ask.
+    pub doubt: Option<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct RowsResult {
@@ -87,6 +92,31 @@ pub struct RowsResult {
     pub not_covered: usize,
     pub ok: bool,
     pub why: String,
+    /// Accepted but for a few codes: what to ask.
+    pub doubt: Option<String>,
+}
+/// A question that is left on a part of the lines: the app marks them until an administrator has answered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Doubt {
+    /// The column in question; None: which lines there are.
+    pub heading: Option<String>,
+    /// The lines that have one of `values` under this heading, from the day `from` on.
+    pub by: String,
+    pub values: Vec<Value>,
+    pub from: Option<NaiveDate>,
+    pub text: String,
+}
+/// What `prove` keeps for the app about one list: the finding, and what goes beyond it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proven {
+    #[serde(flatten)]
+    pub finding: Finding,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doubts: Vec<Doubt>,
+    /// The rows are not accepted, but the columns fit the lines that were found. This is the finding as it
+    /// holds once a person has said that the rows are right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Box<Finding>>,
 }
 /// A line of the workbook and a row of the SELECT that say the same thing.
 type Pair = (usize, usize);
@@ -95,6 +125,8 @@ pub struct Proof {
     pub rows: RowsResult,
     pub columns: Vec<ColumnResult>,
     pub finding: Finding,
+    pub doubts: Vec<Doubt>,
+    pub waiting: Option<Finding>,
     /// Every difference on open dates, one per line, for `diff/NAME.tsv`.
     pub differences: String,
     /// For the analyst; masked, and never about the dates kept aside.
@@ -136,7 +168,7 @@ pub fn prove(a: &[String]) -> Res<()> {
     let regions = w.regions()?;
     let mut s = source::open(&w.p.db).map_err(|e| problem(&e, &mut m, "", ""))?;
     let mut tries: BTreeMap<String, Vec<u64>> = w.kept("tries.json").unwrap_or_default();
-    let mut findings: BTreeMap<String, Finding> = w.kept("proved.json").unwrap_or_default();
+    let mut findings: BTreeMap<String, Proven> = w.kept("proved.json").unwrap_or_default();
     let mut short_list = vec![];
     let mut open = 0;
     let brief = which.len() > 1;
@@ -192,7 +224,7 @@ pub fn prove(a: &[String]) -> Res<()> {
                 println!();
                 let count =
                     |t: &dyn Fn(&ColumnResult) -> bool| p.columns.iter().filter(|c| t(c)).count();
-                let sure = |c: &ColumnResult| c.say == Say::Accepted;
+                let sure = |c: &ColumnResult| c.say == Say::Accepted && c.doubt.is_none();
                 let typed = |c: &ColumnResult| c.verdict == Some(Verdict::Typed);
                 let selected = |c: &ColumnResult| c.verdict.as_ref().is_some_and(|v| v.selects());
                 short_list.push(format!(
@@ -202,12 +234,13 @@ pub fn prove(a: &[String]) -> Res<()> {
                     count(&|c| sure(c) && selected(c)),
                     count(&|c| sure(c) && !selected(c) && !typed(c)),
                     count(&typed),
-                    count(&|c| c.say == Say::Waits),
+                    count(&|c| c.say == Say::Waits || c.doubt.is_some()),
                     count(&|c| c.say == Say::NotSure),
-                    if p.rows.ok {
-                        "accepted"
-                    } else {
-                        "NOT accepted"
+                    match (p.rows.ok, p.rows.doubt.is_some(), p.waiting.is_some()) {
+                        (true, false, _) => "accepted",
+                        (true, true, _) => "accepted, a question left",
+                        (_, _, true) => "NOT accepted, the columns wait for them",
+                        _ => "NOT accepted",
                     },
                     if p.done { "" } else { "  <-- open" }
                 ));
@@ -217,24 +250,43 @@ pub fn prove(a: &[String]) -> Res<()> {
                     .iter()
                     .map(|(k, v)| (m.undo(k), v.clone()))
                     .collect();
-                for mut f in apart(
-                    &m.undo_finding(p.finding),
-                    &parts,
-                    r.sheets.then_some(&names),
-                ) {
+                let split =
+                    |f: Finding| apart(&m.undo_finding(f), &parts, r.sheets.then_some(&names));
+                let whole = split(p.finding);
+                let mut waiting = p.waiting.map(split).unwrap_or_default();
+                let doubts: Vec<Doubt> = (p.doubts.iter())
+                    .map(|q| Doubt {
+                        heading: q.heading.as_ref().map(|h| m.undo(h)),
+                        by: m.undo(&q.by),
+                        text: m.undo(&q.text),
+                        ..q.clone()
+                    })
+                    .collect();
+                for (k, mut f) in whole.into_iter().enumerate() {
+                    let mut later = waiting.get_mut(k).map(std::mem::take);
                     // the statement of one sheet is another one: it must run too
-                    if let Some(q) = f.sql.as_ref().filter(|_| r.sheets) {
+                    let own = f
+                        .sql
+                        .as_ref()
+                        .or(later.as_ref().and_then(|w| w.sql.as_ref()));
+                    if let Some(text) = own.filter(|_| r.sheets).map(|q| q.text.clone()) {
                         let day = r.cut.unwrap_or_default();
-                        if let Err(e) = run(s.as_mut(), &q.text, day, day) {
+                        if let Err(e) = run(s.as_mut(), &text, day, day) {
                             println!(
                                 "{}: its own rows cannot be taken out of the SELECT: {}",
                                 m.place(&f.region),
-                                problem(&e, &mut m, &d.shown, &q.text)
+                                problem(&e, &mut m, &d.shown, &text)
                             );
                             f.sql = None;
+                            later = None;
                         }
                     }
-                    findings.insert(f.region.clone(), f);
+                    let one = Proven {
+                        doubts: doubts.clone(),
+                        waiting: later.filter(|w| w.sql.is_some()).map(Box::new),
+                        finding: f,
+                    };
+                    findings.insert(one.finding.region.clone(), one);
                 }
             }
             Err(e) => {
@@ -255,7 +307,7 @@ pub fn prove(a: &[String]) -> Res<()> {
         }
     }
     if let Some(out) = a.get("out") {
-        let all: Vec<&Finding> =
+        let all: Vec<&Proven> =
             w.p.reports
                 .iter()
                 .flat_map(|r| std::iter::once(&r.region).chain(&r.more))
@@ -263,9 +315,13 @@ pub fn prove(a: &[String]) -> Res<()> {
                 .collect();
         std::fs::write(out, serde_json::to_vec_pretty(&all).map_err(text)?).map_err(text)?;
         println!(
-            "{} lists written to {out}, for the app; {} of them with rows that are proven. It holds real values: not for an AI.",
+            "{} lists written to {out}, for the app; {} of them with rows that are proven{}. It holds real values: not for an AI.",
             all.len(),
-            all.iter().filter(|f| f.sql.is_some()).count()
+            all.iter().filter(|f| f.finding.sql.is_some()).count(),
+            match all.iter().filter(|f| f.waiting.is_some()).count() {
+                0 => String::new(),
+                n => format!(", {n} that wait for a yes to their rows"),
+            }
         );
     }
     Ok(())
@@ -590,6 +646,71 @@ pub fn check(
     rows.not_covered = beyond_book.len();
     rows.kept_extra = forgotten.iter().filter(|x| late(**x)).count();
     rows.open_extra = forgotten.len() - rows.kept_extra;
+    // days across: a day without figures is an empty cell there, no line; such a row says nothing about a filter
+    let mut shown = forgotten.clone();
+    if let Layout::Cross { measures } = &raw.layout {
+        let own: Vec<usize> = (measures.iter()).filter_map(|h| at[field(h)?]).collect();
+        shown.retain(|x| own.is_empty() || own.iter().any(|c| !made.rows[*x][*c].is_blank()));
+    }
+    // do they belong to a few codes or documents?
+    let lost_lines: Vec<usize> = (lines.iter().copied())
+        .filter(|l| !paired.contains(l) && !odd(*l))
+        .collect();
+    let few_rows = (selects && !d.rows_by_people && lost_lines.len() + shown.len() >= 3)
+        .then(|| {
+            let of = |i: &usize| {
+                let x = at[*i].unwrap();
+                let row = |q: &usize| key(&made.rows[*q][x]);
+                (pairs.iter().map(|p| row(&p.1)))
+                    .chain(lost_lines.iter().map(|l| reg.f[*i].keys[*l]))
+                    .chain(shown.iter().map(row))
+                    .collect()
+            };
+            let groups: Vec<whose::Group> = (cols.iter())
+                .filter(|i| reg.f[**i].is != Is::Date && !reg.f[**i].derived)
+                .map(|i| whose::Group {
+                    field: *i,
+                    key: keys.contains(i),
+                    of: of(i),
+                })
+                .collect();
+            let n = lost_lines.len() + shown.len();
+            let bad: Vec<bool> = (0..pairs.len() + n).map(|i| i >= pairs.len()).collect();
+            let day: Vec<_> = (pairs.iter().map(|p| made_day[p.1]))
+                .chain(lost_lines.iter().map(|l| reg.d[*l]))
+                .chain(shown.iter().map(|x| made_day[*x]))
+                .collect();
+            whose::whose(&groups, &bad, &day, cut)
+        })
+        .flatten();
+    let who_of = |f: &whose::Few, x: usize| key(&made.rows[x][at[f.field].unwrap()]);
+    // documents people forgot for many days, or codes that were right before: judged by the others
+    let apart_from = few_rows.as_ref().filter(|f| {
+        let mine = |l: &&usize| f.has(&reg.f[f.field].keys[**l]);
+        let n = lines.iter().filter(mine).count()
+            + shown.iter().filter(|x| f.has(&who_of(f, **x))).count();
+        match f.papers {
+            true => f.values.len() * 20 <= f.of,
+            false => f.values.iter().all(|v| v.before >= 3 || v.new) && n * 8 <= lines.len(),
+        }
+    });
+    // a trait must be shared by documents, not by the lines of one
+    let mut least = 2;
+    let all_shown = shown.clone();
+    if let Some(f) = apart_from {
+        if f.papers {
+            let mut had = HashSet::new();
+            shown.retain(|x| had.insert(who_of(f, *x)));
+            least = 3;
+        } else {
+            shown.retain(|x| !f.has(&who_of(f, *x)));
+        }
+    }
+    // what is wrong for a few codes does not speak for the others
+    let codes = apart_from.filter(|f| !f.papers);
+    let others: Vec<usize> = (forgotten.iter().copied())
+        .filter(|x| codes.is_none_or(|f| !f.has(&who_of(f, *x))))
+        .collect();
     let mut tied = None;
     // the sheets, or the ends of the period, may show that the book goes by another date
     if selects && !monthly && !reg.day.is_some_and(|f| reg.f[f].derived) {
@@ -612,13 +733,12 @@ pub fn check(
         let at_edge = |x: &usize| made_day[*x].is_some_and(edge);
         // with the days that are only partly written
         let part = |x: &&usize| made_day[**x].is_some_and(|d| counts[&d].both > 0);
-        let bad: Vec<usize> = (forgotten.iter())
+        let bad: Vec<usize> = (others.iter())
             .chain(beyond_book.iter().filter(part))
             .copied()
             .filter(|x| at_edge(x))
             .collect();
-        if tied.is_none() && !d.rows_by_people && bad.len() >= 3 && forgotten.len() * 2 >= bad.len()
-        {
+        if tied.is_none() && !d.rows_by_people && bad.len() >= 3 && others.len() * 2 >= bad.len() {
             let good: Vec<usize> = pairs.iter().map(|p| p.1).filter(|x| at_edge(x)).collect();
             let items = of_rows(&made, &made_day, &at, &keys, &bad, &good, (from, to));
             let more = sides(s, values.get(), &items);
@@ -632,9 +752,10 @@ pub fn check(
         // no such date in sight, but what is wrong still stands at the ends
         if let (None, false, Some((a, z))) = (&tied, d.rows_by_people, cover.ends()) {
             let close = |d: NaiveDate| (d - a).num_days() < 3 || (z - d).num_days() < 3;
-            let lost = lines.iter().filter(|l| !paired.contains(l) && !odd(**l));
+            let lost = (lost_lines.iter())
+                .filter(|l| codes.is_none_or(|f| !f.has(&reg.f[f.field].keys[**l])));
             let wrong: Vec<NaiveDate> = (lost.filter_map(|l| reg.d[*l]))
-                .chain(forgotten.iter().filter_map(|x| made_day[*x]))
+                .chain(others.iter().filter_map(|x| made_day[*x]))
                 .collect();
             let right: Vec<NaiveDate> = pairs.iter().filter_map(|p| made_day[p.1]).collect();
             let of = |v: &[NaiveDate]| v.iter().filter(|d| close(**d)).count();
@@ -651,13 +772,7 @@ pub fn check(
             }
         }
     }
-    // days across: a day without figures is an empty cell there, no line; such a row says nothing about a filter
-    let mut shown = forgotten.clone();
-    if let Layout::Cross { measures } = &raw.layout {
-        let own: Vec<usize> = (measures.iter()).filter_map(|h| at[field(h)?]).collect();
-        shown.retain(|x| own.is_empty() || own.iter().any(|c| !made.rows[*x][*c].is_blank()));
-    }
-    if selects && !d.rows_by_people && shown.len() > 1 && tied.is_none() {
+    if selects && !d.rows_by_people && shown.len() >= least && tied.is_none() {
         let part = |v: &[usize], kept: bool| -> Vec<usize> {
             v.iter().copied().filter(|x| late(*x) == kept).collect()
         };
@@ -676,7 +791,7 @@ pub fn check(
         let items = of_rows(&made, &made_day, &at, &keys, &e, &g, (from, to));
         tied = match twin(&e, &g) {
             Some(h) => Some(format!("nearly all extra rows are a second row of the same {h}, which the workbook has once: a join that doubles, or only the first counts")),
-            None if e.len() > 1 => {
+            None if e.len() >= least => {
                 let more = sides(s, values.get(), &items);
                 tie(&items, &more, true, m)
                     .map(|t| format!("{} have {}: a filter is missing", t.who("extra rows"), t.text))
@@ -707,6 +822,20 @@ pub fn check(
         .copied()
         .filter(|l| !paired.contains(l) && !have.contains(&k(*l)))
         .collect();
+    let mut by_paper = HashSet::new();
+    let once: Vec<usize> = match apart_from {
+        None => once,
+        Some(f) => (once.into_iter())
+            .filter(|l| {
+                let k = reg.f[f.field].keys[*l];
+                if f.papers {
+                    k == BLANK || by_paper.insert(k)
+                } else {
+                    !f.has(&k)
+                }
+            })
+            .collect(),
+    };
     let mut lost = None;
     if selects && !d.rows_by_people && once.len() > 2 {
         for whole in [false, true] {
@@ -734,44 +863,122 @@ pub fn check(
     // a few of them may be papers cancelled after they were written down: told, not refused
     let small = lost.take_if(|_| once.len() * 20 < lines.len());
     let share = |part: usize, of: usize| part as f64 / of.max(1) as f64;
-    let (all, found) = (
-        rows.open.all + rows.kept.all,
-        rows.open.right + rows.kept.right,
-    );
-    // much is known when there are many lines: then a few more may be amiss on the few dates kept aside
-    let missing_ok =
-        rows.kept.holds(0.95) || all >= 100 && share(found, all) >= 0.95 && rows.kept.rate() >= 0.9;
-    let (e, held) = (rows.kept_extra, rows.kept.all);
-    let extra_ok = d.rows_by_people
-        || share(e, held) <= 0.05
-        || held >= 8 && e <= 1
-        || all >= 100 && share(forgotten.len(), all) <= 0.05 && share(e, held) <= 0.1;
-    let open_ok = d.rows_by_people || share(rows.open_extra, rows.open.all) <= 0.1;
-    rows.ok = selects
-        && missing_ok
-        && rows.open.holds(0.85)
-        && extra_ok
-        && open_ok
-        && tied.is_none()
-        && lost.is_none()
-        && !cover.nothing_kept;
-    rows.why = if !selects {
-        "nothing comes from the database".into()
-    } else if let Some(t) = tied.or(lost) {
-        t
-    } else if !missing_ok {
-        "lines are missing on the dates kept aside".into()
-    } else if !rows.open.holds(0.85) {
-        "lines are missing".into()
-    } else if !extra_ok {
-        "too many extra rows on the dates kept aside".into()
-    } else if !open_ok {
-        "too many extra rows on the open dates".into()
-    } else if cover.nothing_kept {
-        "the workbook covers too few of the dates kept aside to prove the rows (see below)".into()
-    } else {
-        String::new()
+    let amiss = |r: &RowsResult| -> Option<&'static str> {
+        let (all, found) = (r.open.all + r.kept.all, r.open.right + r.kept.right);
+        // much is known when there are many lines: then a few more may be amiss on the few dates kept aside
+        let missing_ok =
+            r.kept.holds(0.95) || all >= 100 && share(found, all) >= 0.95 && r.kept.rate() >= 0.9;
+        let (e, held) = (r.kept_extra, r.kept.all);
+        let extra = r.open_extra + r.kept_extra;
+        let extra_ok = d.rows_by_people
+            || share(e, held) <= 0.05
+            || held >= 8 && e <= 1
+            || all >= 100 && share(extra, all) <= 0.05 && share(e, held) <= 0.1;
+        let open_ok = d.rows_by_people || share(r.open_extra, r.open.all) <= 0.1;
+        if !missing_ok {
+            Some("lines are missing on the dates kept aside")
+        } else if !r.open.holds(0.85) {
+            Some("lines are missing")
+        } else if !extra_ok {
+            Some("too many extra rows on the dates kept aside")
+        } else if !open_ok {
+            Some("too many extra rows on the open dates")
+        } else {
+            None
+        }
     };
+    let mut count = amiss(&rows);
+    if let Some(f) = apart_from.filter(|_| count.is_some()) {
+        // the same without them
+        let mut r = RowsResult::default();
+        for l in lines.iter().filter(|l| !f.has(&reg.f[f.field].keys[**l])) {
+            let t = if kept[*l] { &mut r.kept } else { &mut r.open };
+            t.add(paired.contains(l));
+        }
+        for x in forgotten.iter().filter(|x| !f.has(&who_of(f, **x))) {
+            *(if late(*x) {
+                &mut r.kept_extra
+            } else {
+                &mut r.open_extra
+            }) += 1;
+        }
+        if r.kept.all * 2 >= rows.kept.all && amiss(&r).is_none() {
+            count = None;
+        }
+    }
+    let all = rows.open.all + rows.kept.all;
+    let no = match (selects, tied.or(lost), count) {
+        (false, ..) => Some("nothing comes from the database".into()),
+        (_, Some(t), _) => Some(t),
+        (_, _, Some(t)) => Some(t.into()),
+        _ if cover.nothing_kept => Some(
+            "the workbook covers too few of the dates kept aside to prove the rows (see below)"
+                .into(),
+        ),
+        _ => None,
+    };
+    rows.ok = no.is_none();
+    rows.why = no.unwrap_or_default();
+    // whether a person may say yes to rows that are refused
+    let mut near = selects
+        && !cover.nothing_kept
+        && rows.open.holds(0.85)
+        && rows.kept.rate() >= 0.85
+        && share(rows.open_extra + rows.kept_extra, all) <= 0.25;
+    let mut doubts: Vec<Doubt> = vec![];
+    let mut whose_rows = None;
+    if let Some(f) = &few_rows {
+        let x = at[f.field].unwrap();
+        let of = |k: &Key| {
+            let open = |l: &usize| !kept[*l] && reg.f[f.field].keys[*l] == *k;
+            let v = made.rows.iter().map(|r| &r[x]).find(|v| key(v) == *k);
+            let v = v.or_else(|| {
+                lines
+                    .iter()
+                    .map(|l| &reg.f[f.field].y[*l])
+                    .find(|v| key(v) == *k)
+            });
+            let seen = lines.iter().any(open)
+                || all_shown.iter().any(|x| !late(*x) && who_of(f, *x) == *k);
+            (v.cloned().unwrap_or_default(), seen)
+        };
+        let n = f.values.iter().map(|v| v.wrong).sum::<usize>();
+        let sides = |k: &Key| {
+            let few = lost_lines
+                .iter()
+                .filter(|l| reg.f[f.field].keys[**l] == *k)
+                .count();
+            let many = all_shown.iter().filter(|x| who_of(f, **x) == *k).count();
+            match (few, many) {
+                (0, n) => format!(" ({n} too many)"),
+                (n, 0) => format!(" ({n} missing)"),
+                (a, b) => format!(" ({a} missing, {b} too many)"),
+            }
+        };
+        let (names, values) = names_of(f, &of, &sides, m);
+        let h = &heads[f.field];
+        let all = lost_lines.len() + all_shown.len();
+        let what = format!("{n} of the {all} lines that are missing or too many");
+        let codes = f.values.len();
+        if !f.papers && f.values.iter().any(|v| v.still) {
+            let day = f.from();
+            let t = |names: &str| {
+                format!("for {} {h}{names} the workbook has other lines than the database from {day} on: a new rule, or another code for the same? Ask the client", these(codes))
+            };
+            doubts.push(Doubt {
+                heading: None,
+                by: h.clone(),
+                values,
+                from: Some(day),
+                text: t(""),
+            });
+            rows.doubt = Some(t(&format!(" ({names})")));
+            whose_rows = Some(format!("{what} belong to {} {h}", these(codes)));
+        } else {
+            let text = format!("{what} belong to {} {h}: {names}. Forgotten there, or is there a reason? Ask the client", these(codes));
+            whose_rows = Some(text);
+        }
+    }
 
     // does one day alone give the same rows?
     if selects && !days.is_empty() {
@@ -812,6 +1019,7 @@ pub fn check(
         }
         if !bad.is_empty() {
             rows.ok = false;
+            near = false;
             rows.why =
                 "one day alone gives other rows than the same day within a longer period".into();
             let shown: Vec<String> = bad
@@ -863,6 +1071,7 @@ pub fn check(
     if selects && (single || !copied.is_empty() || listed.iter().any(|a| a.0 == alarm::Kind::List))
     {
         rows.ok = false;
+        near = false;
         rows.why = "a list stands where a rule should be".into();
     }
     alarms.extend(listed);
@@ -939,6 +1148,7 @@ pub fn check(
             why: String::new(),
             words: None,
             explained: 0,
+            doubt: None,
         };
         let Some(v) = &verdicts[i] else {
             c.why = "no verdict yet".into();
@@ -1019,6 +1229,20 @@ pub fn check(
                 let how = look(f, &seen, &tied);
                 c.explained = how.explained;
                 judge(&mut c, v == &Verdict::First, single, how);
+                if v == &Verdict::Sql && !single {
+                    codes_apart(
+                        &mut c,
+                        &reg,
+                        i,
+                        &once,
+                        &seen,
+                        (&made, &made_day, &at, &keys, cut),
+                        &tied,
+                        few_rows.as_ref().filter(|_| rows.doubt.is_some()),
+                        &mut doubts,
+                        m,
+                    );
+                }
                 let asked = d.ask.iter().find(|a| field(&a.0) == Some(i));
                 if c.say == Say::NotSure && !single && v == &Verdict::Sql && c.open.holds(0.95) {
                     let cells: Vec<words::Cell> = (seen.iter().zip(&once))
@@ -1333,13 +1557,25 @@ pub fn check(
             who(rows.ok),
             if rows.ok { String::new() } else { format!(": {}", rows.why) }
         );
+        if near && !rows.ok {
+            out += "The columns are judged on the lines that were found and wait for the rows: ";
+            out += &match &d.rows_ask {
+                Some(q) => format!("they are used once an administrator has said yes to: {q}\n"),
+                None => "find the reason; if only the client knows it, add rows_ask = \"the question\" to the definition\n".to_string(),
+            };
+        }
         if rows.not_covered > 0 {
             out += "Dates the workbook does not cover; they count neither way:\n";
             for t in cover.told(monthly) {
                 out += &format!("  {t}\n");
             }
         }
-        if rows.ok && !d.rows_by_people && !forgotten.is_empty() {
+        if let Some(t) = &whose_rows {
+            out += &match rows.doubt.as_ref().filter(|_| rows.ok) {
+                Some(q) => format!("ASK {t}. The rows are accepted for the others; {q}.\n"),
+                None => format!("NOTE {t}.\n"),
+            };
+        } else if rows.ok && whose_rows.is_none() && !d.rows_by_people && !forgotten.is_empty() {
             out += &format!(
                 "{} rows of the database are not in the workbook ({:.1}%). They are few and nothing ties them together, so they pass as forgotten lines: ask the client.\n",
                 forgotten.len(),
@@ -1379,10 +1615,10 @@ pub fn check(
                     Say::NotSure => "NOT SURE",
                 }
             },
-            if c.why.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", c.why)
+            match (&c.doubt, c.why.is_empty()) {
+                (Some(t), _) if c.say == Say::Accepted => format!(" FOR THE OTHERS: {t}"),
+                (_, true) => String::new(),
+                _ => format!(": {}", c.why),
             }
         );
     }
@@ -1480,24 +1716,27 @@ pub fn check(
         }
     }
 
-    let finding = report(
-        raw,
-        &reg,
-        d,
-        &columns,
-        &rows,
-        &pairs,
-        &made,
-        &at,
-        &forgotten,
-        &keys,
-        &made_day,
-        s.dialect(),
-        day_col,
-        &(0..n).filter(|l| odd(*l)).collect::<Vec<_>>(),
-        &above,
-        &unfilled,
-    );
+    let near = near && !rows.ok;
+    doubts.retain(|q| match &q.heading {
+        None => rows.ok || near,
+        Some(h) => (columns.iter()).any(|c| c.heading == *h && c.say != Say::NotSure),
+    });
+    let dialect = s.dialect();
+    let strange: Vec<usize> = (0..n).filter(|l| odd(*l)).collect();
+    let as_if = |rows: &RowsResult| {
+        report(
+            raw, &reg, d, &columns, rows, &pairs, &made, &at, &forgotten, &keys, &made_day,
+            dialect, day_col, &strange, &above, &unfilled, near, &doubts,
+        )
+    };
+    let finding = as_if(&rows);
+    // the same once a person has said yes to the rows
+    let waiting = near.then(|| {
+        as_if(&RowsResult {
+            ok: true,
+            ..rows.clone()
+        })
+    });
     let open_places: HashSet<&str> = (0..n)
         .filter(|l| !kept[*l])
         .flat_map(|l| raw.rows[reg.rec[l]].cells.iter().map(|c| c.at.as_str()))
@@ -1536,15 +1775,28 @@ pub fn check(
             );
         }
     }
-    let done = rows.ok && columns.iter().all(|c| c.say != Say::NotSure);
+    let asked = d.rows_ask.as_ref().filter(|_| near);
+    let done = (rows.ok || asked.is_some()) && columns.iter().all(|c| c.say != Say::NotSure);
     if done {
         let waits = columns.iter().filter(|c| c.say == Say::Waits);
+        let marked: Vec<&str> = (columns
+            .iter()
+            .filter(|c| c.doubt.is_some() && c.say == Say::Accepted))
+        .map(|c| c.heading.as_str())
+        .chain(rows.doubt.as_ref().map(|_| "the rows"))
+        .collect();
         let waits: Vec<&str> = waits.map(|c| c.heading.as_str()).collect();
         out += "This report is settled";
         if !waits.is_empty() {
             out += &format!(
                 ", but the app leaves {} to people until an administrator has answered",
                 waits.join(" | ")
+            );
+        }
+        if !marked.is_empty() {
+            out += &format!(
+                ", but a question is left for a few codes ({}): the app marks their lines until an administrator has answered",
+                marked.join(" | ")
             );
         }
         out += ".\n";
@@ -1566,9 +1818,153 @@ pub fn check(
         rows,
         columns,
         finding,
+        doubts,
+        waiting,
         text: out,
         done,
     })
+}
+
+fn these(n: usize) -> String {
+    match n {
+        1 => "one".into(),
+        n => format!("these {n}"),
+    }
+}
+/// The values as they may be shown, and all of them. `of`: a value, and whether an open date has it.
+fn names_of(
+    f: &whose::Few,
+    of: &dyn Fn(&Key) -> (Value, bool),
+    more: &dyn Fn(&Key) -> String,
+    m: &mut Mask,
+) -> (String, Vec<Value>) {
+    let all: Vec<(Value, bool)> = f.values.iter().map(|v| of(&v.key)).collect();
+    let mut out: Vec<String> = (all.iter().zip(&f.values))
+        .filter(|v| v.0 .1)
+        .take(8)
+        .map(|(v, k)| m.value(&v.0, false) + &more(&k.key))
+        .collect();
+    let rest = all.len() - out.len();
+    if rest > 0 {
+        out.push(match all.iter().filter(|v| !v.1).count() {
+            n if n == rest => format!("{n} that only the dates kept aside have"),
+            _ => format!("{rest} more"),
+        });
+    }
+    (out.join(", "), all.into_iter().map(|v| v.0).collect())
+}
+/// Misses that belong to a few codes from some day on: the column is judged by the other lines, and what is
+/// left is a question.
+#[allow(clippy::too_many_arguments)]
+fn codes_apart(
+    c: &mut ColumnResult,
+    reg: &Reg,
+    i: usize,
+    once: &[Pair],
+    seen: &[Seen],
+    (made, made_day, at, keys, cut): (
+        &Made,
+        &[Option<NaiveDate>],
+        &[Option<usize>],
+        &[usize],
+        Option<NaiveDate>,
+    ),
+    tied: &dyn Fn(&[usize]) -> bool,
+    // codes whose lines are missing or too many
+    rows: Option<&whose::Few>,
+    doubts: &mut Vec<Doubt>,
+    m: &mut Mask,
+) {
+    // also where neither has anything: those are right, and without them a code that is nearly always empty
+    // would seem wrong whenever it is not
+    let there: Vec<usize> = (0..seen.len()).collect();
+    let bad: Vec<bool> = there.iter().map(|k| !seen[*k].ok).collect();
+    // the database's word, where it has one: a line still "open" in the workbook has more wrong than that
+    let of_line = |j: usize, k: usize| match at[j] {
+        Some(x) => key(&made.rows[once[k].1][x]),
+        None => reg.f[j].keys[once[k].0],
+    };
+    let short = |f: &Fld| f.is != Is::Date && !f.derived && f.dec == 0;
+    if bad.iter().filter(|b| **b).count() < 2 || there.len() > 300_000 {
+        return;
+    }
+    let groups: Vec<whose::Group> = (reg.f.iter().enumerate())
+        .filter(|(j, f)| *j != i && short(f) && f.distinct >= 3)
+        .map(|(j, _)| whose::Group {
+            field: j,
+            key: keys.contains(&j),
+            of: there.iter().map(|k| of_line(j, *k)).collect(),
+        })
+        .collect();
+    let day: Vec<_> = (there.iter())
+        .map(|k| made_day[once[*k].1].or(reg.d[once[*k].0]))
+        .collect();
+    // one question instead of many: are the misses with the lines that are wrong anyway?
+    let with_rows = || {
+        let f = rows?;
+        let (mut mine, mut others) = ((0, 0), (0, 0));
+        for (j, b) in there.iter().zip(&bad) {
+            let late = day[mine.1 + others.1].is_some_and(|d| d >= f.from());
+            let t = match late && f.has(&of_line(f.field, *j)) {
+                true => &mut mine,
+                false => &mut others,
+            };
+            *t = (t.0 + *b as usize, t.1 + 1);
+        }
+        let p = (others.0 as f64 + 1.0) / (others.1 as f64 + 2.0);
+        (mine.0 >= 2 && whose::tail(mine.0, mine.1, p) < 1e-3).then(|| f.clone())
+    };
+    let Some(f) = whose::whose(&groups, &bad, &day, cut).or_else(with_rows) else {
+        return;
+    };
+    if f.papers || !f.values.iter().any(|v| v.still) {
+        return;
+    }
+    let from = f.from();
+    let g = &reg.f[f.field];
+    let is = |k: usize| {
+        let d = made_day[once[k].1].or(reg.d[once[k].0]);
+        f.has(&of_line(f.field, k)) && d.is_none_or(|d| d >= from)
+    };
+    if c.say != Say::Accepted {
+        // would the others be accepted?
+        let mut o = c.clone();
+        (o.open, o.kept, o.say, o.why) = Default::default();
+        let mut rest = vec![];
+        for (_, s) in seen.iter().enumerate().filter(|x| !is(x.0)) {
+            if s.kept { &mut o.kept } else { &mut o.open }.add(s.ok);
+            rest.push(*s);
+        }
+        let how = look(&reg.f[i], &rest, tied);
+        o.explained = how.explained;
+        judge(&mut o, false, false, how);
+        accept::guard(&mut o);
+        if o.say != Say::Accepted || o.kept.all * 2 < c.kept.all {
+            return;
+        }
+        c.say = Say::Waits;
+    }
+    let of = |k: &Key| {
+        let mut on = (0..once.len()).filter(|l| of_line(f.field, *l) == *k);
+        let one = on.clone().next().map(|l| match at[f.field] {
+            Some(x) => made.rows[once[l].1][x].clone(),
+            None => g.y[once[l].0].clone(),
+        });
+        (one.unwrap_or_default(), on.any(|l| !seen[l].kept))
+    };
+    let (names, values) = names_of(&f, &of, &|_| String::new(), m);
+    let t = |names: &str| {
+        format!("for {} {}{names} the workbook differs from {from} on: a new rule, or another code for the same? Ask the client", these(f.values.len()), g.heading)
+    };
+    c.why = format!("right on the other lines; {}", t(&format!(" ({names})")));
+    c.doubt = Some(t(&format!(" ({names})")));
+    doubts.push(Doubt {
+        heading: Some(reg.f[i].heading.clone()),
+        by: g.heading.clone(),
+        values,
+        from: Some(from),
+        text: t(""),
+    });
 }
 
 /// From which date on lines are kept aside, when they are looked at by another date than the one they were
@@ -2240,6 +2636,8 @@ fn report(
     odd: &[usize],
     above: &[HashMap<usize, usize>],
     unfilled: &[HashSet<usize>],
+    near: bool,
+    doubts: &[Doubt],
 ) -> Finding {
     let mut out = Finding {
         region: raw.id.clone(),
@@ -2295,7 +2693,11 @@ fn report(
             c.open.percent(),
             c.kept.percent()
         );
-        let sure = (c.kept.right as f64 + 1.0) / (c.kept.all as f64 + 2.0);
+        let mut sure = (c.kept.right as f64 + 1.0) / (c.kept.all as f64 + 2.0);
+        if c.doubt.is_some() {
+            // below what the app uses without a yes
+            sure = sure.min(0.85);
+        }
         let (source, confidence, explain) = match (&c.verdict, ok) {
             (Some(Verdict::Sql), true) if rows.ok => (
                 Source::Rule(from_sql()),
@@ -2306,7 +2708,9 @@ fn report(
                         true => "",
                         false => " The workbook writes it once and leaves the lines below empty.",
                     },
-                    match c.kept.all < SEEN_ENOUGH || sure.min(c.beyond) < 0.9 {
+                    match c.doubt.is_none()
+                        && (c.kept.all < SEEN_ENOUGH || sure.min(c.beyond) < 0.9)
+                    {
                         true =>
                             " That is little to go by: look at the examples before you say yes.",
                         false => "",
@@ -2379,6 +2783,7 @@ fn report(
             }
             (_, _) => {
                 let why = match (ok, c.why.is_empty()) {
+                    (true, _) if near => format!("Waits for the rows: which lines the report has is not proven, and somebody must say yes to them first. {rate}"),
                     (true, _) => "Which lines the report has is not proven.".to_string(),
                     (_, false) => format!("Not proven: {}.", c.why),
                     _ => "Not proven.".into(),
@@ -2398,10 +2803,15 @@ fn report(
             source,
             confidence,
             score,
-            explain: if note.is_empty() {
-                explain
-            } else {
-                format!("{note} {explain}")
+            explain: {
+                let ask = doubts
+                    .iter()
+                    .filter(|q| q.heading.as_ref() == Some(&c.heading));
+                let ask = ask.map(|q| format!(" But {}.", q.text)).collect::<String>();
+                match note.is_empty() {
+                    true => format!("{explain}{ask}"),
+                    false => format!("{note} {explain}{ask}"),
+                }
             },
         });
         if c.verdict == Some(Verdict::Sql) && ok {

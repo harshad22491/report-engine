@@ -48,6 +48,8 @@ pub struct Def {
     pub rows_by_people: bool,
     /// Why this list is no report to set up.
     pub skip: Option<String>,
+    /// What to ask the client about the rows, where the workbook alone cannot settle them.
+    pub rows_ask: Option<String>,
     pub columns: Vec<(String, Verdict, String)>,
     /// Columns the analyst vouches for though the workbook has many miscounts, and what to ask the client.
     pub ask: Vec<(String, String)>,
@@ -119,12 +121,11 @@ fn value(v: &toml::Value, m: &Mask) -> Value {
 }
 pub fn parse(s: &str, m: &Mask) -> Res<Def> {
     let t: toml::Table = toml::from_str(s).map_err(|e| e.to_string())?;
-    if let Some(k) = t
-        .keys()
-        .find(|k| !["key", "day", "rows", "columns", "note", "skip"].contains(&k.as_str()))
-    {
+    if let Some(k) = t.keys().find(|k| {
+        !["key", "day", "rows", "rows_ask", "columns", "note", "skip"].contains(&k.as_str())
+    }) {
         return Err(format!(
-            "{k} is not known; there are key, day, rows, skip, note and [columns]"
+            "{k} is not known; there are key, day, rows, rows_ask, skip, note and [columns]"
         ));
     }
     let list = |n: &str| -> Res<Vec<String>> {
@@ -148,6 +149,14 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
         _ => return Err("rows is \"sql\" or \"people\"".into()),
     };
     let skip = t.get("skip").and_then(|s| s.as_str()).map(String::from);
+    let rows_ask = match t.get("rows_ask") {
+        None => None,
+        Some(q) => Some(
+            q.as_str()
+                .ok_or("rows_ask is a question in quotes")?
+                .to_string(),
+        ),
+    };
     let mut columns = vec![];
     let mut ask = vec![];
     let none = toml::Table::new();
@@ -200,6 +209,7 @@ pub fn parse(s: &str, m: &Mask) -> Res<Def> {
         day: list("day")?.pop(),
         rows_by_people,
         skip,
+        rows_ask,
         columns,
         ask,
         sql: String::new(),

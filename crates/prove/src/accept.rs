@@ -73,6 +73,7 @@ mod tests {
             say: Say::Accepted,
             why: String::new(),
             words: None,
+            doubt: None,
             explained,
         };
         guard(&mut c);
