@@ -118,6 +118,19 @@ impl Test<'_> {
     fn ok_scaled(&self, x: impl Fn(usize) -> f64) -> Option<f64> {
         for i in 0..self.n.min(2) {
             let v = x(i);
+            // the lines after it must tell of the same factor, before it is looked at closely
+            let r = self.y[i] / v;
+            let slack = self.tol / v.abs();
+            let alike = (0..self.n.min(6))
+                .filter(|j| *j != i)
+                .filter(|j| {
+                    let z = x(*j);
+                    (z * r - self.y[*j]).abs() <= self.tol + z.abs() * slack * 1.001
+                })
+                .count();
+            if alike < 2 {
+                continue;
+            }
             if let Some(k) = nice(self.y[i] / v, self.tol / v.abs()) {
                 if k != 1.0 && self.ok(|j| x(j) * k) {
                     return Some(k);
@@ -158,6 +171,8 @@ pub fn combine(lab: &Lab, g: &Goal, pool: &[Num], three: bool) -> Vec<(Expr, f32
         .iter()
         .map(|p| (p, pr[..n].iter().map(|i| p.v[*i]).collect::<Vec<f64>>()))
         .filter(|(_, v)| v.iter().filter(|x| x.is_finite()).count() * 2 > n)
+        // one on every line, or nought: it changes nothing and says nothing
+        .filter(|(p, _)| !(p.v.iter().all(|x| *x == 1.0) || p.v.iter().all(|x| *x == 0.0)))
         .filter(|(p, v)| {
             seen.insert(
                 v.iter()

@@ -14,6 +14,7 @@ mod learn;
 mod links;
 pub mod mistakes;
 mod names;
+mod period;
 pub mod reg;
 mod rows;
 mod scope;

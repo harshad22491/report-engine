@@ -179,8 +179,30 @@ fn within(l: &Lines, ms: &[&Measure], out: &mut Vec<Way>) {
         }
     }
     words.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // a code, its name and its price single out the same rows: one of them is enough
+    let mut seen: Set<u64> = Set::default();
+    words.retain(|(_, c, w)| {
+        let rows = (0..l.y.len()).flat_map(|i| l.rows(i)).enumerate();
+        let same = rows
+            .filter(|x| c.ids[x.1] == *w)
+            .fold(7u64, |h, x| mix(h, x.0 as u64));
+        seen.insert(same)
+    });
+    // and no column with many words keeps the others from their turn
+    let mut nth: Map<usize, usize> = Map::default();
+    let turn: Vec<usize> = words
+        .iter()
+        .map(|w| {
+            let n = nth.entry(w.1 as *const Cat as usize).or_default();
+            *n += 1;
+            *n / 3
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by_key(|i| turn[*i]);
+    let words: Vec<(f64, &Cat, u8)> = order.into_iter().map(|i| words[i]).collect();
     let ms: Vec<&Measure> = ms.iter().filter(|m| !m.count).take(4).copied().collect();
-    for (_, c, w) in words.into_iter().take(14) {
+    for (_, c, w) in words.into_iter().take(30) {
         let part = Lines {
             k: l.k,
             at: l.at.clone(),
@@ -665,6 +687,15 @@ fn say(l: &Lines, m: &Measure, cs: &[&Cat], names: &[u32], w: &[f64]) -> Option<
             .collect();
         if pairs.iter().any(|p| p.0.is_blank()) {
             return None;
+        }
+        // each counts for what it says itself, such as 1 and -1
+        if pairs
+            .iter()
+            .all(|(v, x)| number(v).is_some() && number(v) == number(x))
+        {
+            cost += cs[c].cost + 2.0;
+            of = call(Func::Mul, vec![of, cs[c].expr.clone()]);
+            continue;
         }
         cost += cs[c].cost + 2.0 + n as f32 * 1.5;
         let by = Expr::Map {

@@ -36,6 +36,15 @@ fn cells(of: &[Mistake]) -> String {
     }
     s.join(", ")
 }
+/// How far apart the two are, in thousandths, when both are numbers or both are days.
+fn gap(m: &Mistake) -> Option<i64> {
+    let (a, b) = (&m.in_book, &m.expected);
+    match (a.as_date(), b.as_date()) {
+        (Some(a), Some(b)) => Some((a - b).num_days() * 1000),
+        (None, None) => Some(((number(a)? - number(b)?) * 1000.0).round() as i64),
+        _ => None,
+    }
+}
 /// Sheet and line of a cell.
 fn line(at: &str) -> &str {
     let (sheet, cell) = at.rsplit_once('!').unwrap_or(("", at));
@@ -82,6 +91,33 @@ pub fn sift(reg: &Reg, columns: usize, all: &mut Vec<Mistake>) {
                 ),
             ));
         }
+        // off by the same amount, always to the same side: something was counted otherwise
+        let mut by_gap: BTreeMap<i64, Vec<Mistake>> = BTreeMap::new();
+        let mut others: Vec<Mistake> = vec![];
+        let total = rest.len();
+        for m in rest {
+            match gap(&m) {
+                Some(g) => by_gap.entry(g).or_default().push(m),
+                None => others.push(m),
+            }
+        }
+        for (_, g) in by_gap {
+            if g.len() >= 5 && g.len() * 5 >= total * 2 {
+                asked.push(ask(
+                    &g,
+                    format!(
+                        "{} lines differ from the database by the same amount, such as {} where it says {} ({}). Is there a reason?",
+                        g.len(),
+                        show(&g[0].in_book),
+                        show(&g[0].expected),
+                        cells(&g)
+                    ),
+                ));
+            } else {
+                others.extend(g);
+            }
+        }
+        let rest = others;
         let (clear, vague): (Vec<Mistake>, Vec<Mistake>) = rest.into_iter().partition(slip);
         for (part, most, why) in [
             (clear, few(8, 0.05), "Does another rule hold for them?"),
@@ -129,7 +165,17 @@ pub fn sift(reg: &Reg, columns: usize, all: &mut Vec<Mistake>) {
     // rows of a kind
     for kind in [MissingRow, ExtraRow, DoubleRow] {
         let v: Vec<Mistake> = rows.iter().filter(|m| m.kind == kind).cloned().collect();
-        if v.len() <= few(5, 0.02) {
+        // many of one sheet were left out or put in together, not one by one
+        let mut sheets: BTreeMap<String, usize> = BTreeMap::new();
+        let sheet = |m: &Mistake| {
+            m.at.rsplit_once('!')
+                .map_or(m.at.clone(), |x| x.0.to_string())
+        };
+        v.iter()
+            .for_each(|m| *sheets.entry(sheet(m)).or_default() += 1);
+        let several = (1..n).any(|r| reg.sheet(r) != reg.sheet(0));
+        let heap = several && sheets.values().any(|k| *k >= 6 && *k * 3 >= v.len() * 2);
+        if v.len() <= few(5, 0.02) && !heap {
             out.extend(v);
             continue;
         }

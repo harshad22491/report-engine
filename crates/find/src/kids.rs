@@ -499,10 +499,20 @@ impl KidSet {
     }
     /// Quantity times price, where a row holds only the two.
     fn multiplied<'m>(&self, m: &'m [Measure]) -> Vec<&'m Measure> {
-        m.iter()
+        let mut v: Vec<&Measure> = m
+            .iter()
             .filter(|m| !m.count && !matches!(m.expr, Expr::Agg { .. }))
-            .take(12)
-            .collect()
+            .collect();
+        // what only says plus or minus is there to be multiplied with
+        let sign = |m: &Measure| {
+            m.v.iter().any(|x| *x == -1.0)
+                && m.v
+                    .iter()
+                    .all(|x| x.is_nan() || [-1.0, 0.0, 1.0].contains(x))
+        };
+        v.sort_by_cached_key(|m| !sign(m));
+        v.truncate(12);
+        v
     }
     pub fn products(&self, m: &[Measure]) -> Vec<Measure> {
         let m = self.multiplied(m);
@@ -1071,7 +1081,7 @@ fn build(db: &Db, scope: &Scope, plan: &[Plan]) -> Vec<KidSet> {
             }
             let (over, base, cost) = &part[i];
             let most = left / 6 / each(db.table(&over.table)?);
-            let mut k = scope.some_kids(db, over, base, most.clamp(6_000, 110_000))?;
+            let mut k = scope.some_kids(db, over, base, most.clamp(6_000, 220_000))?;
             k.strain(db);
             if k.frame.n == 0 {
                 return None;

@@ -246,6 +246,17 @@ impl<'a, 'd> Bench<'a, 'd> {
         }
     }
 
+    /// Takes the column's own rule out of the numbers to build with, or all that comes of it is the same again.
+    pub fn without(&mut self, own: &Expr) -> Vec<Num> {
+        let is = |e: &Expr| {
+            e == own
+                || matches!(e, Expr::Call { f: Func::Coalesce, args } if args.first() == Some(own))
+        };
+        let (out, keep) = self.nums.drain(..).partition(|n| is(&n.expr));
+        self.nums = keep;
+        out
+    }
+
     pub fn judge(&self, g: &Goal, found: Vec<(Expr, f32)>, best: &mut Option<Cand>) {
         let got = par(found.len(), |i| {
             self.full.weigh(g, found[i].0.clone(), found[i].1)
@@ -253,6 +264,32 @@ impl<'a, 'd> Bench<'a, 'd> {
         for c in got {
             better(best, c);
         }
+    }
+
+    /// The rules of other columns over another stretch of time.
+    pub fn periods(&self, f: usize, known: &[(Expr, f32)]) -> Option<Cand> {
+        let g = self.full.goal(f);
+        let small = self.small.goal(f);
+        let all: Vec<(Expr, f32)> = known
+            .iter()
+            .flat_map(|(e, c)| {
+                crate::period::others(e)
+                    .into_iter()
+                    .map(move |e| (e, c + 2.0))
+            })
+            .collect();
+        let first = par(all.len(), |i| {
+            if self.small.db.time.late() {
+                return 0.0;
+            }
+            let c = self.small.weigh(&small, all[i].0.clone(), all[i].1);
+            c.fit.rate()
+        });
+        let mut best = None;
+        for (x, _) in all.into_iter().zip(first).filter(|x| x.1 > 0.6) {
+            better(&mut best, self.full.weigh(&g, x.0, x.1));
+        }
+        best
     }
 
     fn balance(&self, s: &Goal) -> Vec<(Expr, f32)> {
@@ -673,7 +710,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .step_by((train.len() / 160).max(1))
                 .collect();
             for deep in [false, true] {
-                let mut c: Vec<weigh::Way> = par(self.sets.len().min(24), |i| {
+                let mut c: Vec<weigh::Way> = par(self.sets.len().min(48), |i| {
                     if db.time.late() {
                         return vec![];
                     }

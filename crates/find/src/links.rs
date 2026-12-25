@@ -326,11 +326,24 @@ fn lists(db: &Db, t: usize, p: usize, u: &[usize], from: &[usize], per: &mut [Ve
 pub fn out_of<'d>(db: &'d Db, t: usize) -> &'d Vec<Link> {
     db.links[t].get_or_init(|| search(db, t, None))
 }
-/// Whether a column says which row of another table is meant: a code, never a quantity.
+/// Whether a column says which row is meant, of this table or another: a code, never a quantity.
 pub fn refers(db: &Db, t: usize, c: usize) -> bool {
-    out_of(db, t)
-        .iter()
-        .any(|l| l.cost < 5.0 && l.on.len() == 1 && matches!(l.on[0].1, Src::Col(a) if a == c))
+    let of = |l: &Link, own: bool| {
+        l.cost < 5.0
+            && l.on.len() == 1
+            && if own {
+                matches!(l.on[0].1, Src::Col(a) if a == c)
+            } else {
+                l.on[0].0 == c
+            }
+    };
+    let x = db.col(t, c);
+    out_of(db, t).iter().any(|l| of(l, true))
+        || x.numeric
+            && x.whole
+            && db.rows(t) > 4
+            && db.distinct(t, c) == db.rows(t)
+            && into(db, t).iter().any(|l| of(l, false))
 }
 /// Links from other tables into `t`.
 pub fn into<'d>(db: &'d Db, t: usize) -> &'d Vec<Link> {

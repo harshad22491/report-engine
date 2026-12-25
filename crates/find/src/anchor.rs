@@ -120,7 +120,15 @@ pub fn candidates(db: &Db, reg: &Reg, hits: &Hits) -> Vec<usize> {
     for t in (0..db.n()).filter(|t| !v.contains(t)) {
         for (f, c, s) in &hits[t] {
             let one = db.distinct(t, *c) + db.col(t, *c).blanks == db.rows(t);
-            if reg.f[*f].is == Is::Text && *s > 0.9 && one {
+            // a code of figures alone says it too, when most of the list is there and it has gaps
+            let k = db.col(t, *c);
+            let coded = reg.f[*f].is == Is::Number
+                && reg.f[*f].dec == 0
+                && k.whole
+                && reg.f[*f].distinct * 5 >= db.rows(t)
+                && db.rows(t) as f64 * 1.5 < k.max - k.min
+                && *s > 0.98;
+            if (reg.f[*f].is == Is::Text || coded) && *s > 0.9 && one {
                 lists.push((reg.f[*f].distinct as f32 - db.rows(t) as f32 * 1e-6, t));
             }
         }
@@ -167,6 +175,34 @@ fn useful(db: &Db, reg: &Reg, hits: &Hits, t: usize, depth: usize) -> bool {
 }
 
 pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
+    let a = anchor_but(db, reg, hits, t, None);
+    // fewer rows than half the lines: its rows come back on many dates, so no date of theirs is the line's
+    let Some(day) = reg.day.filter(|_| db.rows(t) * 2 < reg.n()) else {
+        return a;
+    };
+    if a.as_ref()
+        .is_some_and(|a| !a.attrs.iter().any(|x| x.f == day))
+    {
+        return a;
+    }
+    let b = anchor_but(db, reg, hits, t, Some(day));
+    let good = |a: &Option<Anchor>| {
+        a.as_ref().map_or(0.0, |a| {
+            let one = a.ties.iter().filter(|t| **t == 1).count() as f32 / reg.n().max(1) as f32;
+            if one < 0.5 || a.own(reg) < 0.9 {
+                0.0
+            } else {
+                a.bits * one
+            }
+        })
+    };
+    if good(&a) == 0.0 && good(&b) > 0.0 {
+        b
+    } else {
+        a
+    }
+}
+fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> Option<Anchor> {
     let n = db.rows(t);
     let mut frame = Frame::new("row", t, (0..n as u32).collect(), vec![None; n]);
     // lookups that lead to a column we know from the workbook
@@ -220,7 +256,7 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
         .collect();
     let mut attrs: Vec<Attr> = vec![];
     for (i, node) in frame.nodes.iter().enumerate() {
-        for (f, c, share) in &hits[node.table] {
+        for (f, c, share) in hits[node.table].iter().filter(|h| Some(h.0) != but) {
             let keys = &db.col(node.table, *c);
             let (mut p, mut m) = (0f32, 0f32);
             for r in frame.rows[i].iter().step_by(step) {
@@ -401,4 +437,18 @@ pub fn anchor(db: &Db, reg: &Reg, hits: &Hits, t: usize) -> Option<Anchor> {
         ties: got.iter().map(|x| x.1).collect(),
         bits,
     })
+}
+
+impl Anchor {
+    /// Share of the lines with a row to themselves on their date.
+    pub fn own(&self, reg: &Reg) -> f32 {
+        let mut pair: Vec<(u32, Option<chrono::NaiveDate>)> = (0..reg.n())
+            .filter(|r| self.ties[*r] == 1)
+            .map(|r| (self.row[r], reg.d[r]))
+            .collect();
+        let have = pair.len().max(1);
+        pair.sort();
+        pair.dedup();
+        pair.len() as f32 / have as f32
+    }
 }

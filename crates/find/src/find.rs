@@ -322,14 +322,7 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
         .enumerate()
         .map(|(i, a)| {
             let one = a.ties.iter().filter(|t| **t == 1).count() as f32 / n;
-            let mut pair: Vec<(u32, Option<chrono::NaiveDate>)> = (0..reg.n())
-                .filter(|r| a.ties[*r] == 1)
-                .map(|r| (a.row[r], reg.d[r]))
-                .collect();
-            let have = pair.len().max(1);
-            pair.sort();
-            pair.dedup();
-            let own = pair.len() as f32 / have as f32;
+            let own = a.own(&reg);
             say!(
                 opts,
                 "  anchor {} bits {:.1} single {:.2} own {:.2} attrs {:?}",
@@ -605,6 +598,10 @@ fn solve_all<'a, 'd>(
                 continue;
             }
             let mut c = None;
+            let own = match &best[f] {
+                Some(x) if done => b.without(&x.expr),
+                _ => vec![],
+            };
             db.time.within(slice, || {
                 if pass > 0 && reg.f[f].is == Is::Number {
                     let s =
@@ -613,12 +610,18 @@ fn solve_all<'a, 'd>(
                     c = b.solve_running(f, s);
                     w.lap("running");
                 }
+                if pass > 0 && reg.f[f].is == Is::Number && !c.as_ref().is_some_and(settled) {
+                    if let Some(d) = b.periods(f, &ruled(&best, f)) {
+                        better(&mut c, d);
+                    }
+                }
                 if !c.as_ref().is_some_and(settled) || pass == 2 {
                     if let Some(d) = b.solve(f, all.clone(), pass) {
                         better(&mut c, d);
                     }
                 }
             });
+            b.nums.extend(own);
             if let Some(c) = c {
                 if settled(&c) && !done {
                     b.learn(&c);
@@ -660,6 +663,9 @@ fn solve_all<'a, 'd>(
                 if let Some(c) = b.solve_running(f, &s) {
                     better(&mut best[f], c);
                 }
+                if let Some(c) = b.periods(f, &ruled(&best, f)) {
+                    better(&mut best[f], c);
+                }
             }
         }
     }
@@ -687,6 +693,23 @@ fn solve_all<'a, 'd>(
         total,
         whole: None,
     }
+}
+
+/// The rules that hold for the other columns.
+fn ruled(best: &[Option<Cand>], but: usize) -> Vec<(Expr, f32)> {
+    let mut v: Vec<(Expr, f32)> = vec![];
+    for c in best
+        .iter()
+        .enumerate()
+        .filter(|b| b.0 != but)
+        .filter_map(|b| b.1.as_ref())
+    {
+        if settled(c) && !v.iter().any(|x| x.0 == c.expr) {
+            v.push((c.expr.clone(), c.cost));
+        }
+    }
+    v.truncate(16);
+    v
 }
 
 fn plain_finding(f: &Fld, source: Source, confidence: f64) -> FieldFinding {
