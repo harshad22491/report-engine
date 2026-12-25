@@ -55,13 +55,18 @@ impl Watch {
 }
 
 impl<'a, 'd> Bench<'a, 'd> {
-    pub fn new(full: Lab<'a, 'd>, daily: bool, dates: &[(usize, usize)]) -> Bench<'a, 'd> {
+    pub fn new(
+        full: Lab<'a, 'd>,
+        daily: bool,
+        dates: &[(usize, usize)],
+        by: &[Expr],
+    ) -> Bench<'a, 'd> {
         let n = full.line.len();
         let step = n.div_ceil(420).max(1);
         let at: Vec<usize> = (0..n).step_by(step).collect();
         let small = full.cut(&at);
         let db = full.db;
-        let mut sets = kids::sets(db, &small.scope, daily, dates);
+        let mut sets = kids::sets(db, &small.scope, daily, dates, by);
         if let Some(g) = kids::group_set(db, &small.scope) {
             sets.insert(0, g);
         }
@@ -103,7 +108,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                 }
                 let e = col(&node.alias, db.name(node.table, c));
                 let cost = node.cost + 1.0 + c as f32 * 0.02;
-                if k.date || k.numeric && !k.code {
+                if k.date || k.numeric && !k.code && !crate::links::refers(db, node.table, c) {
                     let x: Vec<f64> = v
                         .iter()
                         .map(|v| {
@@ -280,19 +285,6 @@ impl<'a, 'd> Bench<'a, 'd> {
                 .into_iter()
                 .flatten()
                 .collect();
-        if self.timed && std::env::var("FIND_ONLY").is_ok() {
-            for b in &bases {
-                eprintln!("    base {:.1} {:?}", b.cost, b.expr);
-            }
-            for k in &sets {
-                eprintln!(
-                    "    set {:.1} {} {:?}",
-                    k.cost,
-                    k.over.as_ref().map_or("", |o| &o.table),
-                    k.base
-                );
-            }
-        }
         let tol = 0.5 / 10f64.powi(s.fld.dec as i32) * 1.0001;
         let mut out: Vec<(f64, Expr, f32)> = vec![];
         for b in &bases {
@@ -619,6 +611,19 @@ impl<'a, 'd> Bench<'a, 'd> {
         }
 
         watch.lap("picks");
+        if self.timed
+            && std::env::var("FIND_SHOW").is_ok_and(|x| x.split(',').any(|x| x == g.fld.heading))
+        {
+            for k in &self.sets {
+                eprintln!(
+                    "    set {:.1} {} rows {} {}",
+                    k.cost,
+                    k.over.as_ref().map_or("", |o| &o.table),
+                    k.kids.frame.n,
+                    crate::explain::pred(&k.base, &[])
+                );
+            }
+        }
         // 3. sums and counts
         if g.fld.is == Is::Number && !self.again {
             let train: Vec<usize> = (0..small.line.len())
@@ -634,6 +639,18 @@ impl<'a, 'd> Bench<'a, 'd> {
                 let mut c = kids::numbers(small, &self.sets, &ident, &[(&s, few.clone())], deep);
                 c.sort_by(|a, b| (b.3 - b.2 as f64 * 0.003).total_cmp(&(a.3 - a.2 as f64 * 0.003)));
                 partial.extend(c.iter().take(10).map(|c| (c.1.clone(), c.2)));
+                if self.timed
+                    && std::env::var("FIND_SHOW").is_ok_and(|x| x.contains(&g.fld.heading))
+                {
+                    for c in c.iter().take(6) {
+                        eprintln!(
+                            "    sum {:.3} {:.0} {}",
+                            c.3,
+                            c.2,
+                            crate::explain::expr(&c.1, &[])
+                        );
+                    }
+                }
                 self.judge(
                     &g,
                     c.into_iter().take(10).map(|c| (c.1, c.2)).collect(),

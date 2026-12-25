@@ -33,11 +33,36 @@ pub struct Kids {
     pub frame: Frame,
     /// Lines whose rows were left out, because all of them would be too many to look at.
     pub out: Vec<bool>,
+    /// What still has to be asked of each row.
+    pub rest: Pred,
 }
 impl Kids {
     /// Whether the rows of this line are here.
     pub fn has(&self, i: usize) -> bool {
         self.out.is_empty() || !self.out[i]
+    }
+    /// Leaves out the rows that the rest of the condition does not hold for.
+    pub fn strain(&mut self, db: &Db) {
+        let rest = std::mem::take(&mut self.rest);
+        if rest == Pred::True {
+            return;
+        }
+        let s = Scope {
+            frame: std::mem::take(&mut self.frame),
+            group: None,
+        };
+        let ok = s.test(db, &rest);
+        let keep: Vec<usize> = (0..ok.len()).filter(|i| ok[*i]).collect();
+        let mut left = 0;
+        let mut j = 0;
+        for x in &mut self.start {
+            while j < *x as usize {
+                left += ok[j] as u32;
+                j += 1;
+            }
+            *x = left;
+        }
+        self.frame = s.frame.pick(&keep);
     }
     pub fn of(&self, i: usize) -> std::ops::Range<usize> {
         self.start[i] as usize..self.start[i + 1] as usize
@@ -114,6 +139,12 @@ impl Frame {
             .to_lowercase();
         let base = if base.is_empty() || base == "row" || base == "child" {
             format!("t_{base}")
+        } else {
+            base
+        };
+        // a lookup made from a row of another table is never mistaken for one of the line itself
+        let base = if self.nodes[0].alias == "child" {
+            format!("its_{base}")
         } else {
             base
         };
@@ -833,7 +864,12 @@ impl Scope {
         for j in &o.joins {
             frame.add_join(db, j)?;
         }
-        Some(Kids { start, frame, out })
+        Some(Kids {
+            start,
+            frame,
+            out,
+            rest: x.rest.clone(),
+        })
     }
     pub fn test(&self, db: &Db, p: &Pred) -> Vec<bool> {
         let n = self.frame.n;

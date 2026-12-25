@@ -164,18 +164,18 @@ fn shop() -> Shop {
     let part = |x: usize| t(format!("{:018}", 70_000 + x));
     let mut tables = vec![
         table(
-            "JKOP",
+            "JOBH",
             &[
-                ("MND", Text),
-                ("AUF", Text),
-                ("OBJ", Text),
-                ("PRT", Text),
-                ("KND", Text),
-                ("WRK", Text),
-                ("DTA", DateTime),
-                ("DTE", DateTime),
-                ("MNG", Num),
-                ("STS", Text),
+                ("CLX", Text),
+                ("JOB", Text),
+                ("OBX", Text),
+                ("PAX", Text),
+                ("BUY", Text),
+                ("PLT", Text),
+                ("DFR", DateTime),
+                ("DTO", DateTime),
+                ("QUA", Num),
+                ("STA", Text),
             ],
             jobs.iter()
                 .map(|j| {
@@ -195,14 +195,14 @@ fn shop() -> Shop {
                 .collect(),
         ),
         table(
-            "JRUE",
+            "JOBD",
             &[
-                ("MND", Text),
-                ("AUF", Text),
-                ("DAT", DateTime),
-                ("GUT", Num),
-                ("SCH", Num),
-                ("STO", Text),
+                ("CLX", Text),
+                ("JOB", Text),
+                ("DON", DateTime),
+                ("GOO", Num),
+                ("BAD", Num),
+                ("REV", Text),
             ],
             done.iter()
                 .map(|(k, on, a, b, x)| {
@@ -219,7 +219,7 @@ fn shop() -> Shop {
         ),
         table(
             "PART",
-            &[("MND", Text), ("PRT", Text), ("BEZ", Text), ("PRS", Num)],
+            &[("CLX", Text), ("PAX", Text), ("DES", Text), ("COS", Num)],
             (0..90)
                 .map(|k| {
                     vec![
@@ -232,8 +232,8 @@ fn shop() -> Shop {
                 .collect(),
         ),
         table(
-            "KUND",
-            &[("MND", Text), ("KND", Text), ("NAM", Text)],
+            "BUYR",
+            &[("CLX", Text), ("BUY", Text), ("NAX", Text)],
             (0..40)
                 .map(|k| {
                     vec![
@@ -251,7 +251,7 @@ fn shop() -> Shop {
         tables.push(table(
             &format!("Z{k:02}"),
             &[
-                ("MND", Text),
+                ("CLX", Text),
                 ("NR", Text),
                 ("A", Num),
                 ("B", Num),
@@ -502,4 +502,642 @@ fn a_changed_total_and_a_line_under_the_wrong_day() {
         );
     }
     assert!(told.len() <= wrong.len() + 1, "{told:?}");
+}
+
+/// The layout of the large old systems: a client in front of every key, keys as text of fixed width, dates as
+/// eight figures with "00000000" for none, item numbers in steps of ten, names of things per language.
+struct Old {
+    db: Database,
+    orders: Vec<(usize, usize, usize, usize)>,
+    items: Vec<Item>,
+    price: Vec<usize>,
+}
+struct Item {
+    order: usize,
+    pos: usize,
+    part: usize,
+    qty: usize,
+    due: usize,
+    shut: Option<usize>,
+    void: bool,
+    sent: Vec<(usize, usize)>,
+}
+fn eight(d: Option<usize>) -> Value {
+    t(d.map_or("00000000".into(), |d| day(d).format("%Y%m%d").to_string()))
+}
+fn old() -> Old {
+    use Kind::*;
+    let mut d = Dice(4711);
+    let client = t("100");
+    let part = |x: usize| t(format!("{:018}", 1_000_500 + x * 3));
+    let who = |x: usize| t(format!("{:010}", 100_200 + x));
+    let doc = |x: usize| t(format!("{:010}", 45_000_000 + x));
+    let price: Vec<usize> = (0..120).map(|_| 5 + d.next(900)).collect();
+    // order, day, customer, office
+    let orders: Vec<_> = (0..700)
+        .map(|k| (k, k / 4, d.next(35), d.next(4)))
+        .collect();
+    let mut items = vec![];
+    for o in &orders {
+        for pos in 1..=1 + d.next(4) {
+            let due = o.1 + 3 + d.next(25);
+            let qty = 5 * (1 + d.next(60));
+            let shut = (d.next(5) > 0)
+                .then(|| o.1 + 1 + d.next(40))
+                .filter(|x| *x < 175);
+            let mut sent = vec![];
+            for _ in 0..d.next(4) {
+                let on = o.1 + 1 + d.next(38);
+                sent.push((on.min(shut.unwrap_or(174)), 1 + d.next(qty / 4 + 1)));
+            }
+            items.push(Item {
+                order: o.0,
+                pos: pos * 10,
+                part: d.next(120),
+                qty,
+                due,
+                shut,
+                void: d.next(14) == 0,
+                sent,
+            });
+        }
+    }
+    let six = |x: usize| t(format!("{x:06}"));
+    let mut tables = vec![
+        table(
+            "XHEAD",
+            &[
+                ("CLNTX", Text),
+                ("DOCNX", Text),
+                ("MADEX", Text),
+                ("BUYRX", Text),
+                ("OFFCX", Text),
+                ("DTYPX", Text),
+            ],
+            orders
+                .iter()
+                .map(|o| {
+                    vec![
+                        client.clone(),
+                        doc(o.0),
+                        eight(Some(o.1)),
+                        who(o.2),
+                        t(format!("{:04}", 10 + o.3)),
+                        t("TA"),
+                    ]
+                })
+                .collect(),
+        ),
+        table(
+            "XSTEP",
+            &[
+                ("CLNTX", Text),
+                ("DOCNX", Text),
+                ("STEPX", Text),
+                ("PARTX", Text),
+                ("QUANX", Num),
+                ("UNITX", Text),
+                ("DUEDX", Text),
+                ("SHUTX", Text),
+                ("VOIDX", Text),
+                ("PLNTX", Text),
+            ],
+            items
+                .iter()
+                .map(|x| {
+                    vec![
+                        client.clone(),
+                        doc(x.order),
+                        six(x.pos),
+                        part(x.part),
+                        i(x.qty),
+                        t("ST"),
+                        eight(Some(x.due)),
+                        eight(x.shut),
+                        t(if x.void { "X" } else { "" }),
+                        t("1000"),
+                    ]
+                })
+                .collect(),
+        ),
+        table(
+            "XSENT",
+            &[
+                ("CLNTX", Text),
+                ("SENTX", Text),
+                ("FRMDX", Text),
+                ("FRMSX", Text),
+                ("LEFTX", Text),
+                ("LFTQX", Num),
+            ],
+            items
+                .iter()
+                .flat_map(|x| x.sent.iter().map(move |s| (x, s)))
+                .enumerate()
+                .map(|(k, (x, s))| {
+                    vec![
+                        client.clone(),
+                        doc(9_000_000 + k),
+                        doc(x.order),
+                        six(x.pos),
+                        eight(Some(s.0)),
+                        i(s.1),
+                    ]
+                })
+                .collect(),
+        ),
+        table(
+            "XWORD",
+            &[
+                ("CLNTX", Text),
+                ("PARTX", Text),
+                ("LANGX", Text),
+                ("WORDX", Text),
+            ],
+            (0..360)
+                .map(|k| {
+                    let (x, l) = (k / 3, k % 3);
+                    vec![
+                        client.clone(),
+                        part(x),
+                        t(["D", "E", "F"][l]),
+                        t(format!("{} {}", word(x * 5 + l * 1000), 10 + x)),
+                    ]
+                })
+                .collect(),
+        ),
+        table(
+            "XPART",
+            &[
+                ("CLNTX", Text),
+                ("PARTX", Text),
+                ("WGHTX", Num),
+                ("COSTX", Num),
+                ("PERXX", Int),
+                ("KINDX", Text),
+            ],
+            (0..120)
+                .map(|k| {
+                    vec![
+                        client.clone(),
+                        part(k),
+                        n(price[k] as f64 / 8.0),
+                        i(price[k]),
+                        i(100),
+                        t(["FERT", "HAWA"][k % 2]),
+                    ]
+                })
+                .collect(),
+        ),
+        table(
+            "XBUYR",
+            &[
+                ("CLNTX", Text),
+                ("BUYRN", Text),
+                ("CNTRX", Text),
+                ("NAMEX", Text),
+                ("TOWNX", Text),
+                ("MADEX", Text),
+            ],
+            (0..35)
+                .map(|k| {
+                    vec![
+                        client.clone(),
+                        who(k),
+                        t("DE"),
+                        t(word(7000 + k)),
+                        t(word(8000 + k % 9)),
+                        eight(Some(k * 4)),
+                    ]
+                })
+                .collect(),
+        ),
+    ];
+    for k in 0..60 {
+        let rows = 30 + d.next(900);
+        tables.push(table(
+            &format!("Z{}", word(20_000 + k)),
+            &[
+                ("CLNTX", Text),
+                ("DOCNX", Text),
+                ("STEPX", Text),
+                ("MADEX", Text),
+                ("AMNTX", Num),
+                ("STATX", Text),
+            ],
+            (0..rows)
+                .map(|r| {
+                    vec![
+                        client.clone(),
+                        t(format!(
+                            "{:010}",
+                            45_000_000 + r / 2 + k * if k < 8 { 7 } else { 100_000 }
+                        )),
+                        six(10 + 10 * (r % 2)),
+                        eight((d.next(4) > 0).then(|| d.next(175))),
+                        n(d.next(90_000) as f64 / 100.0),
+                        t(["A", "B", "C", ""][d.next(4)]),
+                    ]
+                })
+                .collect(),
+        ));
+    }
+    Old {
+        db: Database {
+            tables,
+            ..Default::default()
+        },
+        orders,
+        items,
+        price,
+    }
+}
+fn name_of_part(x: usize) -> Value {
+    t(format!("{} {}", word(x * 5 + 1000), 10 + x))
+}
+/// The evaluator works the rules out on the same database: the same lines must come out.
+fn replay(
+    db: &Database,
+    f: &Finding,
+    want: &[Vec<Value>],
+    dates: Option<Vec<NaiveDate>>,
+    key: &[usize],
+) {
+    let rule = f.rowset.as_ref().expect("no rows rule");
+    let e: Vec<Expr> = f
+        .fields
+        .iter()
+        .map(|x| match &x.source {
+            Source::Rule(e) | Source::RuleThenTyped(e) => e.clone(),
+            _ => Expr::Const(t("?")),
+        })
+        .collect();
+    let days = model::Period {
+        from: day(0),
+        to: day(200),
+    };
+    let o = eval::Opts {
+        dates,
+        ..Default::default()
+    };
+    let made = eval::rows(db, rule, &e, days, &o).unwrap();
+    assert_eq!(made.len(), want.len());
+    let by = |r: &[Value]| -> Vec<String> {
+        key.iter()
+            .map(|k| {
+                let s = r[*k]
+                    .as_f64()
+                    .map_or_else(|| find::cell::show(&r[*k]), |x| x.to_string());
+                s.trim_start_matches('0').to_string()
+            })
+            .collect()
+    };
+    let mut at: std::collections::HashMap<Vec<String>, &[Value]> = Default::default();
+    made.iter().for_each(|m| {
+        at.insert(by(&m.values), &m.values);
+    });
+    for w in want {
+        let g = at
+            .get(&by(w))
+            .unwrap_or_else(|| panic!("{:?} is missing", by(w)));
+        for (c, x) in f.fields.iter().enumerate() {
+            if matches!(x.source, Source::Rule(_)) {
+                let ok = eval::semantics::same_shown(&w[c], &g[c], Some(2));
+                assert!(
+                    ok,
+                    "{} of {:?}: {:?} is not {:?}; {}",
+                    x.heading,
+                    by(w),
+                    g[c],
+                    w[c],
+                    x.explain
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_old_system_with_dates_and_numbers_as_text() {
+    order_book(&old(), &[]);
+}
+/// The same with names that say nothing: only the values can tell.
+#[test]
+fn an_old_system_whose_names_say_nothing() {
+    let mut s = old();
+    for (k, t) in s.db.tables.iter_mut().enumerate() {
+        t.name = format!("T{:03}", (k * 37 + 11) % 997);
+        for (q, c) in t.columns.iter_mut().enumerate() {
+            c.name = format!("F{:04}", (k * 131 + q * 17) % 9973);
+        }
+    }
+    // which of a hundred prices belongs to it, no value tells
+    order_book(&s, &["VALUE"]);
+}
+fn order_book(s: &Old, but: &[&str]) {
+    let heads = [
+        "ORDER",
+        "POS",
+        "DATE",
+        "CUSTOMER",
+        "TOWN",
+        "PART",
+        "NAME",
+        "QTY",
+        "DUE",
+        "VALUE",
+        "SENT",
+        "LAST SENT",
+    ];
+    let rows: Vec<Vec<Value>> = s
+        .items
+        .iter()
+        .filter(|x| !x.void)
+        .map(|x| {
+            let o = &s.orders[x.order];
+            vec![
+                i(45_000_000 + x.order),
+                i(x.pos),
+                Value::Date(day(o.1)),
+                t(word(7000 + o.2)),
+                t(word(8000 + o.2 % 9)),
+                i(1_000_500 + x.part * 3),
+                name_of_part(x.part),
+                i(x.qty),
+                Value::Date(day(x.due)),
+                n((x.qty * s.price[x.part]) as f64 / 100.0),
+                i(x.sent.iter().map(|s| s.1).sum()),
+                x.sent
+                    .iter()
+                    .map(|s| s.0)
+                    .max()
+                    .map_or(Value::Null, |d| Value::Date(day(d))),
+            ]
+        })
+        .collect();
+    let r = region("O", &heads, "S", &rows);
+    let f = search(&s.db, std::slice::from_ref(&r), None).remove(0);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (rows.len(), 0));
+    ruled(&f, but);
+    replay(&s.db, &f, &rows, None, &[0, 1]);
+}
+
+/// What is still open on each of some days, one block after another: begun before, not ended yet, not void.
+#[test]
+fn open_items_on_some_days() {
+    let s = old();
+    let heads = [
+        "ON", "ORDER", "POS", "CUSTOMER", "PART", "QTY", "SENT", "TO COME", "DAYS",
+    ];
+    let mut rows = vec![];
+    for on in (20..170).step_by(11) {
+        for x in &s.items {
+            let o = &s.orders[x.order];
+            if x.void || o.1 > on || x.shut.is_some_and(|e| e <= on) {
+                continue;
+            }
+            let sent: usize = x.sent.iter().filter(|s| s.0 <= on).map(|s| s.1).sum();
+            rows.push(vec![
+                Value::Date(day(on)),
+                i(45_000_000 + x.order),
+                i(x.pos),
+                t(word(7000 + o.2)),
+                i(1_000_500 + x.part * 3),
+                i(x.qty),
+                i(sent),
+                i(x.qty.saturating_sub(sent)),
+                i(on - o.1),
+            ]);
+        }
+    }
+    let r = region("P", &heads, "S", &rows);
+    let f = search(&s.db, std::slice::from_ref(&r), None).remove(0);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (rows.len(), 0));
+    ruled(&f, &["TO COME"]);
+    let dates = (20..170).step_by(11).map(day).collect();
+    replay(&s.db, &f, &rows, Some(dates), &[0, 1, 2]);
+}
+
+/// Nothing in the record says that it is done: what was sent up to the day does.
+#[test]
+fn open_until_other_rows_have_used_it_up() {
+    let s = old();
+    let heads = ["ON", "ORDER", "POS", "PART", "QTY", "SENT", "TO COME"];
+    let mut rows = vec![];
+    for on in [60, 90, 120, 150] {
+        for x in &s.items {
+            let sent: usize = x.sent.iter().filter(|s| s.0 <= on).map(|s| s.1).sum();
+            // these are done when half of it is sent; the figure kept is half of the quantity in the book
+            if x.void || s.orders[x.order].1 > on || sent >= x.qty / 5 {
+                continue;
+            }
+            rows.push(vec![
+                Value::Date(day(on)),
+                i(45_000_000 + x.order),
+                i(x.pos),
+                i(1_000_500 + x.part * 3),
+                i(x.qty / 5),
+                i(sent),
+                i(x.qty / 5 - sent),
+            ]);
+        }
+    }
+    let mut db = s.db.clone();
+    let c = db.tables[1]
+        .columns
+        .iter_mut()
+        .find(|c| c.name == "QUANX")
+        .unwrap();
+    c.cells
+        .iter_mut()
+        .zip(&s.items)
+        .for_each(|(c, x)| *c = i(x.qty / 5));
+    let r = region("Q", &heads, "S", &rows);
+    let f = search(&db, std::slice::from_ref(&r), None).remove(0);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (rows.len(), 0));
+    ruled(&f, &[]);
+    replay(
+        &db,
+        &f,
+        &rows,
+        Some([60, 90, 120, 150].map(day).to_vec()),
+        &[0, 1, 2],
+    );
+}
+
+/// One sheet that shows how things stood on one day.
+#[test]
+fn a_single_day_of_open_items() {
+    let s = old();
+    let heads = ["ON", "ORDER", "POS", "CUSTOMER", "PART", "QTY"];
+    let on = 131;
+    let rows: Vec<Vec<Value>> = s
+        .items
+        .iter()
+        .filter(|x| !x.void && s.orders[x.order].1 <= on && x.shut.is_none_or(|e| e > on))
+        .map(|x| {
+            vec![
+                Value::Date(day(on)),
+                i(45_000_000 + x.order),
+                i(x.pos),
+                t(word(7000 + s.orders[x.order].2)),
+                i(1_000_500 + x.part * 3),
+                i(x.qty),
+            ]
+        })
+        .collect();
+    let r = region("R", &heads, "S", &rows);
+    let f = search(&s.db, std::slice::from_ref(&r), None).remove(0);
+    ruled(&f, &["ON"]);
+    assert_eq!(f.score.rows_found, rows.len());
+    // on one day two dates may tell the same story: a few more or less are no wonder
+    assert!(
+        f.score.rows_extra * 50 < rows.len(),
+        "{} extra",
+        f.score.rows_extra
+    );
+}
+
+/// Who slept there, a sheet per night: arrived by then, not gone before the next morning.
+#[test]
+fn guests_of_every_night() {
+    use Kind::*;
+    let mut d = Dice(8);
+    let rate = [180, 240, 390];
+    // arrive, leave, room, guest, state
+    let mut stays: Vec<(usize, usize, usize, usize, &str)> = vec![];
+    for room in 0..24 {
+        let mut at = d.next(4);
+        while at < 150 {
+            let end = at + 1 + d.next(6);
+            let state = ["OUT", "OUT", "OUT", "OUT", "GONE", "NOSHOW"][d.next(6)];
+            stays.push((at, end, room, d.next(300), state));
+            at = end + d.next(3);
+        }
+    }
+    stays.sort();
+    let db = Database {
+        tables: vec![
+            table(
+                "Stay",
+                &[
+                    ("Id", Int),
+                    ("Booked", DateTime),
+                    ("ArriveAt", DateTime),
+                    ("LeaveAt", DateTime),
+                    ("RoomId", Int),
+                    ("GuestId", Int),
+                    ("State", Text),
+                    ("Heads", Int),
+                ],
+                stays
+                    .iter()
+                    .enumerate()
+                    .map(|(k, x)| {
+                        let at = |d: usize, h: u32| {
+                            Value::DateTime(day(d).and_hms_opt(h, 15, 0).unwrap())
+                        };
+                        vec![
+                            i(k + 1),
+                            at(x.0.saturating_sub(k % 9), 9),
+                            at(x.0, 14),
+                            at(x.1, 10),
+                            i(x.2 + 1),
+                            i(x.3 + 1),
+                            t(x.4),
+                            i(1 + k % 3),
+                        ]
+                    })
+                    .collect(),
+            ),
+            table(
+                "Guest",
+                &[("Id", Int), ("Name", Text), ("City", Text)],
+                (0..300)
+                    .map(|k| vec![i(k + 1), t(word(k + 100)), t(word(9000 + k % 12))])
+                    .collect(),
+            ),
+            table(
+                "Room",
+                &[("Id", Int), ("No", Text), ("Type", Text), ("Rate", Num)],
+                (0..24)
+                    .map(|k| {
+                        vec![
+                            i(k + 1),
+                            t(format!("{}{:02}", 1 + k / 8, 1 + k % 8)),
+                            t(["S", "D", "L"][k % 3]),
+                            i(rate[k % 3]),
+                        ]
+                    })
+                    .collect(),
+            ),
+            table(
+                "Charge",
+                &[
+                    ("Id", Int),
+                    ("StayId", Int),
+                    ("OnDay", Date),
+                    ("Kind", Text),
+                    ("Amount", Num),
+                ],
+                stays
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(k, x)| (x.0..x.1).map(move |d| (k, d)))
+                    .enumerate()
+                    .map(|(q, (k, d))| {
+                        vec![
+                            i(q + 1),
+                            i(k + 1),
+                            Value::Date(day(d)),
+                            t(["BAR", "FOOD"][q % 2]),
+                            i(10 + (q * 37) % 400),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let spent = |k: usize, until: usize| -> usize {
+        let from: usize = stays[..k].iter().map(|x| x.1 - x.0).sum();
+        (0..stays[k].1 - stays[k].0)
+            .filter(|j| stays[k].0 + j <= until)
+            .map(|j| 10 + ((from + j) * 37) % 400)
+            .sum()
+    };
+    let heads = [
+        "NIGHT", "ROOM", "GUEST", "IN", "OUT", "NIGHT NO", "RATE", "SPENT",
+    ];
+    let mut all = vec![];
+    for on in 60..100 {
+        let rows: Vec<Vec<Value>> = stays
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.0 <= on && on < x.1 && x.4 != "NOSHOW")
+            .map(|(k, x)| {
+                vec![
+                    Value::Date(day(on)),
+                    i((1 + x.2 / 8) * 100 + 1 + x.2 % 8),
+                    t(word(x.3 + 100)),
+                    Value::Date(day(x.0)),
+                    Value::Date(day(x.1)),
+                    i(on - x.0 + 1),
+                    i(rate[x.2 % 3]),
+                    i(spent(k, on)),
+                ]
+            })
+            .collect();
+        all.push(region(&format!("N{on}"), &heads, &format!("N{on}"), &rows));
+    }
+    let f = search(&db, &all, None);
+    for (f, r) in f.iter().zip(&all) {
+        assert_eq!(f.region, r.id);
+        ruled(f, &[]);
+        assert!(
+            f.score.rows_extra * 50 < f.score.rows,
+            "{} extra",
+            f.score.rows_extra
+        );
+    }
 }

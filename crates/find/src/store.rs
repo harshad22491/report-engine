@@ -100,6 +100,8 @@ pub struct Col {
     pub min: f64,
     pub max: f64,
     pub date: bool,
+    /// Dates that the database keeps as text or as a number.
+    pub written: bool,
     /// Some of the dates have a time of day.
     pub time: bool,
     /// Names a thing ("007", a running number): never a quantity to add up.
@@ -170,8 +172,15 @@ impl Col {
             257..=65536 => Ids::Word(long.into_iter().map(|x| x as u16).collect()),
             _ => Ids::Long(long),
         };
+        let as_dates = match raw.kind {
+            Kind::Text | Kind::Int | Kind::Num => crate::dated::read(&dict),
+            _ => None,
+        };
+        let written = as_dates.is_some();
+        let dict = as_dates.unwrap_or(dict);
         let mut col = Col {
             ids,
+            written,
             keys: dict.iter().map(key).collect(),
             dict: Dict::Any(vec![]),
             blanks: 0,
@@ -179,7 +188,7 @@ impl Col {
             whole: true,
             min: f64::MAX,
             max: f64::MIN,
-            date: matches!(raw.kind, Kind::Date | Kind::DateTime),
+            date: written || matches!(raw.kind, Kind::Date | Kind::DateTime),
             time: false,
             code: false,
         };

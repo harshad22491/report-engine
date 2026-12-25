@@ -155,6 +155,21 @@ pub fn assemble(g: &Goal, lines: &[usize], words: &[&Word]) -> Option<(Expr, f32
             )
         };
         if v.iter().any(|v| v.as_date().is_some()) {
+            if v.iter()
+                .any(|v| matches!(v, Value::DateTime(t) if t.time() != chrono::NaiveTime::MIN))
+            {
+                for (k, form) in model::TIME_FORMS.iter().enumerate() {
+                    let form = Value::text(form);
+                    ways.push(f(
+                        call(
+                            Func::TimeText,
+                            vec![w.expr.clone(), Expr::Const(form.clone())],
+                        ),
+                        1.0 + k as f32 * 0.1,
+                        &|x| apply(Func::TimeText, &[x.clone(), form.clone()]),
+                    ));
+                }
+            }
             for (func, c) in [
                 (Func::Day, 3.0),
                 (Func::Month, 3.0),

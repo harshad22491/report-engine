@@ -51,7 +51,9 @@ impl Facts {
                 if m > 0 && m < frame.n && !f.blank.iter().any(|o| o.1 == b) {
                     f.blank.push((e.clone(), b, cost));
                 }
-                if (k.date || k.numeric) && node.depth == 0 {
+                // a border on a number that names things is no rule, however well it separates
+                let names = k.code && db.distinct(node.table, c) > 50;
+                if k.date && (versus || node.depth == 0) || k.numeric && !names && node.depth == 0 {
                     let v: Vec<Value> = (0..frame.n)
                         .map(|j| frame.value(db, i, c, j).clone())
                         .collect();
@@ -94,7 +96,9 @@ impl Facts {
                             f.versus.push((p, t, cost + 1.0));
                         }
                     }
-                    f.sorted.push((e, x, v, cost));
+                    if node.depth == 0 {
+                        f.sorted.push((e, x, v, cost));
+                    }
                 }
             }
         }
@@ -306,6 +310,7 @@ impl Facts {
     pub fn near(mut self) -> Facts {
         self.cats.retain(|c| c.cost < 2.0);
         self.blank.retain(|c| c.2 < 2.0);
+        self.versus.retain(|c| c.2 < 4.0);
         self
     }
 

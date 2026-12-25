@@ -242,6 +242,13 @@ fn combos(
             if n >= 2 && hit * 10 >= n * 9 {
                 let cost: f32 =
                     at.iter().zip(choice).map(|(i, o)| o[*i].1).sum::<f32>() / u.len() as f32;
+                // each code alone may be found by chance; that they always are there as a pair is no chance
+                let cross: f64 = u.iter().map(|c| db.distinct(p, *c) as f64).product();
+                let luck = (db.rows(p) as f64 / cross.max(1.0)).clamp(1e-6, 1.0);
+                let bits =
+                    -luck.log2() * hit as f64 + (1.0 - luck).max(1e-9).log2() * (n - hit) as f64;
+                let known = (bits / 8.0).clamp(0.0, 5.0) as f32;
+                let cost = (cost - known).max(cost * 0.3);
                 found.push(Link {
                     from: t,
                     to: p,
@@ -318,6 +325,12 @@ fn lists(db: &Db, t: usize, p: usize, u: &[usize], from: &[usize], per: &mut [Ve
 /// Links from `t` to tables where its codes are explained, likeliest first.
 pub fn out_of<'d>(db: &'d Db, t: usize) -> &'d Vec<Link> {
     db.links[t].get_or_init(|| search(db, t, None))
+}
+/// Whether a column says which row of another table is meant: a code, never a quantity.
+pub fn refers(db: &Db, t: usize, c: usize) -> bool {
+    out_of(db, t)
+        .iter()
+        .any(|l| l.cost < 5.0 && l.on.len() == 1 && matches!(l.on[0].1, Src::Col(a) if a == c))
 }
 /// Links from other tables into `t`.
 pub fn into<'d>(db: &'d Db, t: usize) -> &'d Vec<Link> {

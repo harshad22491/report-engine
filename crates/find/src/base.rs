@@ -222,6 +222,8 @@ pub struct Db<'a> {
     pub time: Timer,
     /// How much closer a table counts because it holds texts the workbook shows.
     pub(crate) near: std::sync::RwLock<Vec<f32>>,
+    /// Bytes held by sets of rows.
+    pub(crate) room: Arc<std::sync::atomic::AtomicUsize>,
     heads: Vec<Vec<OnceLock<Arc<Head>>>>,
     multi: Mutex<Shelf<(usize, Vec<usize>), Index>>,
     keyed: Mutex<Shelf<String, Keyed>>,
@@ -235,6 +237,7 @@ impl<'a> Db<'a> {
         Db {
             raw,
             time: Timer::new(),
+            room: Default::default(),
             near: Default::default(),
             heads: raw
                 .tables

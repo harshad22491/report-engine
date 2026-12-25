@@ -541,9 +541,13 @@ pub fn score(
             lost.push(format!("{} {} {:?} {}", p.workbook, p.at, p.kind, p.right));
         }
     }
-    let false_alarms: Vec<&(&str, &Mistake, bool)> = told.iter().filter(|t| !t.2).collect();
+    let asked = told.iter().filter(|t| find::question(t.1)).count();
+    let false_alarms: Vec<&(&str, &Mistake, bool)> = told
+        .iter()
+        .filter(|t| !t.2 && !find::question(t.1))
+        .collect();
     println!(
-        "\nmistakes: {hit} of {n} found ({kind_right} with the right kind), {} false alarms",
+        "\nmistakes: {hit} of {n} found ({kind_right} with the right kind), {} false alarms, {asked} questions",
         false_alarms.len()
     );
     let mut k: Vec<_> = kinds.into_iter().collect();

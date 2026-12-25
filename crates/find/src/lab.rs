@@ -76,6 +76,7 @@ pub struct Goal<'r> {
     pub probe: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub struct Lab<'a, 'd> {
     pub db: &'a Db<'d>,
     pub reg: &'a Reg<'a>,
@@ -316,6 +317,7 @@ impl<'a, 'd> Lab<'a, 'd> {
                 start.push(rows.len() as u32);
             }
             Kids {
+                rest: Pred::True,
                 start,
                 out: vec![],
                 frame: k.frame.pick(&rows),

@@ -7,7 +7,8 @@ use crate::reg::*;
 use crate::scope::*;
 use crate::weigh;
 use model::*;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub struct KidSet {
     pub over: Option<Over>,
@@ -20,7 +21,34 @@ pub struct KidSet {
     plain: OnceLock<Vec<Measure>>,
     pairs: OnceLock<Vec<Measure>>,
     long: OnceLock<Vec<weigh::Long>>,
+    /// Bytes held here, taken from the room all sets share.
+    held: Held,
 }
+/// Gives its bytes back when it goes.
+struct Held {
+    room: Arc<AtomicUsize>,
+    own: AtomicUsize,
+}
+impl Held {
+    /// Whether so many bytes more still fit; then they are taken.
+    fn take(&self, bytes: usize, most: usize) -> bool {
+        if self.room.load(Ordering::Relaxed) + bytes > most {
+            return false;
+        }
+        self.room.fetch_add(bytes, Ordering::Relaxed);
+        self.own.fetch_add(bytes, Ordering::Relaxed);
+        true
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.room
+            .fetch_sub(self.own.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+/// What the sets of rows may hold together, and with the products of their columns.
+const ROOM: usize = 420_000_000;
+const ROOM_DEEP: usize = 700_000_000;
 /// A column of few words, to filter by.
 pub struct Cat {
     pub expr: Expr,
@@ -101,6 +129,19 @@ fn same_split(a: &[u8], b: &[u8]) -> bool {
 }
 /// `expr` is one of the kept values, in the shortest way to say it.
 pub fn one_of(cat: &Cat, keep: &[bool]) -> Pred {
+    // a yes or no is said as the condition itself
+    if let Expr::Case { when, otherwise } = &cat.expr {
+        if let ([(p, Expr::Const(yes))], Expr::Const(_)) = (&when[..], &**otherwise) {
+            let mut kept = cat.values.iter().zip(keep).filter(|x| *x.1).map(|x| x.0);
+            if let (Some(v), None) = (kept.next(), kept.next()) {
+                return if v == yes {
+                    p.clone()
+                } else {
+                    Pred::Not(Box::new(p.clone()))
+                };
+            }
+        }
+    }
     let said = |want: bool| -> (Vec<Value>, bool) {
         let v: Vec<Value> = cat
             .values
@@ -186,6 +227,56 @@ fn signs(db: &Db, fr: &Frame) -> Vec<Cat> {
     out.truncate(3);
     out
 }
+/// Whether a date of the row is the same day as one of the record it hangs on: its first step, its last.
+fn same_days(db: &Db, fr: &Frame) -> Vec<Cat> {
+    let mut out = vec![];
+    let t = fr.nodes[0].table;
+    let own: Vec<usize> = (0..db.width(t))
+        .filter(|c| db.col(t, *c).date)
+        .take(4)
+        .collect();
+    for (i, node) in fr.nodes.iter().enumerate().skip(1) {
+        if node.depth > 1 || node.cost > 9.0 {
+            continue;
+        }
+        for c in (0..db.width(node.table))
+            .filter(|c| db.col(node.table, *c).date)
+            .take(4)
+        {
+            for o in &own {
+                let ids: Vec<u8> = (0..fr.n)
+                    .map(|j| {
+                        let d = fr.value(db, 0, *o, j).as_date();
+                        (d.is_some() && d == fr.value(db, i, c, j).as_date()) as u8
+                    })
+                    .collect();
+                let yes = ids.iter().filter(|x| **x == 1).count();
+                if yes * 20 < fr.n || yes * 20 > fr.n * 19 {
+                    continue;
+                }
+                let day =
+                    |a: &str, t: usize, c: usize| call(Func::DateOnly, vec![col(a, db.name(t, c))]);
+                let p = cmp_pred(
+                    day(&fr.nodes[0].alias, t, *o),
+                    Op::Eq,
+                    day(&node.alias, node.table, c),
+                );
+                let (n, y) = (Value::text("-"), Value::text("+"));
+                out.push(Cat {
+                    expr: Expr::Case {
+                        when: vec![(p, Expr::Const(y.clone()))],
+                        otherwise: Box::new(Expr::Const(n.clone())),
+                    },
+                    ids,
+                    values: vec![n, y],
+                    cost: node.cost + 3.0,
+                });
+            }
+        }
+    }
+    out.truncate(6);
+    out
+}
 /// First day of the month of the report date.
 pub fn month_start() -> Expr {
     call(
@@ -205,15 +296,7 @@ pub fn month_start() -> Expr {
 
 impl KidSet {
     fn new(db: &Db, over: Option<Over>, kids: Kids, base: Pred, cost: f32) -> KidSet {
-        let ok = if base == Pred::True {
-            vec![true; kids.frame.n]
-        } else {
-            Scope {
-                frame: kids.frame.clone(),
-                group: None,
-            }
-            .test(db, &base)
-        };
+        let ok = vec![true; kids.frame.n];
         let mut s = KidSet {
             over,
             base,
@@ -224,10 +307,38 @@ impl KidSet {
             plain: OnceLock::new(),
             pairs: OnceLock::new(),
             long: OnceLock::new(),
+            held: Held {
+                room: db.room.clone(),
+                own: AtomicUsize::new(0),
+            },
         };
         s.cats = cats(db, &s.kids.frame, 0, 12.0);
         s.cats.extend(signs(db, &s.kids.frame));
+        s.cats.extend(same_days(db, &s.kids.frame));
+        let fr = &s.kids.frame;
+        s.held.take(
+            fr.n * (fr.nodes.len() * 4 + s.cats.len() + 60 + s.figures(db) * 8),
+            usize::MAX,
+        );
         s
+    }
+    /// How many columns can be added up.
+    fn figures(&self, db: &Db) -> usize {
+        let near = self
+            .kids
+            .frame
+            .nodes
+            .iter()
+            .filter(|n| n.depth <= 1 && n.cost <= 9.0);
+        near.map(|n| {
+            (0..db.width(n.table))
+                .filter(|c| {
+                    let k = db.col(n.table, *c);
+                    k.numeric && !k.code && k.min != k.max && !links::refers(db, n.table, *c)
+                })
+                .count()
+        })
+        .sum()
     }
     /// The fold as an expression, with the joins it needs.
     pub fn agg(&self, f: AggFunc, of: Expr, filter: Pred, order: Vec<(Expr, bool)>) -> Expr {
@@ -268,11 +379,22 @@ impl KidSet {
     }
     /// What can be added up over these rows: single columns, or products of two.
     pub fn some(&self, db: &Db, deep: bool) -> &[Measure] {
-        let plain = self
-            .plain
-            .get_or_init(|| self.measures(db, self.over.is_none() || self.cost < 9.0));
+        let plain = self.plain.get_or_init(|| {
+            let v = self.measures(db, self.over.is_none() || self.cost < 9.0);
+            let more = v.len().saturating_sub(self.figures(db));
+            self.held.take(more * self.kids.frame.n * 8, usize::MAX);
+            v
+        });
         if deep {
-            self.pairs.get_or_init(|| self.products(plain))
+            self.pairs.get_or_init(|| {
+                let k = self.multiplied(plain).len();
+                let bytes = k * k.saturating_sub(1) / 2 * self.kids.frame.n * 8;
+                if self.held.take(bytes, ROOM_DEEP) {
+                    self.products(plain)
+                } else {
+                    vec![]
+                }
+            })
         } else {
             plain
         }
@@ -294,6 +416,7 @@ impl KidSet {
                 if !k.numeric
                     || k.code
                     || k.min == k.max
+                    || links::refers(db, node.table, c)
                     || (i > 0
                         && node
                             .link
@@ -339,6 +462,7 @@ impl KidSet {
                     if !x.numeric
                         || x.code
                         || x.min == x.max
+                        || links::refers(db, l.from, c)
                         || l.on.iter().any(|o| matches!(o.1, Src::Col(a) if a == c))
                     {
                         continue;
@@ -374,12 +498,14 @@ impl KidSet {
         out
     }
     /// Quantity times price, where a row holds only the two.
-    pub fn products(&self, m: &[Measure]) -> Vec<Measure> {
-        let m: Vec<&Measure> = m
-            .iter()
+    fn multiplied<'m>(&self, m: &'m [Measure]) -> Vec<&'m Measure> {
+        m.iter()
             .filter(|m| !m.count && !matches!(m.expr, Expr::Agg { .. }))
             .take(12)
-            .collect();
+            .collect()
+    }
+    pub fn products(&self, m: &[Measure]) -> Vec<Measure> {
+        let m = self.multiplied(m);
         let mut out = vec![];
         for i in 0..m.len() {
             for j in i + 1..m.len() {
@@ -416,13 +542,22 @@ fn over_of(db: &Db, l: &links::Link, alias: &str) -> Option<Over> {
 
 /// Rows of other tables that belong to the lines of `scope`. `daily`: the same row stands on many dates,
 /// so what belongs to a line also hangs on the date.
-pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Vec<KidSet> {
+pub fn sets(
+    db: &Db,
+    scope: &Scope,
+    daily: bool,
+    dates: &[(usize, usize)],
+    by: &[Expr],
+) -> Vec<KidSet> {
     let mut plan: Vec<(Over, Pred, f32)> = vec![];
     let grouped = scope.group.is_some();
-    let near: Vec<usize> = (0..scope.frame.nodes.len())
+    let mut near: Vec<usize> = (0..scope.frame.nodes.len())
         .filter(|i| scope.frame.nodes[*i].depth <= 1 && scope.frame.nodes[*i].cost < 9.0)
         .take(9)
         .collect();
+    if grouped {
+        near.clear();
+    }
     if daily {
         let monthly = scope
             .frame
@@ -430,6 +565,7 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
             .iter()
             .flatten()
             .all(|d| chrono::Datelike::day(d) == 1);
+        around(db, scope, by, monthly, &mut plan);
         for i in near {
             let node = &scope.frame.nodes[i];
             let most = if i == 0 { 16 } else { 5 };
@@ -442,24 +578,19 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                     continue;
                 };
                 let cost = node.cost * 1.5 + l.cost + 2.0;
-                // in a group every row has a number of its own: rows tied to it belong to the first one only
-                let one = |c: &Expr| match c {
-                    Expr::Col { column, .. } => db
-                        .find_col(node.table, column)
-                        .is_some_and(|c| db.distinct(node.table, c) * 10 > db.rows(node.table) * 9),
-                    _ => false,
-                };
-                if grouped && i == 0 && over.on.iter().any(|o| one(&o.1)) {
-                    continue;
-                }
                 let had = plan.len();
                 for (d, joins, far) in dates_of(db, l.from) {
                     windows(&mut plan, &over, &d, joins, monthly, cost + far);
                 }
+                if !monthly {
+                    for p in still_open(db, l.from) {
+                        plan.push((over.clone(), p, cost + 2.5));
+                    }
+                }
                 if plan.len() == had {
                     plan.push((over.clone(), Pred::True, cost));
                 }
-                if i > 0 && !(grouped && node.cost < 7.0) {
+                if i > 0 {
                     continue;
                 }
                 // rows below these: they name the line through the row above them
@@ -494,6 +625,13 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
                     }
                     for (d, _, _) in dates_of(db, m.from).into_iter().filter(|d| d.1.is_empty()) {
                         own.push(d);
+                    }
+                    if !monthly {
+                        for p in still_open(db, m.from) {
+                            let mut v = ties.clone();
+                            v.push(p);
+                            plan.push((deep.clone(), and(v), cost + m.cost + 5.0));
+                        }
                     }
                     for d in own {
                         let from = plan.len();
@@ -569,8 +707,202 @@ pub fn sets(db: &Db, scope: &Scope, daily: bool, dates: &[(usize, usize)]) -> Ve
         }
     }
     plan.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut seen: Vec<(Over, Pred)> = vec![];
+    plan.retain(|p| {
+        let new = !seen.iter().any(|s| s.0 == p.0 && s.1 == p.1);
+        if new {
+            seen.push((p.0.clone(), p.1.clone()));
+        }
+        new
+    });
     plan.truncate(if daily { 90 } else { 70 });
     build(db, scope, &plan)
+}
+/// Rows of any table that belong to the person, the place, the thing a line of a grouped report stands for:
+/// they lead to the same entry through their own lookups.
+fn around(db: &Db, scope: &Scope, by: &[Expr], monthly: bool, plan: &mut Vec<Plan>) {
+    let Some(g) = &scope.group else { return };
+    let fr = &scope.frame;
+    // the columns that name the line, with the place they stand in
+    let keys: Vec<(usize, usize, &Expr)> = by
+        .iter()
+        .filter_map(|e| {
+            let Expr::Col { alias, column } = e else {
+                return None;
+            };
+            let n = fr.alias(alias)?;
+            let c = db.find_col(fr.nodes[n].table, column)?;
+            (!db.col(fr.nodes[n].table, c).date).then_some((n, c, e))
+        })
+        .collect();
+    if keys.is_empty() || keys.len() > 3 || keys.len() < by.iter().filter(|e| plain(e)).count() {
+        return;
+    }
+    for (q, &(node, c, e)) in keys.iter().enumerate() {
+        // where the name lives, and what must be equal there
+        let mut homes: Vec<(usize, Vec<(usize, Expr)>, f32)> = vec![];
+        let t = fr.nodes[node].table;
+        if node == 0 {
+            homes.push((t, vec![(c, e.clone())], 3.0));
+            for l in links::out_of(db, t).iter().filter(|l| l.cost < 9.0) {
+                if let [(k, Src::Col(a))] = l.on[..] {
+                    if a == c {
+                        homes.push((l.to, vec![(k, e.clone())], 0.0));
+                    }
+                }
+            }
+        } else {
+            let rows = g.frame.rows.get(node);
+            let one =
+                rows.is_some_and(|r| (0..fr.n).all(|l| g.of(l).all(|j| r[j] == r[g.of(l).start])));
+            let id: Option<Vec<(usize, Expr)>> = fr.nodes[node].link.as_ref().map(|l| {
+                l.on.iter()
+                    .map(|(k, _)| (*k, col(&fr.nodes[node].alias, db.name(t, *k))))
+                    .collect()
+            });
+            homes.push(match id.filter(|_| one) {
+                Some(id) => (t, id, 0.0),
+                None => (t, vec![(c, e.clone())], 0.5),
+            });
+        }
+        for (home, tie, far) in homes {
+            // ways that lead there, the nearest first
+            let mut ways: Vec<(Vec<&links::Link>, f32)> = vec![];
+            for l in links::into(db, home)
+                .iter()
+                .filter(|l| l.cost < 13.0)
+                .take(16)
+            {
+                ways.push((vec![l], l.cost));
+                for m in links::into(db, l.from)
+                    .iter()
+                    .filter(|m| m.cost < 9.0)
+                    .take(6)
+                {
+                    ways.push((vec![m, l], l.cost + m.cost + 1.0));
+                }
+            }
+            ways.push((vec![], 0.0));
+            for (way, cost) in ways {
+                let from = way.first().map_or(home, |l| l.from);
+                let mut f = Frame::new("child", from, vec![], vec![]);
+                let mut at = 0;
+                for l in &way {
+                    at = f.follow(db, at, l);
+                }
+                let mut ties: Vec<(Expr, Expr)> = tie
+                    .iter()
+                    .map(|(k, e)| (col(&f.nodes[at].alias, db.name(home, *k)), e.clone()))
+                    .collect();
+                // the other names of the line
+                let mut all = true;
+                for (p, &(node, c, e)) in keys.iter().enumerate() {
+                    if p != q {
+                        let t = fr.nodes[node].table;
+                        match reach(db, &mut f, t, c, node == 0) {
+                            Some(x) => ties.push((x, e.clone())),
+                            None => all = false,
+                        }
+                    }
+                }
+                if !all {
+                    continue;
+                }
+                // the last step is not needed when the code itself is in the row before
+                if let Some(l) = way.last().filter(|_| keys.len() == 1) {
+                    let own: Option<Vec<usize>> = tie
+                        .iter()
+                        .map(|(k, _)| {
+                            l.on.iter().find_map(|o| match o {
+                                (x, Src::Col(a)) if x == k => Some(*a),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    if let Some(own) = own {
+                        f.nodes.pop();
+                        f.rows.pop();
+                        let last = &f.nodes[f.nodes.len() - 1];
+                        ties = own
+                            .iter()
+                            .zip(&tie)
+                            .map(|(a, (_, e))| {
+                                (col(&last.alias, db.name(last.table, *a)), e.clone())
+                            })
+                            .collect();
+                    }
+                }
+                let joins: Vec<Join> = f.nodes[1..].iter().filter_map(|n| n.join.clone()).collect();
+                let ties: Vec<Pred> = ties
+                    .into_iter()
+                    .map(|(a, e)| cmp_pred(a, Op::Eq, e))
+                    .collect();
+                let over = Over {
+                    table: db.raw.tables[from].name.clone(),
+                    on: vec![],
+                    joins,
+                    order_by: vec![],
+                };
+                let cost = cost + far + 2.0;
+                let mut days: Vec<(Expr, f32)> = vec![];
+                for (i, n) in f.nodes.iter().enumerate().take(2) {
+                    for c in 0..db.width(n.table) {
+                        let k = db.col(n.table, c);
+                        if k.date && k.blanks * 2 <= k.len() && days.len() < 6 {
+                            let e = col(&n.alias, db.name(n.table, c));
+                            days.push((call(Func::DateOnly, vec![e]), i as f32));
+                        }
+                    }
+                }
+                let begun = plan.len();
+                for (d, more) in &days {
+                    windows(plan, &over, d, vec![], monthly, cost + more);
+                }
+                if !monthly {
+                    for p in still_open(db, from) {
+                        plan.push((over.clone(), p, cost + 2.5));
+                    }
+                }
+                if days.is_empty() {
+                    plan.push((over.clone(), Pred::True, cost + 1.0));
+                }
+                for p in &mut plan[begun..] {
+                    let mut v = ties.clone();
+                    v.push(p.1.clone());
+                    p.1 = and(v);
+                }
+            }
+        }
+    }
+}
+fn plain(e: &Expr) -> bool {
+    matches!(e, Expr::Col { .. })
+}
+/// The column `c` of table `t` seen from one of the places already there, or one step on.
+fn reach(db: &Db, f: &mut Frame, t: usize, c: usize, own: bool) -> Option<Expr> {
+    let name = db.name(t, c).to_string();
+    if let Some(n) = f.nodes.iter().find(|n| n.table == t) {
+        return Some(col(&n.alias, &name));
+    }
+    for i in 0..f.nodes.len() {
+        let from = f.nodes[i].table;
+        for l in links::out_of(db, from).iter().filter(|l| l.cost < 9.0) {
+            if l.to == t && !own {
+                let at = f.follow(db, i, l);
+                return Some(col(&f.nodes[at].alias, &name));
+            }
+            // a code both tables look up in the same place
+            if let ([(k, Src::Col(a))], true) = (&l.on[..], own) {
+                let same = links::out_of(db, t).iter().any(|m| {
+                    m.to == l.to && matches!(&m.on[..], [(x, Src::Col(y))] if x == k && *y == c)
+                });
+                if same {
+                    return Some(col(&f.nodes[i].alias, db.name(from, *a)));
+                }
+            }
+        }
+    }
+    None
 }
 /// A lookup under a name that cannot be mistaken for one of the line's own.
 fn lifted(fr: &Frame, at: usize) -> Join {
@@ -631,6 +963,40 @@ fn dates_of(db: &Db, t: usize) -> Vec<(Expr, Vec<Join>, f32)> {
     out.truncate(6);
     out
 }
+/// Rows that had begun and not ended by the end of the report date, for tables with a beginning and an end.
+fn still_open(db: &Db, t: usize) -> Vec<Pred> {
+    let dates: Vec<usize> = (0..db.width(t))
+        .filter(|c| db.col(t, *c).date)
+        .take(6)
+        .collect();
+    let n = db.rows(t);
+    let step = (n / 400).max(1);
+    let mut out = vec![];
+    for &a in &dates {
+        for &b in dates.iter().filter(|b| **b != a) {
+            let (mut both, mut after, mut later) = (0, 0, 0);
+            for r in (0..n).step_by(step) {
+                if let (Some(x), Some(y)) = (db.cell(t, a, r).as_date(), db.cell(t, b, r).as_date())
+                {
+                    both += 1;
+                    after += (y >= x) as usize;
+                    later += (y > x) as usize;
+                }
+            }
+            if both < 10 || after * 100 < both * 97 || later * 3 < both {
+                continue;
+            }
+            let day = |c: usize| call(Func::DateOnly, vec![col("child", db.name(t, c))]);
+            let gone = cmp_pred(day(b), Op::Le, Expr::ReportDate);
+            out.push(and(vec![
+                cmp_pred(day(a), Op::Le, Expr::ReportDate),
+                Pred::Not(Box::new(gone)),
+            ]));
+        }
+    }
+    out.truncate(4);
+    out
+}
 /// The rows of the report date, up to it, before it, since the first of the month.
 fn windows(
     plan: &mut Vec<Plan>,
@@ -673,8 +1039,9 @@ fn windows(
         }
         _ => plan.push((same, day(Op::Eq, Expr::ReportDate), cost + 1.0)),
     }
-    plan.push((over.clone(), day(Op::Le, Expr::ReportDate), cost + 2.0));
-    plan.push((over.clone(), day(Op::Lt, Expr::ReportDate), cost + 3.0));
+    // all that came before is much to look through: what is near and of the day comes first
+    plan.push((over.clone(), day(Op::Le, Expr::ReportDate), cost + 4.0));
+    plan.push((over.clone(), day(Op::Lt, Expr::ReportDate), cost + 5.0));
     let from = day(Op::Ge, month_start());
     plan.push((
         over,
@@ -684,27 +1051,35 @@ fn windows(
 }
 type Plan = (Over, Pred, f32);
 fn build(db: &Db, scope: &Scope, plan: &[Plan]) -> Vec<KidSet> {
-    // a row looked at costs some hundred bytes with its lookups and sums: the nearest tables get the most
-    let mut left: usize = 1_500_000;
+    // a row looked at costs some hundred bytes with its lookups and figures: the nearest tables get the most
+    let each = |t: usize| {
+        let k = (0..db.width(t)).filter(|c| {
+            let k = db.col(t, *c);
+            k.numeric && !k.code && k.min != k.max
+        });
+        200 + k.count() * 8
+    };
     let mut out: Vec<KidSet> = vec![];
     for part in plan.chunks(8) {
-        let most = (left / 5).clamp(12_000, 300_000);
+        let left = ROOM.saturating_sub(db.room.load(Ordering::Relaxed));
+        if left < ROOM / 50 {
+            break;
+        }
         let sets = par(part.len(), |i| {
             if db.time.late() {
                 return None;
             }
             let (over, base, cost) = &part[i];
-            let mut k = scope.some_kids(db, over, base, most)?;
+            let most = left / 6 / each(db.table(&over.table)?);
+            let mut k = scope.some_kids(db, over, base, most.clamp(6_000, 110_000))?;
+            k.strain(db);
             if k.frame.n == 0 {
                 return None;
             }
             widen(db, &mut k.frame, 2, 14, 11.0);
             Some(KidSet::new(db, Some(over.clone()), k, base.clone(), *cost))
         });
-        for s in sets.into_iter().flatten() {
-            left = left.saturating_sub(s.kids.frame.n);
-            out.push(s);
-        }
+        out.extend(sets.into_iter().flatten());
     }
     out
 }

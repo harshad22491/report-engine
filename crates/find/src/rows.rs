@@ -19,6 +19,7 @@ pub fn wide(db: &Db, f: &mut Frame) {
 }
 
 /// A guess at what one line of the workbook is, worked out as far as the rows go.
+#[derive(Clone)]
 pub struct Shape<'a, 'd> {
     pub lab: Lab<'a, 'd>,
     pub rule: RowRule,
@@ -27,6 +28,8 @@ pub struct Shape<'a, 'd> {
     pub extra: usize,
     /// Rows the rule makes that the workbook lacks: line of `frame`, report date.
     pub missing: Vec<(Vec<Value>, NaiveDate)>,
+    /// The same as rows of the table, where a line is one row on one date.
+    pub missing_row: Vec<u32>,
     /// Records no row stands for, or whose row the rule leaves out.
     pub strange: Vec<usize>,
     pub group: bool,
@@ -146,14 +149,27 @@ pub fn single<'a, 'd>(db: &'a Db<'d>, reg: &'a Reg<'a>, a: &Anchor) -> Option<Sh
         found: 0,
         extra: 0,
         missing: vec![],
+        missing_row: vec![],
         strange: vec![],
         group: false,
         sure: false,
     };
     if daily {
         open_rows(&mut s, a);
-    } else {
-        dated_rows(&mut s, a);
+        return Some(s);
+    }
+    // one date, or a few far apart: a list of what was open then looks like a list of everything
+    let dates = reg.d.iter().flatten().collect::<BTreeSet<_>>().len();
+    let whole = reg.d.iter().all(|d| d.is_some());
+    let mut open = (whole && dates > 0 && dates * 5 <= reg.n()).then(|| s.clone());
+    dated_rows(&mut s, a);
+    let f1 = |s: &Shape| 2.0 * s.found as f64 / (s.found + s.extra + reg.n()) as f64;
+    if let Some(o) = open.as_mut().filter(|_| f1(&s) < 0.97) {
+        o.daily = true;
+        open_rows(o, a);
+        if f1(o) > f1(&s) + 0.03 {
+            return open;
+        }
     }
     Some(s)
 }
@@ -371,6 +387,7 @@ fn dated_rows(s: &mut Shape, a: &Anchor) {
             } else if let Some(d) = frame.day[i].or(NaiveDate::from_ymd_opt(1900, 1, 1)) {
                 s.extra += 1;
                 s.missing.push((key_values(db, reg, a, r), d));
+                s.missing_row.push(r);
             }
         }
     }
@@ -473,6 +490,37 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
     }
     let want = good.iter().filter(|g| **g).count().max(1);
     let mut filter = filter;
+    if extra * 100 > hit.max(1) * 2 && !db.time.late() {
+        // what is closed by rows of another table: all of it sent, paid, brought back by that day
+        let at: Vec<usize> = (0..mask.len()).filter(|i| mask[*i]).collect();
+        let few: Vec<usize> = at
+            .iter()
+            .copied()
+            .step_by((at.len() / 2500).max(1))
+            .collect();
+        if let Some(p) = settled_by(db, a, &frame.pick(&few), &pick(&good, &few)) {
+            let m = Scope {
+                frame: frame.pick(&at),
+                group: None,
+            }
+            .test(db, &p);
+            let (mut h, mut e) = (0, 0);
+            for (i, m) in at.iter().zip(&m) {
+                if *m && good[*i] {
+                    h += 1;
+                } else if *m {
+                    e += if ever.contains(&frame.rows[0][*i]) {
+                        1
+                    } else {
+                        thin
+                    };
+                }
+            }
+            if h * 100 >= hit * 97 && e * 2 < extra {
+                (filter, hit, extra) = (and(vec![filter, p]), h, e);
+            }
+        }
+    }
     if ever.len() <= 80 && days.len() >= 4 && extra * 100 > hit.max(1) * 3 {
         // nothing in the data picks these few: people did, and always the same ones
         if let Some((p, h, e)) = by_name(&frame, db, &good, days.len()) {
@@ -505,6 +553,66 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
     s.found = ((hit as f64 * scale) as usize).min(reg.n());
     s.extra = (extra as f64 * scale) as usize;
     s.sure = s.found * 100 >= reg.n() * 93 && s.extra * 100 <= s.found * 6;
+}
+
+fn pick(v: &[bool], at: &[usize]) -> Vec<bool> {
+    at.iter().map(|i| v[*i]).collect()
+}
+/// The condition that something is left of a quantity, or that nothing was booked yet, by rows of another
+/// table up to the report date.
+fn settled_by(db: &Db, a: &Anchor, frame: &Frame, good: &[bool]) -> Option<Pred> {
+    let mut lone = Frame::new("row", a.table, frame.rows[0].clone(), frame.day.clone());
+    wide(db, &mut lone);
+    let scope = Scope {
+        frame: lone,
+        group: None,
+    };
+    let sets = crate::kids::sets(db, &scope, true, &[], &[]);
+    let n = scope.frame.n;
+    let own: Vec<(Expr, Vec<f64>)> = (0..db.width(a.table))
+        .filter(|c| {
+            let k = db.col(a.table, *c);
+            k.numeric && !k.code && k.min != k.max
+        })
+        .map(|c| {
+            let v = (0..n)
+                .map(|j| number(&scope.frame.value(db, 0, c, j)).unwrap_or(0.0))
+                .collect();
+            (col("row", db.name(a.table, c)), v)
+        })
+        .collect();
+    let all = good.iter().filter(|g| **g).count() as f64;
+    let bad = n as f64 - all;
+    let mut best: Option<(f64, Pred)> = None;
+    let zero = || Expr::Const(Value::Int(0));
+    for k in &sets {
+        for (e, cost, t) in crate::kids::totals(db, k, n) {
+            let sum = e;
+            let mut offer = |p: Pred, m: &dyn Fn(f64, usize) -> bool, more: f64| {
+                let (mut h, mut x) = (0.0, 0.0);
+                for i in 0..n {
+                    let t = if t[i].is_nan() { 0.0 } else { t[i] };
+                    if m(t, i) {
+                        h += good[i] as u8 as f64;
+                        x += !good[i] as u8 as f64;
+                    }
+                }
+                if h < all * 0.97 {
+                    return;
+                }
+                let s = (bad - x) - (all - h) * 3.0 - bad * 0.002 * (cost as f64 + more);
+                if s > bad * 0.4 && best.as_ref().is_none_or(|b| s > b.0) {
+                    best = Some((s, p));
+                }
+            };
+            offer(cmp_pred(sum.clone(), Op::Eq, zero()), &|t, _| t == 0.0, 0.0);
+            for (o, v) in &own {
+                let left = call(Func::Sub, vec![o.clone(), sum.clone()]);
+                offer(cmp_pred(left, Op::Gt, zero()), &|t, i| v[i] - t > 1e-6, 1.0);
+            }
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// The rows named one by one, by a column that tells them apart.
@@ -910,6 +1018,7 @@ pub fn grouped<'a, 'd>(
         return None;
     }
     let kids = Kids {
+        rest: Pred::True,
         frame: frame.pick(&at),
         start: start.clone(),
         out: vec![],
@@ -985,6 +1094,7 @@ pub fn grouped<'a, 'd>(
         found,
         extra,
         missing,
+        missing_row: vec![],
         sure: found * 100 >= reg.n() * 93 && extra * 100 <= found * 6,
         strange,
         group: true,

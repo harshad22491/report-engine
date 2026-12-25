@@ -261,7 +261,8 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
             .map(|f| {
                 plain_finding(
                     f,
-                    Source::Typed {
+                    Source::Unsure {
+                        best: None,
                         why: "Too few rows to learn from.".into(),
                     },
                     0.0,
@@ -484,7 +485,8 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
     let best = answers
         .into_iter()
         .max_by(|a, b| a.total.total_cmp(&b.total));
-    let mut out = finish(db, &reg, best, out, opts);
+    let mut out = finish(db, &reg, best, &hits, out, opts);
+    crate::dated::say(db, &mut out);
     if let Some((f, n)) = given {
         // back to the words of the workbook
         if let Source::Rule(e) = &mut out.fields[f].source {
@@ -508,18 +510,22 @@ fn solve_all<'a, 'd>(
     opts: &Opts,
 ) -> Answer<'a, 'd> {
     let clock = Clock::new(opts.verbose);
+    // one line for a whole day, not one per person or place of that day
+    let by_day = shape.group
+        && shape.rule.group_by.len() == 1
+        && (shape.rule.group_by[0] == Expr::ReportDate
+            || shape
+                .rule
+                .day
+                .as_ref()
+                .is_some_and(|d| d.date == shape.rule.group_by[0]));
     // tables that can be reached by the report date alone
     let mut dates = vec![];
     if shape.daily {
         if let Some(df) = reg.day {
             for (t, h) in hits.iter().enumerate() {
                 for (f, c, s) in h {
-                    if *f == df
-                        && *s > 0.8
-                        && shape.group
-                        && shape.rule.group_by.len() == 1
-                        && rows::record_key(reg, &[]).is_some()
-                    {
+                    if *f == df && *s > 0.8 && by_day && rows::record_key(reg, &[]).is_some() {
                         dates.push((t, *c));
                     }
                 }
@@ -533,11 +539,7 @@ fn solve_all<'a, 'd>(
         line: shape.lab.line.clone(),
         held: shape.lab.held.clone(),
     };
-    let mut b = Bench::new(
-        lab,
-        shape.daily && !(shape.group && shape.rule.group_by.len() == 1),
-        &dates,
-    );
+    let mut b = Bench::new(lab, shape.daily && !by_day, &dates, &shape.rule.group_by);
     b.timed = opts.verbose;
     b.picks = kids::picks(db, &b.sets, false);
     clock.lap("bench");
@@ -715,6 +717,78 @@ fn plain_finding(f: &Fld, source: Source, confidence: f64) -> FieldFinding {
     }
 }
 
+/// No rule was found for a column. People are told to type it only when every place was looked at and the
+/// values look like the work of a hand; else what stood in the way is said.
+fn nothing(db: &Db, reg: &Reg, i: usize, hits: &Hits, rows_known: bool) -> Source {
+    let f = &reg.f[i];
+    let unsure = |why: &str| Source::Unsure {
+        best: None,
+        why: why.into(),
+    };
+    if !rows_known {
+        return unsure(
+            "Which rows this report has was not found, so nothing can be said of this column yet.",
+        );
+    }
+    if db.time.late() {
+        return unsure(
+            "The search ran out of time before this column was done. Give it more minutes.",
+        );
+    }
+    let typed = |why: &str| Source::Typed { why: why.into() };
+    let n = reg.n().max(1);
+    if f.filled * 10 < n * 7 {
+        return typed(
+            "Typed by people: many lines are empty, and nothing in the database gives the others.",
+        );
+    }
+    match f.is {
+        Is::Text => {
+            // a remark, a slip number: words the database has never seen
+            let known = hits
+                .iter()
+                .enumerate()
+                .flat_map(|(t, h)| h.iter().map(move |h| (t, h)))
+                .filter(|(_, h)| h.0 == i && h.2 >= 0.6 && f.distinct >= 5)
+                .max_by(|a, b| (a.1).2.total_cmp(&(b.1).2));
+            if let Some((t, h)) = known {
+                return unsure(&format!(
+                    "Its words are in {} of {}, but which one belongs to a line was not found.",
+                    db.name(t, h.1),
+                    db.raw.tables[t].name
+                ));
+            }
+            let y: Vec<String> = f.y.iter().filter(|v| !v.is_blank()).map(show).collect();
+            let clock = |s: &str| {
+                let b = s.as_bytes();
+                b.len() >= 4 && b.len() <= 11 && b[0].is_ascii_digit() && s.contains(':')
+            };
+            if y.iter().filter(|s| clock(s)).count() * 10 > y.len() * 9 {
+                return unsure("These are times of day. No rule for them was found; the database may have them.");
+            }
+            typed("Typed by people: nothing in the database gives these values.")
+        }
+        Is::Date => {
+            unsure("No date of the database fits. It may be typed, or follow from a rule that was not found.")
+        }
+        Is::Number => {
+            let mut some: Set<Key> = Set::default();
+            let (mut round, mut all) = (0, 0);
+            for x in f.y.iter().filter_map(number).filter(|x| *x != 0.0) {
+                some.insert(num_key(x));
+                all += 1;
+                round += (x % 5.0 == 0.0) as usize;
+            }
+            if some.len() <= 5 || round * 10 > all * 9 && some.len() < 60 {
+                return typed("Typed by people: no column, total or calculation in the database gives these numbers.");
+            }
+            unsure(
+                "No column, total or calculation that was tried gives these numbers. They may be typed, or \
+                 worked out in a way that was not found: ask who fills them in.",
+            )
+        }
+    }
+}
 /// Columns that need no database: always the same word, or a count down the sheet.
 fn special(reg: &Reg, f: usize) -> Option<Source> {
     let fl = &reg.f[f];
@@ -784,22 +858,27 @@ fn beyond_chance(fl: &Fld, x: &[Value], line: &[usize], fit: &Fit) -> f64 {
     ((fit.all() - p) / (1.0 - p)).clamp(-1.0, 1.0)
 }
 
-fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opts) -> Finding {
+fn finish(
+    db: &Db,
+    reg: &Reg,
+    best: Option<Answer>,
+    hits: &Hits,
+    mut out: Finding,
+    opts: &Opts,
+) -> Finding {
     let n = reg.n();
     let Some(mut a) = best else {
         for (i, f) in reg.f.iter().enumerate().filter(|x| !x.1.helper) {
-            let s = f
-                .known
-                .clone()
-                .or_else(|| special(reg, i))
-                .unwrap_or(Source::Typed {
-                    why: "No table of the database holds these rows.".into(),
-                });
-            out.fields.push(plain_finding(
-                f,
-                s,
-                if f.known.is_some() { 0.99 } else { 0.6 },
-            ));
+            let known = f.known.clone().or_else(|| special(reg, i));
+            let sure = if f.known.is_some() {
+                0.99
+            } else if known.is_some() {
+                0.6
+            } else {
+                0.0
+            };
+            let s = known.unwrap_or_else(|| nothing(db, reg, i, hits, false));
+            out.fields.push(plain_finding(f, s, sure));
         }
         out.score.rows = n;
         return out;
@@ -866,13 +945,13 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
             continue;
         }
         let Some(c) = a.best[i].take() else {
-            let why = if f.is == Is::Number {
-                "No column, total or calculation in the database gives these numbers."
+            let s = nothing(db, reg, i, hits, rows_known);
+            let sure = if matches!(s, Source::Typed { .. }) {
+                0.8
             } else {
-                "Nothing in the database gives these values."
+                0.0
             };
-            out.fields
-                .push(plain_finding(f, Source::Typed { why: why.into() }, 0.8));
+            out.fields.push(plain_finding(f, s, sure));
             continue;
         };
         let x = a.shape.lab.scope.eval(db, &c.expr);
@@ -955,8 +1034,15 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
                 format!("Not certain. {why}"),
             )
         } else {
-            let why = "Typed by people: nothing in the database gives these values.".to_string();
-            (Source::Typed { why: why.clone() }, 0.8, why)
+            match nothing(db, reg, i, hits, rows_known) {
+                Source::Typed { why } => (Source::Typed { why: why.clone() }, 0.8, why),
+                Source::Unsure { why, .. } => {
+                    let best = None;
+                    let text = why.clone();
+                    (Source::Unsure { best, why }, 0.0, text)
+                }
+                s => (s, 0.0, String::new()),
+            }
         };
         say!(
             opts,
@@ -973,7 +1059,7 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
         if matches!(source, Source::Rule(_) | Source::RuleThenTyped(_)) {
             rules.push(c.expr.clone());
         }
-        if matches!(source, Source::Rule(_)) && all >= 0.93 && k >= 0.85 {
+        if matches!(source, Source::Rule(_)) && all >= 0.93 && held >= 0.92 && k >= 0.85 {
             shown.push((i, c.expr.clone(), all));
         }
         out.fields.push(FieldFinding {
@@ -1045,10 +1131,17 @@ fn finish(db: &Db, reg: &Reg, best: Option<Answer>, mut out: Finding, opts: &Opt
     r.sort_by(|a, b| a.total_cmp(b));
     let level = r.get(r.len() / 2).copied().unwrap_or(1.0);
     // the rules were found on some of the lines; what is wrong shows on all of them
-    let whole = a.whole.take().unwrap_or(a.shape);
+    let mut whole = a.whole.take().unwrap_or(a.shape);
+    reseat(db, reg, &mut whole, &shown);
+    out.score.rows_found = out.score.rows_found.max(whole.found);
+    out.score.rows_extra = out.score.rows_extra.min(whole.extra);
     let done = wrong_lines(db, reg, &whole, &shown, &mut out);
-    wrong_cells(db, reg, &whole, &shown, level - 0.012, &done, &mut out);
+    // figures beside the wrong rows are no mistakes
+    if whole.sure || !whole.group && !whole.daily {
+        wrong_cells(db, reg, &whole, &shown, level - 0.012, &done, &mut out);
+    }
     wrong_rows(reg, &whole, &done, &mut out);
+    crate::sift::sift(reg, shown.len(), &mut out.mistakes);
     out
 }
 /// A column of the row or of a lookup, at most written another way: what people correct by hand.
@@ -1170,9 +1263,24 @@ fn plain_cols(e: &Expr, out: &mut Vec<Expr>) {
         }
         Expr::Const(_) | Expr::ReportDate => {}
         Expr::Call { args, .. } => args.iter().for_each(|a| plain_cols(a, out)),
-        Expr::Agg { over, .. } => {
+        Expr::Agg {
+            over, filter, of, ..
+        } => {
             if let Some(o) = over {
-                o.on.iter().for_each(|x| plain_cols(&x.1, out))
+                o.on.iter().for_each(|x| plain_cols(&x.1, out));
+                // a condition inside may look back at the line
+                let mut inner = vec![];
+                pred(filter, &mut inner);
+                plain_cols(of, &mut inner);
+                for e in inner {
+                    let Expr::Col { alias, .. } = &e else {
+                        continue;
+                    };
+                    let own = alias == "child" || o.joins.iter().any(|j| j.alias == *alias);
+                    if !own && !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
             }
         }
         Expr::Case { when, otherwise } => {
@@ -1201,11 +1309,14 @@ fn wrong_cells(
     out: &mut Finding,
 ) {
     let lab = &s.lab;
+    let cats = kids::cats(db, &lab.scope.frame, 0, 9.0);
     for (f, e, rate) in rules {
         let fl = &reg.f[*f];
         let x = lab.scope.eval(db, e);
         let g = lab.goal(*f);
         let same = lab.same(&g, &x);
+        // a column with more slips than its neighbours: slips all the same when they lie anywhere
+        let sure = *rate >= bar || *rate >= bar - 0.025 && scattered(&cats, &same);
         let mut known: Map<Key, usize> = Map::default();
         (0..same.len())
             .filter(|i| same[*i])
@@ -1227,7 +1338,7 @@ fn wrong_cells(
                 mistakes::judge(fl, &g.y[i], &x[i], above, known.contains_key(&g.keys[i]));
             use MistakeKind::*;
             let slip = matches!(kind, DigitsSwapped | DecimalPoint | Typo) && confidence >= 0.9;
-            if *rate < bar && !slip {
+            if !sure && !slip {
                 continue;
             }
             let expected = if fl.is == Is::Number {
@@ -1246,6 +1357,140 @@ fn wrong_cells(
             });
         }
     }
+}
+
+/// A line whose key is written wrong stands on the wrong row, or on none, while its own row looks forgotten.
+/// All its other cells tell where it belongs.
+fn reseat(db: &Db, reg: &Reg, s: &mut Shape, rules: &[(usize, Expr, f64)]) {
+    if s.group || s.daily || s.missing_row.is_empty() || s.missing_row.len() != s.missing.len() {
+        return;
+    }
+    let old = &s.lab.scope.frame;
+    if s.missing_row.len() > 3000 || old.nodes.iter().skip(1).any(|n| n.link.is_none()) {
+        return;
+    }
+    let days = s.missing.iter().map(|m| Some(m.1)).collect();
+    let mut frame = Frame::new("row", old.nodes[0].table, s.missing_row.clone(), days);
+    for n in &old.nodes[1..] {
+        frame.follow(db, n.parent, n.link.as_ref().unwrap());
+    }
+    if frame.nodes.len() != old.nodes.len()
+        || frame
+            .nodes
+            .iter()
+            .zip(&old.nodes)
+            .any(|(a, b)| a.alias != b.alias)
+    {
+        return;
+    }
+    let new = Scope { frame, group: None };
+    let mut there: Vec<(usize, Vec<Value>)> = vec![];
+    // bits a record gets right where it stands, and how many cells it gets wrong
+    let mut now: Vec<(f32, usize)> = vec![(0.0, 0); reg.n()];
+    for (f, e, _) in rules {
+        let g = s.lab.goal(*f);
+        let same = s.lab.same(&g, &s.lab.scope.eval(db, e));
+        for (l, r) in s.lab.line.iter().enumerate() {
+            if same[l] {
+                now[*r].0 += reg.f[*f].bits[*r];
+            } else {
+                now[*r].1 += 1;
+            }
+        }
+        there.push((*f, new.eval(db, e)));
+    }
+    let strange: std::collections::HashSet<usize> = s.strange.iter().copied().collect();
+    let mut moves: Vec<(f32, usize, usize)> = vec![];
+    for r in (0..reg.n()).filter(|r| strange.contains(r) || now[*r].1 >= 2) {
+        for m in 0..s.missing_row.len() {
+            let (mut bits, mut hit, mut n) = (0.0, 0, 0);
+            for (f, x) in &there {
+                let y = &reg.f[*f].y[r];
+                if y.is_blank() {
+                    continue;
+                }
+                n += 1;
+                if agree(y, &x[m], reg.f[*f].dec) {
+                    hit += 1;
+                    bits += reg.f[*f].bits[r];
+                }
+            }
+            let own = if strange.contains(&r) { 7.0 } else { now[r].0 };
+            if hit >= 3 && hit * 2 >= n && bits > own + 8.0 {
+                moves.push((bits - own, r, m));
+            }
+        }
+    }
+    moves.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut from, mut to): (Set<u32>, Set<u32>) = Default::default();
+    let lab = &mut s.lab;
+    for (_, r, m) in moves {
+        if from.contains(&(r as u32)) || to.contains(&(m as u32)) {
+            continue;
+        }
+        from.insert(r as u32);
+        to.insert(m as u32);
+        let l = match lab.line.iter().position(|x| *x == r) {
+            Some(l) => l,
+            None => {
+                lab.line.push(r);
+                lab.held.push(reg.held[r]);
+                lab.scope.frame.day.push(reg.d[r]);
+                lab.scope.frame.rows.iter_mut().for_each(|x| x.push(NONE));
+                lab.scope.frame.n += 1;
+                lab.line.len() - 1
+            }
+        };
+        for (a, b) in lab.scope.frame.rows.iter_mut().zip(&new.frame.rows) {
+            a[l] = b[m];
+        }
+    }
+    if from.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..lab.line.len()).collect();
+    order.sort_by_key(|l| lab.line[*l]);
+    lab.scope.frame = lab.scope.frame.pick(&order);
+    lab.held = order.iter().map(|l| lab.held[*l]).collect();
+    lab.line = order.iter().map(|l| lab.line[*l]).collect();
+    s.found += from
+        .iter()
+        .filter(|r| strange.contains(&(**r as usize)))
+        .count();
+    s.extra = s.extra.saturating_sub(to.len());
+    s.strange.retain(|r| !from.contains(&(*r as u32)));
+    let mut i = 0;
+    s.missing.retain(|_| {
+        i += 1;
+        !to.contains(&(i - 1))
+    });
+    let mut i = 0;
+    s.missing_row.retain(|_| {
+        i += 1;
+        !to.contains(&(i - 1))
+    });
+}
+
+/// Whether the lines a rule is wrong on lie together under one word: then something is missing in the rule.
+/// Slips of people lie anywhere.
+fn scattered(cats: &[kids::Cat], same: &[bool]) -> bool {
+    let wrong = same.iter().filter(|x| !**x).count() as f64;
+    let n = same.len() as f64;
+    if wrong < 4.0 {
+        return true;
+    }
+    cats.iter().all(|c| {
+        let mut all = vec![0.0; c.values.len()];
+        let mut bad = vec![0.0; c.values.len()];
+        for (i, id) in c.ids.iter().enumerate() {
+            all[*id as usize] += 1.0;
+            bad[*id as usize] += !same[i] as usize as f64;
+        }
+        (0..all.len()).all(|v| {
+            let due = wrong * all[v] / n;
+            bad[v] < 4.0 || bad[v] < due * 2.5 + 3.0 && !(bad[v] >= wrong * 0.9 && all[v] < n * 0.8)
+        })
+    })
 }
 
 /// Lines whose mistake is told already, and rows that are not missing but written under another name.
@@ -1503,12 +1748,23 @@ impl Clock {
     fn lap(&self, _what: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.on {
+            let held = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let of = |k: &str| {
+                let l = held.lines().find(|l| l.starts_with(k)).unwrap_or("");
+                l.split_whitespace()
+                    .nth(1)
+                    .and_then(|x| x.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    / 1000
+            };
             eprintln!(
-                "    [{:>5} ms] {_what}",
+                "    [{:>5} ms] {_what}, {} MB of at most {}",
                 self.t
                     .replace(std::time::Instant::now())
                     .elapsed()
-                    .as_millis()
+                    .as_millis(),
+                of("VmRSS"),
+                of("VmHWM")
             );
         }
         #[cfg(target_arch = "wasm32")]
