@@ -74,6 +74,8 @@ pub struct ColumnResult {
     pub why: String,
     /// Other words for the same values on the latest dates.
     pub words: Option<Words>,
+    /// Misses on the kept dates that are slips of the hand, each by itself.
+    pub explained: usize,
 }
 #[derive(Clone, Debug, Default)]
 pub struct RowsResult {
@@ -936,6 +938,7 @@ pub fn check(
             say: Say::NotSure,
             why: String::new(),
             words: None,
+            explained: 0,
         };
         let Some(v) = &verdicts[i] else {
             c.why = "no verdict yet".into();
@@ -969,7 +972,7 @@ pub fn check(
                     .iter()
                     .filter(|(l, q)| same(f, &f.y[*l], &made.rows[*q][x]));
                 c.beyond = beyond(f, &there, &made, x, right.count() as f64);
-                let seen: Vec<Seen> = once
+                let mut seen: Vec<Seen> = once
                     .iter()
                     .map(|(l, q)| Seen {
                         line: cell[*l],
@@ -977,8 +980,35 @@ pub fn check(
                         made: &made.rows[*q][x],
                         ok: same(f, &f.y[*l], &made.rows[*q][x]),
                         kept: kept[*l],
+                        other: false,
                     })
                     .collect();
+                // a slip, or another date of the same row? Asked only where it matters
+                let misses: Vec<usize> = (0..seen.len())
+                    .filter(|k| seen[*k].kept && !seen[*k].ok)
+                    .collect();
+                if f.is == Is::Date
+                    && !misses.is_empty()
+                    && !c.kept.holds(0.95)
+                    && c.kept.rate() >= 0.75
+                    && c.open.holds(0.9)
+                {
+                    let good: Vec<usize> = (once.iter().zip(&seen))
+                        .filter(|x| x.1.ok)
+                        .map(|x| x.0 .1)
+                        .collect();
+                    let bad: Vec<usize> = misses.iter().map(|k| once[*k].1).collect();
+                    let items = of_rows(&made, &made_day, &at, &keys, &bad, &good, (from, to));
+                    let more = sides(s, values.get(), &items);
+                    let said: HashMap<usize, NaiveDate> = misses
+                        .iter()
+                        .filter_map(|k| Some((once[*k].1, seen[*k].book.as_date()?)))
+                        .collect();
+                    let is = filed::other_dates(&items, &more, &Items::few(&bad, &good), &said);
+                    for k in misses {
+                        seen[k].other = is.contains(&once[k].1);
+                    }
+                }
                 let tied = |c: &[usize]| {
                     let l: Vec<usize> = c
                         .iter()
@@ -987,6 +1017,7 @@ pub fn check(
                     lines_tied(&reg, &l, &lines, i)
                 };
                 let how = look(f, &seen, &tied);
+                c.explained = how.explained;
                 judge(&mut c, v == &Verdict::First, single, how);
                 let asked = d.ask.iter().find(|a| field(&a.0) == Some(i));
                 if c.say == Say::NotSure && !single && v == &Verdict::Sql && c.open.holds(0.95) {
@@ -1056,6 +1087,16 @@ pub fn check(
                         },
                     }
                 }
+                // a question settles what these lines cannot; the app waits for the answer
+                if let Some(a) = asked.filter(|_| {
+                    let short = c.kept.all < 3 && c.open.all >= 3 && c.open.holds(0.95);
+                    let near = c.open.holds(0.9) && c.kept.rate() >= 0.75 && c.beyond >= 0.75;
+                    let sql = v == &Verdict::Sql && c.say == Say::NotSure;
+                    sql && !single && !how.step && (short || near)
+                }) {
+                    c.say = Say::Waits;
+                    c.why += &format!("; ask the client: {}", a.1);
+                }
                 if c.say == Say::NotSure {
                     let all: Vec<(NaiveDate, bool)> = seen
                         .iter()
@@ -1103,7 +1144,7 @@ pub fn check(
                 }
                 accept::guard(&mut c);
                 let settled = v == &Verdict::Sql && c.say != Say::NotSure;
-                if !bad.is_empty() && (!settled || bad.len() >= 8) {
+                if !bad.is_empty() && (!settled || bad.len() >= 4) {
                     let mut t = differences(
                         &reg, i, &there, &bad, &made, x, &kept, &keys, m, examples, settled,
                     );
@@ -1154,23 +1195,35 @@ pub fn check(
                             }
                         }
                     }
-                    if !settled {
+                    {
                         let names: Vec<String> = heads.clone();
-                        let g: Vec<Vec<Key>> = reg
-                            .f
-                            .iter()
-                            .enumerate()
-                            .map(|(j, f)| {
+                        let of = |v: &[Pair]| -> Vec<Vec<Key>> {
+                            let one = |(j, f): (usize, &Fld)| {
                                 let own = j == i || Some(j) == reg.day || f.dec > 0;
-                                open.iter()
+                                v.iter()
                                     .map(|p| if own { BLANK } else { f.keys[p.0] })
                                     .collect()
-                            })
-                            .collect();
+                            };
+                            reg.f.iter().enumerate().map(one).collect()
+                        };
+                        let mut order = there.clone();
+                        order.sort_by_key(|p| (reg.d[p.0], p.0));
                         let is: Vec<bool> = open.iter().map(|p| wrong.contains(p)).collect();
-                        if let Some(h) = seconds(&names, &g, &is) {
+                        let all: Vec<Option<bool>> = (order.iter())
+                            .map(|p| (!kept[p.0]).then(|| wrong.contains(p)))
+                            .collect();
+                        // a rule that is right on nearly all lines: only what can hardly be chance
+                        let sure = |p: f64| !settled || p < 1e-4;
+                        if let Some(h) = seconds(&names, &of(&open), &is).filter(|_| !settled) {
                             t += &format!(
                                 "  -> nearly all are the second line, or a later one, of the same {}\n",
+                                heads[h]
+                            );
+                        } else if let Some((_, h, k)) =
+                            crate::ties::lasts(&of(&order), &all).filter(|x| sure(x.0))
+                        {
+                            t += &format!(
+                                "  -> {k} of them are the last line of the same {}: a rule of its own for the last one?\n",
                                 heads[h]
                             );
                         } else if !t.contains("nearly all have") && began.elapsed().as_secs() < 30 {
@@ -1188,8 +1241,12 @@ pub fn check(
                                 (from, to),
                             );
                             let more = sides(s, values.get(), &items);
-                            if let Some(h) = tie(&items, &more, false, m) {
-                                t += &format!("  -> nearly all have {}\n", h.text);
+                            if let Some(h) = tie(&items, &more, settled, m).filter(|h| sure(h.p)) {
+                                let who = match h.hits * 10 >= h.of * 9 {
+                                    true => "nearly all".to_string(),
+                                    false => format!("{} of the {}", h.hits, h.of),
+                                };
+                                t += &format!("  -> {who} have {}\n", h.text);
                             }
                         }
                     }
@@ -1622,6 +1679,24 @@ fn month_moves(
     }
     n > 0
 }
+/// The days on which a rule can have changed: after the last line of the old one, `a`, up to the first line of
+/// the new one, `z`.
+fn began(a: NaiveDate, z: NaiveDate) -> String {
+    let first = a.succ_opt().unwrap_or(z).min(z);
+    let mut out = format!("The first day it can have begun is {first}");
+    if first < z {
+        out += &format!(" (no line tells between that day and {z}): write {first} in the CASE");
+        let start = std::iter::successors(Some(first), |d| d.succ_opt())
+            .take_while(|d| *d <= z)
+            .find(|d| d.day() == 1);
+        if let Some(d) = start.filter(|d| *d != first) {
+            out += &format!(
+                ", or {d}, the first of a month, if that is likelier, and tell the client"
+            );
+        }
+    }
+    out
+}
 /// A stretch of days that holds nearly all misses and little else, with right lines after it.
 fn spell(all: &[(NaiveDate, bool)]) -> Option<(NaiveDate, NaiveDate)> {
     let mut days: BTreeMap<NaiveDate, (f64, f64)> = BTreeMap::new();
@@ -1653,13 +1728,26 @@ fn spell(all: &[(NaiveDate, bool)]) -> Option<(NaiveDate, NaiveDate)> {
     let (b, g): (f64, f64) = (v.iter().map(|x| x.1).sum(), v.iter().map(|x| x.2).sum());
     let after: f64 = d[best.2 + 1..].iter().map(|x| x.2).sum();
     let clear = b >= 0.85 * bad && b >= g && g <= 0.2 * good && v.len() > 1;
-    (clear && after >= 5.0).then(|| (v[0].0, v[v.len() - 1].0))
+    let before = best.1.checked_sub(1).and_then(|i| d[i].0.succ_opt());
+    (clear && after >= 5.0).then(|| (before.unwrap_or(v[0].0), v[v.len() - 1].0))
 }
 fn judge(c: &mut ColumnResult, first: bool, single: bool, how: Look) {
-    let forgiven = c.kept.all >= 20
-        && c.kept.rate() >= 0.9
+    // what is no slip counts in full, and the slips must not be more than a book has
+    let rest = Tally {
+        right: c.kept.right + how.explained,
+        all: c.kept.all,
+    };
+    let misses = c.kept.all - c.kept.right;
+    let few = how.explained > 0
+        && (misses - how.explained) * 3 <= misses
         && c.open.holds(0.95)
-        && (how.all || how.slips && c.open.all >= 100 && c.open.rate() >= 0.98);
+        && rest.holds(0.95)
+        && accept::by_chance(misses, c.kept.all);
+    let forgiven = few
+        || c.kept.all >= 20
+            && c.kept.rate() >= 0.9
+            && c.open.holds(0.95)
+            && (how.all && how.slips || how.slips && c.open.all >= 100 && c.open.rate() >= 0.98);
     let (o, k) = (c.open, c.kept);
     c.why = if o.all + k.all == 0 {
         "no lines to compare".into()
@@ -1962,11 +2050,25 @@ fn common(
         let (lo, hi) = (d[d.len() / 20], d[d.len() - 1 - d.len() / 20]);
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x <= hi));
         if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 && sure(b, g, 20) {
-            out += &format!("  -> only up to {hi}: did the rule change soon after? Look at the lines around it\n");
+            let right = all.iter().filter(|l| !is.contains(l));
+            let next = right.filter_map(|l| reg.d[*l]).filter(|x| *x > hi).min();
+            if let Some(z) = next {
+                out += &format!(
+                    "  -> only up to {hi}: did the rule change then? {}\n",
+                    began(hi, z)
+                );
+            }
         }
         let (b, g) = fits(&|l| reg.d[l].is_some_and(|x| x >= lo));
         if b >= 0.9 && g <= 0.35 && bad.len() as f64 * b >= g * good as f64 && sure(b, g, 20) {
-            out += &format!("  -> only from {lo} on: did the rule change then or shortly before? Look at the lines around it\n");
+            let right = all.iter().filter(|l| !is.contains(l));
+            let last = right.filter_map(|l| reg.d[*l]).filter(|x| *x < lo).max();
+            if let Some(a) = last {
+                out += &format!(
+                    "  -> only from {lo} on: did the rule change? {}\n",
+                    began(a, lo)
+                );
+            }
         }
     }
     let mut told = 0;
@@ -2078,6 +2180,15 @@ fn differences(
         .filter(|x| most(x.1))
     {
         out += &format!("  -> {k} times {t}\n");
+    }
+    // one in the last place, now more and now less or always: halves
+    let unit = 0.1f64.powi(f.dec as i32);
+    let one = count(&|y, s| match (number(y), number(s)) {
+        (Some(a), Some(b)) => f.dec > 0 && ((round(b, f.dec) - a).abs() - unit).abs() < unit * 1e-3,
+        _ => false,
+    });
+    if most(one) || !settled && one >= 5 {
+        out += &format!("  -> {one} times only one in the last place: rounding of halves, see \"Halves\" in the skill\n");
     }
     let plain = |v: &Value| crate::bare(&show(v));
     let looks = count(&|y, s| !y.is_blank() && number(y).is_none() && plain(y) == plain(s));

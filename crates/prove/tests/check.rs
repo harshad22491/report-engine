@@ -1136,3 +1136,195 @@ fn an_empty_cell_of_a_grid_is_no_line() {
     let p = run(&w, TOML, RIGHT).unwrap();
     assert!(p.rows.ok, "{}", p.text);
 }
+/// 80 days with 3 papers in two days, and a second date, `DUE`, some days after the first.
+fn due(name: &str) -> World {
+    let mut w = build(name, &(0..120).map(|i| i * 2 / 3).collect::<Vec<_>>(), 80);
+    change(&w, "ALTER TABLE paper ADD COLUMN due DATE; UPDATE paper SET due = date(dt, '+' || (3 + rowid % 4) || ' days'); ALTER TABLE paper ADD COLUMN paid DATE; UPDATE paper SET paid = date(dt, '+' || (40 + rowid % 9) || ' days')");
+    for r in &mut w.region.rows {
+        let i = paper(r);
+        r.cells.push(Cell {
+            value: Value::Date(day(i * 2 / 3 + 3 + (i + 1) % 4)),
+            ..Default::default()
+        });
+    }
+    w.region.fields.push(Field {
+        heading: "DUE".into(),
+        ..Default::default()
+    });
+    w
+}
+const DUE: &str = "DUE = \"sql\"\n";
+fn with_due(e: &str) -> String {
+    RIGHT.replace("amt \"", &format!("{e} \"DUE\", amt \""))
+}
+/// The last lines, every fourth of them, with the year before or the month before.
+fn slip(w: &mut World, many: usize) -> Vec<(u64, NaiveDate)> {
+    let n = w.region.rows.len();
+    let mut out = vec![];
+    for k in 0..many {
+        let r = &mut w.region.rows[n - 2 - 4 * k];
+        let d = r.cells[5].value.as_date().unwrap();
+        let d = match k % 2 {
+            0 => d - chrono::Months::new(12),
+            _ => d - chrono::Months::new(1 + k as u32 / 2),
+        };
+        r.cells[5].value = Value::Date(d);
+        out.push((paper(&w.region.rows[n - 2 - 4 * k]), d));
+    }
+    out
+}
+#[test]
+fn slips_in_a_short_list_of_dates() {
+    let toml = TOML.to_string() + DUE;
+    let q = with_due("due");
+    let mut w = due("due");
+    let which = slip(&mut w, 3);
+    let p = run(&w, &toml, &q).unwrap();
+    let c = p.columns.iter().find(|c| c.heading == "DUE").unwrap();
+    assert!(
+        c.kept.all < 35 && c.kept.right * 100 < c.kept.all * 95,
+        "{:?}",
+        c.kept
+    );
+    assert_eq!(c.say, Say::Accepted, "{}", p.text);
+    // another date of the same paper is what the workbook says: a rule we have not found
+    for (i, d) in &which {
+        change(
+            &w,
+            &format!("UPDATE paper SET paid = '{d}' WHERE no = 'P-{}'", 1000 + i),
+        );
+    }
+    let p = run(&w, &toml, &q).unwrap();
+    assert_eq!(say(&p, "DUE"), Say::NotSure, "{}", p.text);
+    // more than a book has; with a question it waits for the answer
+    let mut w = due("due6");
+    slip(&mut w, 6);
+    let p = run(&w, &toml, &q).unwrap();
+    assert_eq!(say(&p, "DUE"), Say::NotSure, "{}", p.text);
+    let ask = TOML.to_string() + "DUE = { is = \"sql\", ask = \"which date?\" }\n";
+    let p = run(&w, &ask, &q).unwrap();
+    assert_eq!(say(&p, "DUE"), Say::Waits, "{}", p.text);
+    // but not a rule that is plainly wrong
+    let p = run(&w, &ask, &with_due("dt")).unwrap();
+    assert_eq!(say(&p, "DUE"), Say::NotSure, "{}", p.text);
+}
+/// No paper between day 20 and day 30: a rule seen from day 30 on may have begun on day 21.
+#[test]
+fn the_first_day_of_a_new_rule() {
+    let days: Vec<u64> = (0..240).map(|i| i / 3).collect();
+    let days: Vec<u64> = days
+        .into_iter()
+        .map(|d| if d > 20 { d + 9 } else { d })
+        .collect();
+    let mut w = build("begin", &days, 100);
+    for r in &mut w.region.rows {
+        if r.cells[0].value.as_date().unwrap() >= day(30) {
+            let v = &mut r.cells[3].value;
+            *v = Value::Num(find::cell::number(v).unwrap() * 2.0);
+        }
+    }
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        p.text
+            .contains(&format!("The first day it can have begun is {}", day(21))),
+        "{}",
+        p.text
+    );
+    let q = RIGHT.replace(
+        "amt \"",
+        &format!("CASE WHEN dt >= '{}' THEN amt * 2 ELSE amt END \"", day(21)),
+    );
+    assert_eq!(say(&run(&w, TOML, &q).unwrap(), "AMOUNT"), Say::Accepted);
+}
+/// Right on 96% of the lines, and what is wrong is always the last line of a firm's six.
+#[test]
+fn an_accepted_rule_with_a_trait_in_its_misses() {
+    let mut w = world("last");
+    let odd = |i: u64| i / 6 % 4 == 0 && i % 6 == 4;
+    change(
+        &w,
+        "ALTER TABLE paper ADD COLUMN deed TEXT; UPDATE paper SET deed = 'D' || ((rowid - 1) / 6)",
+    );
+    for r in &mut w.region.rows {
+        let i = paper(r);
+        // the sixth paper of some is called off and not in the list
+        r.cells[2].value = Value::text(format!("D{}", i / 6));
+        if odd(i) && i % 10 != 9 {
+            r.cells[3].value = Value::Num(1.0 + i as f64);
+        }
+    }
+    change(&w, "UPDATE paper SET dead = 1 WHERE (rowid - 1) % 6 = 5");
+    w.region.rows.retain(|r| paper(r) % 6 != 5);
+    let q = RIGHT.replace("nm \"FIRM\"", "deed \"FIRM\"");
+    let p = run(&w, TOML, &q).unwrap();
+    assert_eq!(say(&p, "AMOUNT"), Say::Accepted, "{}", p.text);
+    assert!(
+        p.text
+            .contains("8 of them are the last line of the same FIRM"),
+        "{}",
+        p.text
+    );
+}
+/// The workbook rounds halves up. The computer has no exact 10.025: the way the skill names is right.
+#[test]
+fn halves_of_a_cent() {
+    let mut w = world("half");
+    for r in &mut w.region.rows {
+        let v = &mut r.cells[3].value;
+        let thousandths = (find::cell::number(v).unwrap() * 100.0).round() as i64;
+        *v = Value::Num(((thousandths + 5) / 10) as f64 / 100.0);
+    }
+    let q = |e: &str| RIGHT.replace("amt \"", &format!("{e} \""));
+    let p = run(&w, TOML, &q("round(amt / 10.0, 2)")).unwrap();
+    assert!(p.text.contains("rounding of halves"), "{}", p.text);
+    for e in [
+        "round(amt / 10.0 + 0.000001, 2)",
+        "(CAST(round(amt * 100) AS INTEGER) + 5) / 10 / 100.0",
+    ] {
+        let p = run(&w, TOML, &q(e)).unwrap();
+        assert_eq!(say(&p, "AMOUNT"), Say::Accepted, "{}", p.text);
+    }
+}
+#[test]
+fn the_expression_for_each_form_of_a_date() {
+    let w = world("forms");
+    let forms = [
+        ("a", "TEXT", "strftime('%Y%m%d', dt)", "substr"),
+        ("b", "INTEGER", "strftime('%Y%m%d', dt) + 0", "substr"),
+        ("c", "INTEGER", "strftime('%Y%m%d', dt) - 19000000", "1900"),
+        ("d", "TEXT", "strftime('%d/%m/%Y', dt)", "substr"),
+        ("e", "TEXT", "strftime('%m/%d/%Y', dt)", "substr"),
+        ("f", "TEXT", "strftime('%Y/%m/%d', dt)", "substr"),
+        ("g", "TEXT", "dt || ' 00:00:00'", ""),
+    ];
+    for (c, t, e, _) in forms {
+        change(
+            &w,
+            &format!("ALTER TABLE paper ADD COLUMN {c} {t}; UPDATE paper SET {c} = {e}"),
+        );
+    }
+    let name = w.db.to_string_lossy();
+    let db = prove::values::read(&name, &[]).unwrap().0;
+    let mut s = source::open(&name).unwrap();
+    let found = prove::dates::columns(s.as_mut(), &db);
+    assert!(!found.contains_key(&("paper".into(), "dt".into())));
+    assert!(!found.contains_key(&("paper".into(), "amt".into())));
+    let conn = rusqlite::Connection::open(&w.db).unwrap();
+    for (c, _, _, part) in forms {
+        let e = found.get(&("paper".to_string(), c.to_string()));
+        if part.is_empty() {
+            assert!(e.is_none());
+            continue;
+        }
+        let e = e.unwrap_or_else(|| panic!("{c}: {found:?}"));
+        assert!(e.contains(part), "{c} {e}");
+        let wrong: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM paper WHERE {e} IS NOT date(dt)"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wrong, 0, "{c} {e}");
+    }
+}

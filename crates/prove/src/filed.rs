@@ -4,7 +4,7 @@ use chrono::{Datelike, NaiveDate};
 use find::cell::{number, text_date};
 use find::reg::{Is, Reg};
 use model::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type Dates = [Option<NaiveDate>];
 
@@ -118,7 +118,7 @@ pub fn choose(reg: &Reg) -> Option<usize> {
 }
 
 /// A date, also as numbers like 20260405 or 1260405 write it.
-fn as_date(v: &Value) -> Option<NaiveDate> {
+pub fn as_date(v: &Value) -> Option<NaiveDate> {
     if let Some(d) = v.as_date() {
         return Some(d);
     }
@@ -185,6 +185,28 @@ pub fn other_date(r: &Items, sides: &[Side]) -> Option<String> {
         }
     }
     best.map(|b| b.1)
+}
+
+/// The rows (of `which`) for which another date of the same row is the one `said`, and not the column's own.
+pub fn other_dates(
+    r: &Items,
+    sides: &[Side],
+    which: &[(bool, usize)],
+    said: &HashMap<usize, NaiveDate>,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (i, (_, row)) in which.iter().enumerate() {
+        let Some(d) = said.get(row) else { continue };
+        let own = r.cells[i].iter().any(|v| as_date(v) == Some(*d));
+        let beside = |s: &Side| {
+            let first = (!s.many).then(|| s.rows[i].first()).flatten();
+            first.is_some_and(|x| x.iter().any(|v| as_date(v) == Some(*d)))
+        };
+        if own || sides.iter().any(beside) {
+            out.insert(*row);
+        }
+    }
+    out
 }
 
 #[derive(Debug, PartialEq)]

@@ -17,7 +17,7 @@ pub struct Cell<'a> {
 pub struct Words {
     /// What the SELECT gives, the workbook's new word, and the lines that show it.
     pub pairs: Vec<(Value, Value, usize)>,
-    /// The first day with a new word.
+    /// The first day the new words can have begun: the one after the last old word.
     pub from: Option<NaiveDate>,
     /// Lines kept aside that agree once the new words are put in, and all of them.
     pub right: usize,
@@ -56,6 +56,11 @@ pub fn find(cells: &[Cell]) -> Option<Words> {
     if pairs.len() < 2 || told < pairs.len() + 4 {
         return None;
     }
+    let old = cells
+        .iter()
+        .filter(|s| s.ok && table.contains_key(&key(s.made)));
+    let last = from.and_then(|a| old.filter_map(|s| s.day).filter(|d| *d < a).max());
+    from = last.and_then(|d| d.succ_opt()).or(from);
     pairs.sort_by_key(|p| show(&p.0));
     // as the rule would write it: the old words before that day, the new ones from then on
     let new = |s: &Cell| from.is_none_or(|a| s.day.is_none_or(|d| d >= a));

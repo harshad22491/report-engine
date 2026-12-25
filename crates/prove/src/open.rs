@@ -1,5 +1,6 @@
 //! Makes the work folder: everything the analyst may see, as plain text, without the dates kept aside.
 use crate::ask::{mask_of, save_mask, short};
+use crate::dates::Dates;
 use crate::hint;
 use crate::join::{groups, piece_of, together};
 use crate::mask::{amounts, Mask};
@@ -189,8 +190,9 @@ pub fn open(a: &[String]) -> Res<()> {
     let mut source = source::open(&db).map_err(text)?;
     let dialect = source.dialect();
     let kept = yes_no_columns(source.as_mut(), &data);
+    let dates = crate::dates::columns(source.as_mut(), &data);
     drop(source);
-    w.write("schema.md", &schema(&data, &left, &kept, &mut m))?;
+    w.write("schema.md", &schema(&data, &left, &kept, &dates, &mut m))?;
     w.write(".claude/skills/setup-company/SKILL.md", SKILL)?;
     w.write(".claude/settings.json", &settings(&w, &books, &db)?)?;
     let pages = Pages {
@@ -199,6 +201,7 @@ pub fn open(a: &[String]) -> Res<()> {
         seen: &seen,
         values: &values,
         data: &data,
+        dates: &dates,
         dialect,
     };
     let search = !a.has("no-find");
@@ -353,7 +356,7 @@ fn yes_no_columns(s: &mut dyn source::Source, db: &Database) -> YesNo {
     }
     out
 }
-fn schema(db: &Database, left: &[String], kept: &YesNo, m: &mut Mask) -> String {
+fn schema(db: &Database, left: &[String], kept: &YesNo, dates: &Dates, m: &mut Mask) -> String {
     let mut out = String::from("One line per column: name, type, KEY, share filled, different values, then all values with their count (up to 8) or the range or examples.\n");
     let mut empty = vec![];
     for t in &db.tables {
@@ -387,6 +390,10 @@ fn schema(db: &Database, left: &[String], kept: &YesNo, m: &mut Mask) -> String 
             };
             let what = match kept.get(&(t.name.clone(), c.name.clone())) {
                 Some(k) => format!("{what}; a statement has to write {k}"),
+                None => what,
+            };
+            let what = match dates.get(&(t.name.clone(), c.name.clone())) {
+                Some(e) => format!("{what}; its day is {e}"),
                 None => what,
             };
             out += &format!(
@@ -762,6 +769,7 @@ struct Pages<'a> {
     seen: &'a [Region],
     values: &'a Values,
     data: &'a Database,
+    dates: &'a Dates,
     dialect: source::Dialect,
 }
 impl Pages<'_> {
@@ -829,6 +837,21 @@ impl Pages<'_> {
             source::Dialect::Sqlite => "Dates are texts here, often with a time (`2026-06-01 00:00:00`), and :from and :to are `2026-06-01`: compare `date(x) BETWEEN :from AND :to`, or the last day is lost. `engine ask` shows a date without its time when that is 00:00.\n",
             _ => "Dates may carry a time: write `x >= :from AND x < :to + one day`, or the last day is lost.\n",
         };
+        if !self.dates.is_empty() {
+            let mut v: Vec<String> = (self.dates.iter())
+                .map(|((t, c), e)| format!("{t}.{c}: `{e}`"))
+                .collect();
+            v.sort();
+            let more = v.len().saturating_sub(30);
+            v.truncate(30);
+            out += &format!(
+                "**Dates kept in another form**: the plain comparison finds nothing or the wrong days there. Write the expression in place of the column (`expression BETWEEN :from AND :to`, and as the result column too); it was made for the form this column has:\n- {}\n",
+                v.join("\n- ")
+            );
+            if more > 0 {
+                out += &format!("- and {more} more: `grep 'its day is' schema.md`\n");
+            }
+        }
         if p.mask {
             out += "Names and other personal text are masked: words that begin with X (`Xabeno`), and long numbers, are made up. Write them as you see them; the tools turn them back. Parts and lengths of a masked word mean nothing.\n";
         }

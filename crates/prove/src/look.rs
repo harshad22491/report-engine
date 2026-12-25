@@ -16,6 +16,8 @@ pub struct Seen<'a> {
     pub made: &'a Value,
     pub ok: bool,
     pub kept: bool,
+    /// Another date of the same row is what the workbook says: no slip, but the sign of another rule.
+    pub other: bool,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Look {
@@ -23,6 +25,8 @@ pub struct Look {
     pub slips: bool,
     /// Without any exception.
     pub all: bool,
+    /// Misses on the kept dates that a slip of the hand explains, each by itself; 0 when something ties them.
+    pub explained: usize,
     /// Many misses, most of them the same step or factor.
     pub step: bool,
     /// Four or more lines in a row on the kept dates.
@@ -37,7 +41,8 @@ fn steps(f: &Fld, y: &Value, x: &Value) -> Vec<(String, bool)> {
         let mut v = vec![(format!("{} days", (a - b).num_days()), false)];
         if a.day() == b.day() {
             let m = |d: NaiveDate| d.year() * 12 + d.month() as i32;
-            v.push((format!("{} months", m(a) - m(b)), false));
+            // people often write the month or the year before
+            v.push((format!("{} months", m(a) - m(b)), true));
         }
         return v;
     }
@@ -113,6 +118,12 @@ fn slip(f: &Fld, y: &Value, x: &Value, beside: &[&Value], known: bool, share: f6
         return true;
     }
     if let (Some(a), Some(b)) = (y.as_date(), x.as_date()) {
+        if a.year() == b.year()
+            && a.month() == b.month()
+            && a.day() == b.day() % 10 * 10 + b.day() / 10
+        {
+            return a != b;
+        }
         if (a - b).num_days().abs() <= 3 {
             return false;
         }
@@ -188,7 +199,12 @@ pub fn look(f: &Fld, seen: &[Seen], tied: &dyn Fn(&[usize]) -> bool) -> Look {
     }
     out.run = most >= 4;
     out.count = !out.step && most < 3 && miscounts(f, &seen) && !tied(&lines_of(&misses));
-    if kept.is_empty() || most >= 2 {
+    if kept.is_empty() || most >= 3 {
+        return out;
+    }
+    // two in a row must be two different slips
+    let pair = seen.windows(2).find(|w| w.iter().all(|s| s.kept && !s.ok));
+    if pair.is_some_and(|w| commonest(f, w).0 > 1) {
         return out;
     }
     for of in [&misses, &kept] {
@@ -210,6 +226,12 @@ pub fn look(f: &Fld, seen: &[Seen], tied: &dyn Fn(&[usize]) -> bool) -> Look {
             .filter(|o| o.line.abs_diff(s.line) == 1)
             .map(|o| o.made)
             .collect();
+        if s.other {
+            return false;
+        }
+        if day_off(s, seen.get(i.wrapping_sub(1)), seen.get(i + 1)) {
+            return true;
+        }
         let k = key(s.book);
         let share = count
             .get(&k)
@@ -218,9 +240,31 @@ pub fn look(f: &Fld, seen: &[Seen], tied: &dyn Fn(&[usize]) -> bool) -> Look {
     };
     let slips = kept.iter().filter(is_slip).count();
     let lines: Vec<usize> = kept.iter().map(|s| s.line).collect();
-    out.slips = (kept.len() - slips) * 3 <= kept.len() && !tied(&lines);
-    out.all = out.slips && slips == kept.len();
+    if tied(&lines) {
+        return out;
+    }
+    out.explained = slips;
+    out.slips = most < 2 && (kept.len() - slips) * 3 <= kept.len();
+    out.all = slips == kept.len();
     out
+}
+/// The day before or after, where the lines around are right and the SELECT's date stands in their order.
+fn day_off(s: &Seen, up: Option<&&Seen>, down: Option<&&Seen>) -> bool {
+    let (Some(a), Some(b)) = (s.book.as_date(), s.made.as_date()) else {
+        return false;
+    };
+    let near = |o: &&&Seen| o.line.abs_diff(s.line) == 1;
+    let (up, down) = (up.filter(near), down.filter(near));
+    let fits = |o: Option<&&Seen>, below: bool| {
+        o.is_none_or(|o| {
+            let d = o.made.as_date();
+            o.ok && d.is_some_and(|d| if below { d >= b } else { d <= b })
+        })
+    };
+    (a - b).num_days().abs() == 1
+        && (up.is_some() || down.is_some())
+        && fits(up, false)
+        && fits(down, true)
 }
 /// Leading zeros: how often the workbook and the SELECT write one code in two ways (an example), and
 /// whether two different codes of the SELECT are one number.
@@ -278,6 +322,7 @@ mod tests {
                 made: &made[i],
                 ok: agree(&y[i], &made[i], 0),
                 kept: i >= 40,
+                other: false,
             })
             .collect();
         look(&f, &seen, &|_| false)
@@ -321,6 +366,44 @@ mod tests {
         ] {
             assert!(!run(&w).slips, "{w:?}");
         }
+    }
+    /// A column of dates, three lines a day; what the workbook says instead on some lines kept aside.
+    fn dates(wrong: &[(usize, i64)], other: &[usize]) -> Look {
+        let day = |i: usize| {
+            NaiveDate::from_ymd_opt(2026, 3, 2).unwrap() + chrono::Days::new(i as u64 / 3)
+        };
+        let made: Vec<Value> = (0..100).map(|i| Value::Date(day(i))).collect();
+        let mut y = made.clone();
+        for (i, k) in wrong {
+            y[*i] = Value::Date(day(*i) + chrono::TimeDelta::days(*k));
+        }
+        let f = Fld::new("D".into(), y.clone(), false);
+        let seen: Vec<Seen> = (0..100)
+            .map(|i| Seen {
+                line: i,
+                book: &y[i],
+                made: &made[i],
+                ok: y[i] == made[i],
+                kept: i >= 60,
+                other: other.contains(&i),
+            })
+            .collect();
+        look(&f, &seen, &|_| false)
+    }
+    #[test]
+    fn a_day_off_among_right_lines() {
+        // a day more, a day less, another year
+        let w = [(65, 1), (77, -1), (90, -365)];
+        assert_eq!(dates(&w, &[]).explained, 3);
+        assert!(dates(&w, &[]).all);
+        // another date of the row says the same
+        assert_eq!(dates(&w, &[77]).explained, 2);
+        // always a day more is a rule
+        assert_eq!(dates(&[(65, 1), (77, 1), (90, -365)], &[]).explained, 0);
+        // two and three days off are no slip of a finger
+        assert_eq!(dates(&[(65, 2), (77, -1), (90, 3)], &[]).explained, 1);
+        // two in a row: the same, or two different ones
+        assert_eq!(dates(&[(65, 1), (66, 1)], &[]).explained, 0);
     }
     #[test]
     fn dates_and_words() {

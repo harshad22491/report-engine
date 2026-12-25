@@ -11,6 +11,9 @@ pub const ENOUGH: f64 = 0.9;
 pub enum Reason {
     /// One miss among 8 or 9 lines: below nine in ten, but no more than one slip of the hand.
     OneSlip,
+    /// Few lines: every miss is a slip of the hand by itself, and not more of them than a book with a slip in
+    /// twenty lines shows by chance.
+    ExplainedSlips,
     /// "first": people change the value on some lines, and the app lets them.
     PeopleChangeIt,
     /// Typed, or a formula of the workbook: nothing of the database is claimed.
@@ -18,7 +21,18 @@ pub enum Reason {
     /// A fixed value or a running number, where no line was kept aside to test it.
     NoneKept,
 }
-pub fn reason(v: &Verdict, kept: Tally) -> Option<Reason> {
+/// Slips in twenty lines that an old workbook may have.
+const SLIPS: f64 = 0.05;
+/// Would a book with one slip in twenty lines have `k` or more among `n` at least once in ten times? Exact.
+pub fn by_chance(k: usize, n: usize) -> bool {
+    let (mut term, mut below) = ((1.0 - SLIPS).powi(n as i32), 0.0);
+    for i in 0..k.min(n + 1) {
+        below += term;
+        term *= (n - i) as f64 / (i + 1) as f64 * SLIPS / (1.0 - SLIPS);
+    }
+    1.0 - below >= 0.1
+}
+pub fn reason(v: &Verdict, kept: Tally, explained: usize) -> Option<Reason> {
     match v {
         Verdict::Typed | Verdict::Formula => Some(Reason::NothingClaimed),
         Verdict::First if kept.rate() >= 0.75 => Some(Reason::PeopleChangeIt),
@@ -26,13 +40,21 @@ pub fn reason(v: &Verdict, kept: Tally) -> Option<Reason> {
             Some(Reason::NoneKept)
         }
         _ if kept.all >= 8 && kept.all - kept.right == 1 => Some(Reason::OneSlip),
+        Verdict::Sql
+            if explained == kept.all - kept.right
+                && kept.all > 0
+                && by_chance(explained, kept.all) =>
+        {
+            Some(Reason::ExplainedSlips)
+        }
         _ => None,
     }
 }
 /// Takes the acceptance back where the lines kept aside do not carry it.
 pub fn guard(c: &mut ColumnResult) {
     let Some(v) = &c.verdict else { return };
-    if c.say == Say::Accepted && c.kept.rate() < ENOUGH && reason(v, c.kept).is_none() {
+    if c.say == Say::Accepted && c.kept.rate() < ENOUGH && reason(v, c.kept, c.explained).is_none()
+    {
         c.say = Say::NotSure;
         c.why = "not right often enough on the lines kept aside".into();
     }
@@ -41,7 +63,7 @@ pub fn guard(c: &mut ColumnResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn say(v: Verdict, right: usize, all: usize) -> Say {
+    fn slips(v: Verdict, right: usize, all: usize, explained: usize) -> Say {
         let mut c = ColumnResult {
             heading: "A".into(),
             verdict: Some(v),
@@ -51,9 +73,25 @@ mod tests {
             say: Say::Accepted,
             why: String::new(),
             words: None,
+            explained,
         };
         guard(&mut c);
         c.say
+    }
+    fn say(v: Verdict, right: usize, all: usize) -> Say {
+        slips(v, right, all, 0)
+    }
+    #[test]
+    fn as_many_slips_as_a_book_has() {
+        // 3 of 26 and 5 of 51 happen, 4 of 26 and 7 of 51 hardly
+        assert!(by_chance(3, 26) && !by_chance(4, 26));
+        assert!(by_chance(5, 51) && !by_chance(7, 51));
+        assert!(by_chance(0, 5) && !by_chance(2, 5));
+        assert!(!by_chance(5, 5));
+        assert_eq!(slips(Verdict::Sql, 23, 26, 3), Say::Accepted);
+        // one of them is no slip, or there are too many
+        assert_eq!(slips(Verdict::Sql, 23, 26, 2), Say::NotSure);
+        assert_eq!(slips(Verdict::Sql, 22, 26, 4), Say::NotSure);
     }
     #[test]
     fn below_nine_in_ten_only_with_a_reason() {

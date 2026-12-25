@@ -330,6 +330,8 @@ pub fn sides(s: &mut dyn source::Source, values: Option<&Values>, r: &Items) -> 
 }
 /// What sets them apart, and how many of the bad ones have it.
 pub struct Tied {
+    /// How likely it is by chance.
+    pub p: f64,
     pub text: String,
     pub hits: usize,
     pub of: usize,
@@ -386,6 +388,7 @@ pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> 
                 found = Some((
                     p,
                     Tied {
+                        p,
                         text,
                         hits,
                         of,
@@ -453,6 +456,13 @@ pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> 
                 found = Some((
                     0.0,
                     Tied {
+                        p: chance(
+                            days.len(),
+                            days.len(),
+                            (share(w, false) * 1000.0) as usize,
+                            1000,
+                            7,
+                        ),
                         text,
                         hits: n,
                         of: n,
@@ -491,6 +501,34 @@ pub fn seconds(names: &[String], groups: &[Vec<Key>], bad: &[bool]) -> Option<us
         }
     }
     out.map(|o| o.1)
+}
+/// Most of the bad ones are the last line of the same X, where X has several: X, how many, and how likely that
+/// is by chance. The others may be slips.
+/// `bad`: None for a line that is not to be told about but has its place in the order.
+pub fn lasts(groups: &[Vec<Key>], bad: &[Option<bool>]) -> Option<(f64, usize, usize)> {
+    let n = bad.iter().filter(|b| **b == Some(true)).count();
+    let of = bad.iter().filter(|b| **b == Some(false)).count();
+    let mut out: Option<(f64, usize, usize)> = None;
+    for (c, g) in groups.iter().enumerate() {
+        let mut had: HashMap<Key, (usize, usize)> = HashMap::new();
+        for (i, k) in g.iter().enumerate().filter(|x| *x.1 != BLANK) {
+            let e = had.entry(*k).or_insert((0, i));
+            *e = (e.0 + 1, i);
+        }
+        let last = |b: bool| {
+            let v = had.values().filter(|e| e.0 > 1 && bad[e.1] == Some(b));
+            v.count()
+        };
+        let (hits, others) = (last(true), last(false));
+        if hits < 4 || hits * 10 < n * 7 || others * 10 > of * 3 || of < 10 {
+            continue;
+        }
+        let p = chance(hits, n, others, of, groups.len());
+        if p < 0.02 && out.is_none_or(|o| p < o.0) {
+            out = Some((p, c, hits));
+        }
+    }
+    out
 }
 /// The hour of a time of day or of a date with one: minutes since midnight.
 fn minutes(v: &Value) -> Option<i64> {
