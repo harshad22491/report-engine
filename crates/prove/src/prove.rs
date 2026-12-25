@@ -2,7 +2,7 @@
 //! Of the dates kept aside it says only how much is right.
 use crate::accept;
 use crate::alarm;
-use crate::ask::{log, mask_of, problem, save_mask, short};
+use crate::ask::{column_name, log, mask_of, problem, save_mask, short};
 use crate::cover::{Count, Cover};
 use crate::def::{load, same_name, Def, Verdict};
 use crate::filed;
@@ -111,6 +111,17 @@ pub fn prove(a: &[String]) -> Res<()> {
         Some("all") => Some(usize::MAX),
         Some(n) => Some(n.parse().map_err(|_| "--examples needs a number, or all")?),
     };
+    if let Some(out) = a.get("out").filter(|_| w.p.mask) {
+        let dir = |p: &std::path::Path| {
+            std::path::absolute(p)
+                .ok()
+                .and_then(|p| Some(p.parent()?.canonicalize().unwrap_or(p.parent()?.into())))
+        };
+        let here = w.dir.canonicalize().map_err(text)?;
+        if dir(std::path::Path::new(out)).is_none_or(|d| d.starts_with(&here)) {
+            return Err("this folder is masked, and that file holds the real names: name a place outside the work folder".into());
+        }
+    }
     let which: Vec<Report> = if a.words.is_empty() {
         w.p.reports.clone()
     } else {
@@ -121,7 +132,7 @@ pub fn prove(a: &[String]) -> Res<()> {
     };
     let mut m = mask_of(&w);
     let regions = w.regions()?;
-    let mut s = source::open(&w.p.db).map_err(text)?;
+    let mut s = source::open(&w.p.db).map_err(|e| problem(&e, &mut m, "", ""))?;
     let mut tries: BTreeMap<String, Vec<u64>> = w.kept("tries.json").unwrap_or_default();
     let mut findings: BTreeMap<String, Finding> = w.kept("proved.json").unwrap_or_default();
     let mut short_list = vec![];
@@ -129,7 +140,8 @@ pub fn prove(a: &[String]) -> Res<()> {
     let brief = which.len() > 1;
     for r in &which {
         let parts = r.parts(&regions)?;
-        let raw = &r.whole(&regions)?;
+        let raw = &m.region(&r.whole(&regions)?);
+        let told = r.told(&mut m);
         if across(raw) {
             println!("== {}: {ACROSS}\n", r.name);
             short_list.push(format!("{}: {ACROSS}", r.name));
@@ -163,7 +175,7 @@ pub fn prove(a: &[String]) -> Res<()> {
         match check(
             s.as_mut(),
             raw,
-            r,
+            &told,
             &d,
             &mut m,
             examples.unwrap_or(if brief { 0 } else { 3 }),
@@ -198,15 +210,24 @@ pub fn prove(a: &[String]) -> Res<()> {
                     if p.done { "" } else { "  <-- open" }
                 ));
                 open += !p.done as usize;
-                for mut f in apart(&p.finding, &parts, r.sheets.then_some(&p.sheets)) {
+                let names: BTreeMap<String, String> = p
+                    .sheets
+                    .iter()
+                    .map(|(k, v)| (m.undo(k), v.clone()))
+                    .collect();
+                for mut f in apart(
+                    &m.undo_finding(p.finding),
+                    &parts,
+                    r.sheets.then_some(&names),
+                ) {
                     // the statement of one sheet is another one: it must run too
                     if let Some(q) = f.sql.as_ref().filter(|_| r.sheets) {
                         let day = r.cut.unwrap_or_default();
                         if let Err(e) = run(s.as_mut(), &q.text, day, day) {
                             println!(
                                 "{}: its own rows cannot be taken out of the SELECT: {}",
-                                f.region,
-                                problem(&e, &mut m, &d.shown)
+                                m.place(&f.region),
+                                problem(&e, &mut m, &d.shown, &q.text)
                             );
                             f.sql = None;
                         }
@@ -437,7 +458,11 @@ pub fn check(
         if d.sql.is_empty() {
             return Err("columns are said to come from the database, but there is no .sql".into());
         }
-        made = run(s, &d.sql, from, to).map_err(|e| problem(&e, m, &d.shown))?;
+        m.allow(&d.shown, false)?;
+        made = run(s, &d.sql, from, to).map_err(|e| problem(&e, m, &d.shown, &d.sql))?;
+        for (i, n) in made.names.iter_mut().enumerate() {
+            *n = column_name(n, i, &d.shown, m);
+        }
     }
     let col_of = |h: &str| same_name(h, made.names.iter().map(|s| s.as_str()));
     let at: Vec<Option<usize>> = reg.f.iter().map(|f| col_of(&f.heading)).collect();
@@ -762,7 +787,7 @@ pub fn check(
             } else {
                 a
             };
-            let one = run(s, &d.sql, a, z).map_err(|e| problem(&e, m, &d.shown))?;
+            let one = run(s, &d.sql, a, z).map_err(|e| problem(&e, m, &d.shown, &d.sql))?;
             let sum = |rows: &mut dyn Iterator<Item = &Vec<Value>>| {
                 let mut k: Vec<Vec<Key>> = rows
                     // one day alone starts with the value, the whole goes on with a mark
@@ -1230,7 +1255,7 @@ pub fn check(
 
     // what it says
     let who = |b: bool| if b { "ACCEPTED" } else { "NOT ACCEPTED" };
-    out += &format!("== {}  ({})\n", r.name, m.text(&raw.id));
+    out += &format!("== {}  ({})\n", r.name, raw.id);
     if selects {
         out += &format!(
             "SELECT gave {} rows for {from} to {to} in {:.1} s\n",
@@ -1311,7 +1336,7 @@ pub fn check(
         out += &format!("NOTE {h}.\n");
     }
     for (_, a) in &alarms {
-        out += &format!("ALARM {}\n", m.message(a, &d.sql));
+        out += &format!("ALARM {}\n", m.alarm(a, &d.shown));
     }
     if examples > 0 && selects {
         let left: Vec<usize> = lines

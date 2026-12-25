@@ -37,6 +37,14 @@ pub struct Report {
     pub cut: Option<NaiveDate>,
 }
 impl Report {
+    /// The same with the names in its labels hidden, to go with `Mask::region`.
+    pub fn told(&self, m: &mut crate::mask::Mask) -> Report {
+        let mut r = self.clone();
+        r.region = m.place(&r.region);
+        r.more = r.more.iter().map(|x| m.place(x)).collect();
+        r.day = r.day.map(|h| m.heading(&h));
+        r
+    }
     /// The lines of all its lists.
     pub fn whole(&self, all: &[Region]) -> Res<Region> {
         Ok(crate::join::together(&self.parts(all)?, self.sheets))
@@ -162,7 +170,15 @@ impl Work {
         std::fs::write(&p, s).map_err(|e| format!("{}: {e}", p.display()))
     }
     pub fn regions(&self) -> Res<Vec<Region>> {
-        regions(&self.p.books)
+        if !self.p.mask {
+            return regions(&self.p.books);
+        }
+        // names of files and folders can be names of people
+        let (r, said) = crate::out::held(|| regions(&self.p.books));
+        if !said.is_empty() {
+            eprintln!("Some workbooks could not be read; the person who opened this folder can run `engine prove` without the analyst and see which.");
+        }
+        r.map_err(|_| "the folder with the workbooks cannot be read".into())
     }
     /// By the name of its files, or a part of its name or region.
     pub fn report(&self, n: &str) -> Res<&Report> {

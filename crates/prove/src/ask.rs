@@ -47,8 +47,31 @@ pub fn save_mask(w: &Work, m: &mut Mask) -> Res<()> {
     }
 }
 /// What went wrong and, where a word of help saves a round, the help.
-pub fn problem(e: &source::Error, m: &mut Mask, sql: &str) -> String {
-    let s = m.message(&e.to_string(), sql);
+/// `real`: the statement as the database got it, which some of them repeat.
+pub fn problem(e: &source::Error, m: &mut Mask, sql: &str, real: &str) -> String {
+    if m.on {
+        // addresses, names of users and of files
+        let what = match e {
+            source::Error::Open(_) => "the database could not be opened",
+            source::Error::Login(_) => "the database did not let us in",
+            source::Error::Certificate(_) | source::Error::OldEncryption(_) => {
+                "no safe connection to the database"
+            }
+            source::Error::Locked(_) => "the data is in use by somebody else",
+            _ => "",
+        };
+        if !what.is_empty() {
+            return format!("{what}. More is not said in a masked folder; the person who opened it can try `engine inspect --db PLACE`.");
+        }
+    }
+    let s = match real.trim().is_empty() {
+        true => e.to_string(),
+        false => e
+            .to_string()
+            .replace(real, sql)
+            .replace(real.trim(), sql.trim()),
+    };
+    let s = m.message(&s, sql);
     let hint = match e {
         source::Error::Refused(w) if w.contains("the word") => {
             " Put names of tables and columns in quotes."
@@ -81,7 +104,8 @@ pub fn ask(a: &[String]) -> Res<()> {
         .map_err(|_| "--rows needs a number")?;
     let mut m = mask_of(&w);
     log(&w, "ask", &sql);
-    let mut s = source::open(&w.p.db).map_err(text)?;
+    m.allow(&sql, true)?;
+    let mut s = source::open(&w.p.db).map_err(|e| problem(&e, &mut m, "", ""))?;
     *s.limits() = source::Limits {
         rows: rows.clamp(1, MOST),
         bytes: 8 << 20,
@@ -102,7 +126,7 @@ pub fn ask(a: &[String]) -> Res<()> {
     let real = m.undo_sql(&sql);
     let r = s
         .select(&real, from, to.unwrap_or(from))
-        .map_err(|e| problem(&e, &mut m, &sql))?;
+        .map_err(|e| problem(&e, &mut m, &sql, &real))?;
     let scaled: Vec<bool> = r
         .table
         .columns
@@ -114,7 +138,11 @@ pub fn ask(a: &[String]) -> Res<()> {
         .columns
         .iter()
         .zip(&scaled)
-        .map(|(c, s)| format!("{}{}", c.name, if *s { "*" } else { "" }))
+        .enumerate()
+        .map(|(i, (c, s))| {
+            let name = column_name(&c.name, i, &sql, &m);
+            format!("{name}{}", if *s { "*" } else { "" })
+        })
         .collect();
     println!("{}", head.join("\t"));
     // yes and no as a statement has to write them
@@ -146,6 +174,9 @@ pub fn ask(a: &[String]) -> Res<()> {
             .collect();
         println!("{}", line.join("\t"));
     }
+    if m.cut() {
+        println!("(This statement takes masked words apart: single letters of the answer are blotted out, `?`, and other words made up. Ask for whole values.)");
+    }
     let cut = match r.cut {
         Some(_) if r.table.rows >= MOST => format!(
             "CUT at {MOST} rows, the most one answer has; there are more: count or group in the SELECT"
@@ -174,6 +205,16 @@ pub fn ask(a: &[String]) -> Res<()> {
     save_mask(&w, &mut m)
 }
 
+/// A result column without a name is called by its expression, in which the real words stand.
+pub fn column_name(name: &str, i: usize, shown: &str, m: &Mask) -> String {
+    match !m.on
+        || shown.to_lowercase().contains(&name.to_lowercase())
+        || !name.contains(['\'', '('])
+    {
+        true => name.to_string(),
+        false => format!("column {}", i + 1),
+    }
+}
 /// What somebody types on a command line, as the values it may mean.
 fn typed(s: &str, m: &Mask) -> Vec<Value> {
     let real = m.undo(s);
@@ -255,7 +296,8 @@ pub fn find_values(a: &[String]) -> Res<()> {
     if let Some(h) = a.get("heading") {
         let r = w.report(a.get("report").ok_or("--heading needs --report NAME too")?)?;
         let regions = w.regions()?;
-        let raw = r.whole(&regions)?;
+        let raw = m.region(&r.whole(&regions)?);
+        let r = &r.told(&mut m);
         let mut reg = Reg::new(&raw);
         let hidden = aside(&mut reg, r);
         let f = reg
@@ -288,6 +330,10 @@ pub fn find_values(a: &[String]) -> Res<()> {
     }
     if a.words.is_empty() {
         return Err("which value?".into());
+    }
+    // the same words whether somebody is called so or not
+    if let Some(x) = a.words.iter().find(|x| m.strange(x, false)) {
+        return Err(format!("\"{x}\" is no word this folder shows. The folder is masked: ask for made-up words, as the tools write them"));
     }
     let mut want = vec![];
     for x in &a.words {

@@ -151,7 +151,7 @@ pub fn alarms(sql: &str, few: &std::collections::HashSet<Key>) -> Vec<(Kind, Str
             Kind::Lines,
             format!(
                 "the SELECT names single lines of the workbook ({}{}): that is a list of exceptions, no rule",
-                named.iter().take(5).copied().collect::<Vec<_>>().join(", "),
+                named.iter().take(5).map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", "),
                 if named.len() > 5 { ", ..." } else { "" }
             ),
         ));

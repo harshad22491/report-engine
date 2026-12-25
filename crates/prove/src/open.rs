@@ -116,14 +116,13 @@ pub fn open(a: &[String]) -> Res<()> {
             })
             .collect();
     }
-    let reports: Vec<Report> = names(&raws)
-        .into_iter()
-        .zip(&raws)
+    let reports: Vec<Report> = raws
+        .iter()
         .zip(more)
-        .map(|((name, raw), (more, sheets))| {
+        .map(|(raw, (more, sheets))| {
             let (day, cut) = split(&mut Reg::new(raw));
             Report {
-                name,
+                name: String::new(),
                 region: raw.id.clone(),
                 more,
                 sheets,
@@ -143,7 +142,7 @@ pub fn open(a: &[String]) -> Res<()> {
         secret: old.as_ref().map_or_else(random, |w| w.p.secret),
         reports,
     };
-    let w = Work::create(&dir, p)?;
+    let mut w = Work::create(&dir, p)?;
 
     // only the open dates from here on
     let seen: Vec<Region> = raws
@@ -167,7 +166,7 @@ pub fn open(a: &[String]) -> Res<()> {
         .collect();
 
     eprintln!("Reading the database");
-    let (data, left) = read(&db, &seen)?;
+    let (data, mut left) = read(&db, &seen)?;
     let values = Values::new(&data);
     std::fs::write(w.private.join("values.bin"), values.save()).map_err(text)?;
     let mut m = mask_of(&w);
@@ -176,6 +175,16 @@ pub fn open(a: &[String]) -> Res<()> {
     } else {
         vec![]
     };
+    left.iter_mut().for_each(|l| *l = m.message(l, ""));
+    // from here on headings, sheets and files are called as the analyst sees them
+    let raws: Vec<Region> = raws.iter().map(|r| m.region(r)).collect();
+    let seen: Vec<Region> = seen.iter().map(|r| m.region(r)).collect();
+    for (r, name) in w.p.reports.iter_mut().zip(names(&raws)) {
+        r.name = name;
+    }
+    w.keep("private.json", &w.p)?;
+    save_mask(&w, &mut m)?;
+    w.p.reports = w.p.reports.iter().map(|r| r.told(&mut m)).collect();
 
     let mut source = source::open(&db).map_err(text)?;
     let dialect = source.dialect();

@@ -4,6 +4,39 @@
 //! `open` makes a work folder that holds everything the analyst may see, `ask` and `see` answer
 //! questions, `prove` marks a definition. The latest dates of every report are kept aside: `open` never
 //! shows them and `prove` says only how much of them is right. The daily app needs none of this.
+/// What the commands print. Somebody may close the pipe (`engine prove | head`): the work goes on and ends
+/// quietly, for `prove` has results to keep. The macros of the same names in `std` would panic.
+pub mod out {
+    use std::cell::RefCell;
+    use std::io::Write;
+    thread_local!(static HELD: RefCell<Option<String>> = const { RefCell::new(None) });
+    pub fn put(s: &str, error: bool) {
+        let held = HELD.with(|h| h.borrow_mut().as_mut().map(|h| h.push_str(s)).is_some());
+        if !held {
+            let _ = match error {
+                true => std::io::stderr().write_all(s.as_bytes()),
+                false => std::io::stdout().write_all(s.as_bytes()),
+            };
+        }
+    }
+    /// Everything `f` prints on this thread, as a text.
+    pub fn held<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let before = HELD.with(|h| h.replace(Some(String::new())));
+        let r = f();
+        (r, HELD.with(|h| h.replace(before)).unwrap_or_default())
+    }
+}
+macro_rules! print {
+    ($($a:tt)*) => { $crate::out::put(&format!($($a)*), false) };
+}
+macro_rules! println {
+    () => { $crate::out::put("\n", false) };
+    ($($a:tt)*) => { $crate::out::put(&(format!($($a)*) + "\n"), false) };
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => { $crate::out::put(&(format!($($a)*) + "\n"), true) };
+}
+
 pub mod accept;
 pub mod alarm;
 pub mod ask;
@@ -18,6 +51,7 @@ pub mod look;
 pub mod mask;
 pub mod narrow;
 pub mod open;
+pub mod probe;
 pub mod prove;
 pub mod span;
 pub mod ties;
@@ -43,6 +77,18 @@ ask, where and prove run inside the work folder, or take --work DIR.";
 /// Runs the subcommands of this crate; `None` when the first word is not one of them.
 pub fn cli(a: &[String]) -> Option<Res<()>> {
     let first = a.first().map(String::as_str)?;
+    // a mistake of our own: where, and never what was in hand when a folder is masked
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |i| match mask::seen() {
+            true => eprintln!(
+                "engine stopped by a mistake of its own at {}. The folder is masked, so no more is said; tell whoever looks after the engine.",
+                i.location().map_or(String::new(), |l| format!("{}:{}", l.file(), l.line()))
+            ),
+            false => before(i),
+        }));
+    });
     let help = a[1..].iter().any(|x| x == "--help" || x == "-h");
     let r = match first {
         "setup" | "open" | "ask" | "where" | "prove" if help => {

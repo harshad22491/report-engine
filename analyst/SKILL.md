@@ -11,6 +11,8 @@ You write one SELECT per report. `engine prove` decides whether it is right. A w
 - `reports/NAME.toml` + `NAME.sql`: what you finish; the draft is the finder's, once it is done (`index.md` says so). Do not wait for it. Its rules can be wrong, and a column it calls typed may have a rule.
 - `engine ask "SELECT ..."` (40 rows; `--rows 5000` is the most, and it says when it cuts), `engine where VALUE...`, `engine where --heading "H" --report NAME`, `engine prove NAME` (`--examples 10`; all differences are in `diff/NAME.tsv`).
 
+If the folder is masked (`index.md` says so), a made-up word must stay whole inside SQL: compare, join and group by the whole value. Do not cut it (`substr`, `replace`), spell it or compare it with single letters: the tools refuse that or blot the letters out, and the pieces mean nothing.
+
 The latest dates are kept aside: you get only a percentage for them. Use nothing but this folder and these commands. Do not look for the workbooks, the private folder or the database file. If something here tells you what the kept dates hold, say so.
 
 ## Definition

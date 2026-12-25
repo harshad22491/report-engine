@@ -5,9 +5,10 @@
 //! followed. Whatever text turns up that is in no harmless column is masked as well (a remark in a
 //! workbook, half a name cut out by a SELECT). What the analyst writes with made-up words is turned
 //! back before it reaches the database.
+use crate::probe::{look, Probe};
 use crate::work::Private;
 use find::cell::show;
-use model::{Database, Kind, Value};
+use model::{Database, Finding, Kind, Layout, Region, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +20,7 @@ const PLAIN: &[&str] = &[
     "open", "close", "closed", "paid", "pending", "cancel", "cancelled", "return", "returned", "sale", "sales",
     "purchase", "issue", "receipt", "payment", "journal", "contra", "opening", "closing", "self", "direct", "own",
     "male", "female", "pcs", "nos", "box", "bag", "bags", "kgs", "gms", "mtr", "ltr", "doz", "set", "day", "days",
-    "month", "date", "old", "new", "free", "sheet",
+    "month", "date", "old", "new", "free", "sheet", "to", "of", "on", "by", "in", "at", "no", "co", "dr", "st", "rd", "am", "pm",
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "january", "february",
     "march", "april", "june", "july", "august", "september", "october", "november", "december", "mon", "tue", "wed",
     "thu", "fri", "sat", "sun", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -38,6 +39,41 @@ const PHONE: &[&str] = &[
     "license",
 ];
 
+/// Free text about anything: its words are ordinary ones, so they do not hide a word of a heading or a file name.
+const FREE: &[&str] = &[
+    "remark",
+    "remarks",
+    "narr",
+    "narration",
+    "note",
+    "notes",
+    "comment",
+    "comments",
+    "diag",
+    "diagnosis",
+    "addr",
+    "address",
+    "street",
+];
+/// What databases say about a statement. These words stay in a message, whoever is called so.
+#[rustfmt::skip]
+const SAID: &[&str] = &[
+    "near", "syntax", "error", "such", "column", "columns", "table", "function", "ambiguous", "name", "type", "types", "value",
+    "values", "varchar", "nvarchar", "char", "character", "varying", "text", "int", "integer", "bigint", "smallint", "numeric",
+    "decimal", "double", "real", "float", "precision", "datetime", "time", "timestamp", "bit", "boolean", "converting",
+    "conversion", "convert", "failed", "when", "data", "invalid", "input", "from", "operator", "does", "exist", "group",
+    "order", "having", "aggregate", "must", "appear", "clause", "used", "using", "misuse", "wrong", "number", "arguments",
+    "argument", "unknown", "field", "list", "incorrect", "truncated", "format", "range", "out", "division", "divide", "zero",
+    "arithmetic", "overflow", "subquery", "returned", "returns", "more", "than", "one", "row", "rows", "expression",
+    "expected", "unrecognized", "token", "incomplete", "malformed", "json", "string", "literal", "relation", "schema",
+    "database", "answered", "refused", "only", "reading", "allowed", "word", "put", "quotes", "system", "statement",
+    "select", "with", "where", "join", "union", "case", "then", "else", "end", "like", "between", "distinct", "limit",
+    "offset", "left", "right", "inner", "outer", "cross", "null", "is", "or", "as", "it", "be", "an", "was", "were", "has",
+    "are", "this", "that", "took", "too", "long", "limit", "reached", "found", "into", "cannot", "could", "context",
+    "contained", "either", "multi", "part", "identifier", "bound", "object", "parameter", "parameters", "supplied", "single",
+    "lines", "workbook", "copied", "exceptions", "rule",
+];
+
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
     /// word as it stands in the data -> made-up word
@@ -46,6 +82,22 @@ struct Kept {
     shown: HashSet<String>,
     /// words (small letters) and long digits of personal columns
     secret: HashSet<String>,
+    /// those of `secret` that name somebody or something: hidden in headings, sheet and file names too
+    #[serde(default)]
+    names: HashSet<String>,
+    /// names of personal columns, and of those with long numbers (small letters)
+    #[serde(default)]
+    columns: HashSet<String>,
+    #[serde(default)]
+    numbers: HashSet<String>,
+    /// words of table and column names, which the analyst sees anyway
+    #[serde(default)]
+    schema: HashSet<String>,
+}
+/// Did this program open a masked folder? For the last words of a crash.
+static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn seen() -> bool {
+    SEEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 #[derive(Default)]
 pub struct Mask {
@@ -55,7 +107,12 @@ pub struct Mask {
     key: u64,
     k: Kept,
     back: HashMap<String, String>,
+    /// the real words of `back`, small letters
+    real: HashSet<String>,
     changed: bool,
+    /// The answer may hold pieces of masked words, or of long numbers.
+    pieces: bool,
+    digits: bool,
 }
 
 /// `CustNm`, `cust_nm`, `strCustName` -> words in small letters.
@@ -147,7 +204,13 @@ impl Mask {
         let k: Kept = kept
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        if p.mask {
+            SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Mask {
+            pieces: false,
+            digits: false,
+            real: k.to.keys().map(|w| w.to_lowercase()).collect(),
             on: p.mask,
             // between 2 and 9, with a tail that no rounding gives back
             factor: p
@@ -180,6 +243,10 @@ impl Mask {
         };
         let mut open = vec![];
         for t in &db.tables {
+            for n in std::iter::once(&t.name).chain(t.columns.iter().map(|c| &c.name)) {
+                self.k.schema.extend(parts(n));
+                self.k.schema.insert(n.to_lowercase());
+            }
             for c in &t.columns {
                 let long_numbers = hinted(&c.name, PHONE);
                 if c.kind != Kind::Text && !long_numbers {
@@ -206,11 +273,23 @@ impl Mask {
                 if !personal && wordy > 0 {
                     open.push(format!("{}.{}", t.name, c.name));
                 }
+                if personal {
+                    self.k.columns.insert(c.name.to_lowercase());
+                }
+                if long_numbers {
+                    self.k.numbers.insert(c.name.to_lowercase());
+                }
+                let who = personal && !hinted(&c.name, FREE);
                 for s in &seen {
                     for (k, r) in runs(s) {
                         let w = r.to_lowercase();
                         match k {
-                            Run::Letters if personal => self.k.secret.insert(w),
+                            Run::Letters if personal => {
+                                if who {
+                                    self.k.names.insert(w.clone());
+                                }
+                                self.k.secret.insert(w)
+                            }
                             Run::Letters => self.k.shown.insert(w),
                             Run::Digits if long_numbers && r.len() >= 6 => self.k.secret.insert(w),
                             _ => false,
@@ -278,6 +357,7 @@ impl Mask {
         };
         self.k.to.insert(w.to_string(), t.clone());
         self.back.insert(t.clone(), w.to_string());
+        self.real.insert(low);
         self.changed = true;
         t
     }
@@ -291,21 +371,187 @@ impl Mask {
             let hide = match k {
                 Run::Tax => true,
                 Run::Digits => r.len() >= 10 || r.len() >= 6 && self.k.secret.contains(&low),
-                Run::Letters => {
-                    r.chars().count() >= 3
-                        && !PLAIN.contains(&low.as_str())
-                        && !self.back.contains_key(r)
-                        && (self.k.secret.contains(&low) || !self.k.shown.contains(&low))
-                }
+                Run::Letters => self.hidden(r, &low),
                 Run::Other => false,
             };
-            if hide {
+            let short = r.chars().count() < if k == Run::Digits { 6 } else { 3 };
+            let piece = match k {
+                Run::Letters => {
+                    self.pieces && !self.back.contains_key(r) && !self.k.secret.contains(&low)
+                }
+                Run::Digits => self.digits && !hide,
+                _ => false,
+            };
+            if piece && short {
+                out.push('?');
+            } else if hide || piece {
                 out.push_str(&self.token(k, r));
             } else {
                 out.push_str(r);
             }
         }
         out
+    }
+    /// A word of letters that must not be shown.
+    fn hidden(&self, r: &str, low: &str) -> bool {
+        if PLAIN.contains(&low) || self.back.contains_key(r) {
+            return false;
+        }
+        match r.chars().count() {
+            0 | 1 => false,
+            2 => self.k.secret.contains(low) && !self.k.shown.contains(low),
+            _ => self.k.secret.contains(low) || !self.k.shown.contains(low),
+        }
+    }
+    /// Does it hold letters that nobody was shown: no made-up word, no word of a harmless column?
+    /// The answer must be the same whether somebody is called so or not. `parts`: single letters count too.
+    pub fn strange(&self, s: &str, parts: bool) -> bool {
+        self.on
+            && runs(s).iter().any(|(k, r)| {
+                let low = r.to_lowercase();
+                let n = r.chars().count();
+                *k == Run::Letters
+                    && !self.back.contains_key(*r)
+                    && !PLAIN.contains(&low.as_str())
+                    && (n >= 3 || parts)
+                    && (n < 3 || self.k.secret.contains(&low) || !self.k.shown.contains(&low))
+            })
+    }
+    /// Looks at a statement as the analyst wrote it: may it be asked? Pieces of masked words are blotted out
+    /// from here on. `ask`: rows are shown, so letters somebody guessed are refused too.
+    pub fn allow(&mut self, sql: &str, ask: bool) -> Result<(), String> {
+        (self.pieces, self.digits) = (false, false);
+        if !self.on {
+            return Ok(());
+        }
+        let p: Probe = look(sql, &self.k.columns, &self.k.numbers, &|s| {
+            self.strange(s, true)
+        });
+        (self.pieces, self.digits) = (p.cuts, p.digits);
+        if let Some(f) = p.codes {
+            return Err(format!("refused: {f}() would spell out a masked column. Join, group and count by the whole value"));
+        }
+        if let Some(t) = p.guess.filter(|_| ask) {
+            return Err(format!("refused: '{t}' is compared with a masked column, but it is no word this folder shows. Compare masked columns only with whole made-up words, as the tools write them"));
+        }
+        Ok(())
+    }
+    pub fn cut(&self) -> bool {
+        self.pieces || self.digits
+    }
+    /// A heading, the name of a file or of a sheet: only words that name somebody are hidden.
+    /// `whole`: only where nothing else stands beside them, for `GOLD WT` is no person though one is called so.
+    fn label(&mut self, s: &str, whole: bool) -> String {
+        if !self.on {
+            return s.to_string();
+        }
+        let name = |m: &Mask, r: &str, low: &str| {
+            m.k.names.contains(low)
+                && !m.k.schema.contains(low)
+                && r.chars().count() > 1
+                && !m.back.contains_key(r)
+                && !PLAIN.contains(&low)
+                && !HINTS.contains(&low)
+                && !(m.k.shown.contains(low) && whole)
+        };
+        let mut out: Vec<String> = vec![];
+        for part in s.split(" / ") {
+            let r = runs(part);
+            let letters = || r.iter().filter(|x| x.0 == Run::Letters);
+            let known = |x: &&(Run, &str)| {
+                let low = x.1.to_lowercase();
+                name(self, x.1, &low) || PLAIN.contains(&low.as_str()) || x.1.chars().count() == 1
+            };
+            let all = !whole || letters().all(|x| known(&x));
+            let mut o = String::new();
+            for (k, w) in &r {
+                let low = w.to_lowercase();
+                let hide = match k {
+                    Run::Letters => all && name(self, w, &low),
+                    Run::Digits => w.len() >= 6 && self.k.secret.contains(&low),
+                    Run::Tax => true,
+                    Run::Other => false,
+                };
+                match hide {
+                    true => o.push_str(&self.token(*k, w)),
+                    false => o.push_str(w),
+                }
+            }
+            out.push(o);
+        }
+        out.join(" / ")
+    }
+    pub fn heading(&mut self, s: &str) -> String {
+        self.label(s, true)
+    }
+    pub fn place(&mut self, s: &str) -> String {
+        self.label(s, false)
+    }
+    /// A list of the workbooks with the names in its headings, sheets and files hidden. The cells stay: they
+    /// are compared, and masked when shown.
+    pub fn region(&mut self, r: &Region) -> Region {
+        let mut o = r.clone();
+        if !self.on {
+            return o;
+        }
+        o.id = self.place(&r.id);
+        o.workbook = self.place(&r.workbook);
+        for f in &mut o.fields {
+            f.heading = self.heading(&f.heading);
+            f.also = f.also.iter().map(|h| self.heading(h)).collect();
+            if let Some((t, _)) = &mut f.formula {
+                let sheet = self.place(t);
+                *t = self.quoted(&sheet, '"');
+            }
+        }
+        if let Layout::Cross { measures } = &mut o.layout {
+            *measures = measures.iter().map(|h| self.heading(h)).collect();
+        }
+        let mut known: HashMap<String, String> = HashMap::new();
+        for c in o.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            if let Some((sheet, cell)) = c.at.rsplit_once('!') {
+                let s = known
+                    .entry(sheet.to_string())
+                    .or_insert_with(|| self.place(sheet));
+                c.at = format!("{s}!{cell}");
+            }
+        }
+        o
+    }
+    /// What `prove` found, for the app: with the real names again.
+    pub fn undo_finding(&self, f: Finding) -> Finding {
+        if !self.on {
+            return f;
+        }
+        fn walk(m: &Mask, v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::String(s) => *s = m.undo(s),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|v| walk(m, v)),
+                serde_json::Value::Object(o) => o.values_mut().for_each(|v| walk(m, v)),
+                _ => {}
+            }
+        }
+        // the statement goes to the database as it was proven; only the headings it fills are turned back
+        let sql = f.sql.clone().map(|mut q| {
+            q.key = q.key.iter().map(|k| self.undo(k)).collect();
+            q.columns = q
+                .columns
+                .iter()
+                .map(|c| (self.undo(&c.0), c.1.clone()))
+                .collect();
+            q
+        });
+        let Ok(mut v) = serde_json::to_value(&f) else {
+            return f;
+        };
+        walk(self, &mut v);
+        match serde_json::from_value::<Finding>(v) {
+            Ok(mut o) => {
+                o.sql = sql;
+                o
+            }
+            Err(_) => f,
+        }
     }
     /// As it may be shown. `amount`: the column holds amounts, which `--scale` changes.
     pub fn value(&mut self, v: &Value, amount: bool) -> String {
@@ -318,6 +564,7 @@ impl Mask {
                 t.format("%Y-%m-%d %H:%M:%S").to_string()
             }
             (Value::Int(_), _) if self.on => self.text(&show(v)),
+            (Value::Num(x), _) if self.on && x.fract() == 0.0 => self.text(&show(v)),
             _ => show(v),
         }
     }
@@ -332,27 +579,31 @@ impl Mask {
             .map(|(_, r)| whole(r).unwrap_or_else(|| r.to_string()))
             .collect()
     }
-    /// The same inside the texts of a statement only: table names stay as they are.
+    /// The same inside the texts of a statement only: names of tables and columns stay as they are.
     pub fn undo_sql(&self, sql: &str) -> String {
         if !self.on {
             return sql.to_string();
         }
-        let mut out = String::new();
-        for (i, p) in sql.split('\'').enumerate() {
-            if i > 0 {
-                out.push('\'');
-            }
-            if i % 2 == 1 {
-                out.push_str(&self.undo(p).replace('\'', "''"));
-            } else {
-                out.push_str(p);
-            }
-        }
-        out
+        texts(sql)
+            .into_iter()
+            .map(|(text, p)| match text {
+                true => self.undo(p),
+                false => p.to_string(),
+            })
+            .collect()
     }
     /// A SELECT as it may be shown: its texts are masked, its names are not.
     pub fn sql(&mut self, sql: &str) -> String {
-        self.quoted(sql, '\'')
+        if !self.on {
+            return sql.to_string();
+        }
+        texts(sql)
+            .into_iter()
+            .map(|(text, p)| match text {
+                true => self.text(p),
+                false => p.to_string(),
+            })
+            .collect()
     }
     /// The same for a definition file, whose headings and words stay.
     pub fn text_in_quotes(&mut self, s: &str) -> String {
@@ -383,26 +634,94 @@ impl Mask {
             .collect();
         p.join(&q.to_string())
     }
-    /// A message of the database may quote a value: what stands in quotes is masked unless `known` has it.
-    pub fn message(&mut self, s: &str, known: &str) -> String {
+    /// A message of our own: only what it quotes can be somebody's.
+    pub fn alarm(&mut self, s: &str, shown: &str) -> String {
+        match (s.find('"'), s.rfind('"')) {
+            (Some(a), Some(z)) if self.on && a < z => {
+                let said = self.message(&s[a..=z], shown);
+                format!("{}{said}{}", &s[..a], &s[z + 1..])
+            }
+            _ => s.to_string(),
+        }
+    }
+    /// A message of the database about the statement `shown`: it may name a value. Every word
+    /// known to be somebody's is hidden, and between the first and the last quotation mark every word that
+    /// neither the statement nor a harmless column has.
+    pub fn message(&mut self, s: &str, shown: &str) -> String {
         if !self.on {
             return s.to_string();
         }
+        let known: HashSet<&str> = runs(shown).into_iter().map(|r| r.1).collect();
+        let quote = |c: char| {
+            matches!(
+                c,
+                '\'' | '"' | '`' | '\u{201c}' | '\u{201d}' | '\u{ab}' | '\u{bb}'
+            )
+        };
+        let (a, z) = (s.find(quote), s.rfind(quote));
         let mut out = String::new();
+        let mut at = 0;
         for (k, r) in runs(s) {
             let low = r.to_lowercase();
-            let hide = matches!(k, Run::Letters | Run::Digits | Run::Tax)
-                && self.k.secret.contains(&low)
-                && !known.contains(r)
-                || k == Run::Digits && r.len() >= 10;
-            if hide {
-                out.push_str(&self.token(k, r));
-            } else {
-                out.push_str(r);
+            let within = a.is_some_and(|a| at > a) && z.is_some_and(|z| at < z);
+            at += r.len();
+            let stays = known.contains(r) || self.back.contains_key(r);
+            let theirs = self.k.secret.contains(&low) || self.real.contains(&low);
+            let said = SAID.contains(&low.as_str()) || PLAIN.contains(&low.as_str());
+            let n = r.chars().count();
+            let hide = !stays
+                && match k {
+                    Run::Letters if within => {
+                        !said
+                            && !self.k.schema.contains(&low)
+                            && (theirs || !self.k.shown.contains(&low))
+                    }
+                    Run::Letters => theirs && !said && n > 1,
+                    Run::Digits => n >= 10 || n >= 6 && (theirs || within),
+                    Run::Tax => true,
+                    Run::Other => false,
+                };
+            match hide {
+                true if n < 3 => out.push('?'),
+                true => out.push_str(&self.token(k, r)),
+                false => out.push_str(r),
             }
         }
         out
     }
+}
+/// A statement in pieces; true: the inside of a text in single quotes. What stands in the quotes of a name is
+/// no text, whatever is in it.
+fn texts(sql: &str) -> Vec<(bool, &str)> {
+    let mut out = vec![];
+    let (mut from, mut end): (usize, Option<char>) = (0, None);
+    for (i, c) in sql.char_indices() {
+        match end {
+            Some(e) if c == e => {
+                if c == '\'' {
+                    out.push((true, &sql[from..i]));
+                    from = i;
+                }
+                end = None;
+            }
+            Some(_) => {}
+            None => {
+                end = match c {
+                    '\'' => Some('\''),
+                    '"' => Some('"'),
+                    '`' => Some('`'),
+                    '[' => Some(']'),
+                    _ => None,
+                };
+                if c == '\'' {
+                    out.push((false, &sql[from..i + 1]));
+                    from = i + 1;
+                }
+            }
+        }
+    }
+    out.push((end == Some('\''), &sql[from..]));
+    out
 }
 /// A column of the database or of an answer: decimal by its type, or by what is in it.
 pub fn amount_column(c: &model::Column) -> bool {

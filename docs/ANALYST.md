@@ -23,13 +23,16 @@ The automatic finder (`crates/find`) sets a company up without help. The second 
 ## What masking does
 With `open --mask`, words of personal columns (chosen by name, and by holding many different words), every text that is in no harmless column, tax numbers and numbers of ten or more digits are replaced in all that `open`, `ask`, `where` and `prove` show. One word always becomes the same made-up word, so tables still join; `ask`, `where` and the definitions accept the made-up words. `--scale` multiplies columns with decimals by one hidden number.
 
+Names in headings, sheet names and file names are replaced too when a personal column of the database holds them. Messages of the database are searched for them, its address and the place of the files are not told, and an error inside the engine says only where it happened. A statement that takes a masked column apart (`substr`, `replace`) gets its single letters blotted out; `hex`, `unicode` and the like are refused on such a column, and so is comparing it with letters the folder never showed (`LIKE 'R%'`). `where` refuses such words as well, in the same way whether somebody is called so or not. `prove --out` does not write into a masked work folder: that file holds the real names. `crates/prove/tests/masked.rs` holds all this to account.
+
 ## What masking does not hide
-- Table and column names, headings, sheet names and workbook names, among them headings that are names (a ledger, a branch).
-- Words of one or two letters, initials, titles (`Mr`, `Ltd`), common words, and short codes such as `SK` for a person.
+- Table and column names. A name in a heading, a sheet or a file name that is in no personal column of the database, or that stands in a heading beside other words (`RAVI QTY`).
+- A word of one letter, titles (`Mr`, `Ltd`) and common words (`Cash`, `April`), also when somebody is called so; a word of two letters that a harmless column has too.
 - Text columns the choice took for harmless: short lists of up to 30 values under a name that says nothing. `open` lists them; a person must look, and use `--hide TABLE.COLUMN`.
 - Dates, ages, document numbers, quantities and all whole numbers. A person can be recognised by a date and an amount. `--scale` is a light veil: columns of whole numbers are not changed, and whoever knows one real amount, or finds a scaled column beside a plain one, can work out the hidden number.
 - How often a value occurs: the biggest customer is still the biggest.
-- What a SELECT works out: single letters of a name, its length, comparisons. An analyst who wants to get at a name can.
+- What a SELECT works out: the length of a name, the order of names (`ORDER BY`), whether two are alike. The reading of statements is careful but no wall: an analyst who wants to get at a name by force can, for instance by comparing columns with letters made from numbers, or in `prove`, where a rule may use `LIKE 'A%'` and the percentage tells how often it holds.
+- The analyst's own files: a real word typed into a statement or a note stays there. The settings in `.claude` name the folders that must not be read, and so their paths. The database file and the workbooks themselves lie on the same PC.
 - The statements themselves are kept in `queries.log`, with the made-up words as typed.
 Masked data is still the client's data. Masking lowers the harm of a slip; it does not replace the client's written yes.
 
