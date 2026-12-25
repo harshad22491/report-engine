@@ -69,7 +69,7 @@ Then read what it prints. **Check each list** against the file: number of lines,
     claude
     /setup-company
 
-It runs on your PC. It sees what is in the work folder (headings, table and column names, the lines of the old files without the dates kept aside) and the answers to its questions to the database, at most a few hundred rows each. What it reads goes to the AI service. It cannot change the database: one SELECT at a time, with limits, through `engine ask` and `engine prove`. The address and the password are kept outside the work folder. This is an agreement, not a lock: do not give it other permissions, and do not leave the old files beside it.
+It runs on your PC. It sees what is in the work folder (headings, table and column names, the lines of the old files without the dates kept aside) and the answers to its questions to the database, 40 rows each unless it asks for more, never over 5,000. What it reads goes to the AI service. It cannot change the database: one SELECT at a time, with limits, through `engine ask` and `engine prove`. The address and the password are kept outside the work folder. This is an agreement, not a lock: do not give it other permissions, and do not leave the old files beside it.
 
 How long it takes was not measured on a real client. Look in once an hour. It ends with a list of what is settled and **questions for the client**.
 
