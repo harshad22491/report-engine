@@ -857,7 +857,11 @@ impl<S: Store> Desk<S> {
         days.sort_by_key(|d| d.day);
         let region = engine.region(&q.report).map_err(Refusal::Broken)?;
         number_on(&s.report, &s.use_, &region, &mut days);
-        let mut out = engine.fill(&q.report, &days).map_err(Refusal::Broken)?;
+        let mut out = match engine.fill(&q.report, &days) {
+            Ok(f) => f,
+            Err(NoFile::Broken(s)) => return Err(Refusal::Broken(s)),
+            Err(NoFile::Stopped(f)) => return Err(self.stopped(who, now, &q.report, day, &f)?),
+        };
         if s.copy.is_some_and(|c| !c.after(day)) {
             out.notes.push(
                 "This date is not over yet: what is entered later today is not in the workbook."
@@ -878,7 +882,7 @@ impl<S: Store> Desk<S> {
             },
         };
         let detail = json!({"rows": s.rows.iter().filter(|l| l.counts()).count(),
-            "missing": missing, "file": out.name, "days": days.len()});
+            "missing": missing, "file": out.name, "days": days.len(), "not_compared": out.unsure});
         self.store.write(vec![
             Op::Doc(frozen_name(&q.report, day), json!(kept)),
             log(who, now, "generate", Some(&q.report), Some(day), detail),
@@ -893,6 +897,64 @@ impl<S: Store> Desk<S> {
     }
 }
 
+/// As many as fit on a screen.
+const SHOWN: usize = 8;
+impl<S: Store> Desk<S> {
+    /// The finished file was wrong: keep a record of the run without anybody's values, and say what a person can act on.
+    fn stopped(
+        &mut self,
+        who: &Actor,
+        now: Now,
+        report: &str,
+        day: NaiveDate,
+        faults: &[check::Fault],
+    ) -> Answer<Refusal> {
+        let at: Vec<Json> = faults
+            .iter()
+            .take(20)
+            .map(|f| json!({"kind": f.kind.name(), "sheet": f.sheet, "cell": f.cell}))
+            .collect();
+        let detail = json!({"faults": faults.len(), "at": at});
+        self.store.write(vec![log(
+            who,
+            now,
+            "generateStopped",
+            Some(report),
+            Some(day),
+            detail,
+        )])?;
+        // One wrong total row is one thing to look at, however many columns it adds up.
+        let row = |f: &check::Fault| f.cell.trim_start_matches(char::is_alphabetic).to_string();
+        let mut groups: Vec<(&check::Fault, Vec<&str>)> = vec![];
+        for f in faults {
+            let same = groups.iter_mut().find(|(g, _)| {
+                f.kind == check::Kind::Total
+                    && (g.kind, &g.sheet, row(g)) == (f.kind, &f.sheet, row(f))
+                    && !f.cell.is_empty()
+            });
+            match same {
+                Some(g) => g.1.push(&f.cell),
+                None => groups.push((f, vec![])),
+            }
+        }
+        let mut say: Vec<String> = groups
+            .iter()
+            .take(SHOWN)
+            .map(|(f, more)| match more.len() {
+                0 => f.to_string(),
+                1..=3 => format!("{f} The same in {}.", more.join(", ")),
+                n => format!("{f} The same in {n} more cells of this row."),
+            })
+            .collect();
+        if groups.len() > SHOWN {
+            say.push(format!("… and {} more like these.", groups.len() - SHOWN));
+        }
+        Ok(Refusal::Stopped {
+            say: "No workbook was made. The finished file was read back before it was given to you, and it was not right. Your old workbook and everything you typed are as they were.".into(),
+            faults: say,
+        })
+    }
+}
 fn in_book() -> Refusal {
     Refusal::Conflict(
         "This date already stands in the old workbook. Its entries stay as they are.".into(),

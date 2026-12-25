@@ -44,6 +44,7 @@ dependencies = [
  "argon2",
  "axum",
  "book",
+ "check",
  "chrono",
  "eval",
  "find",
@@ -411,6 +412,18 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "check"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "model",
+ "quick-xml",
+ "rust_xlsxwriter",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]

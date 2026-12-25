@@ -1,5 +1,5 @@
 //! The data side when the whole database is in memory: files, exports, and the page in the browser.
-use super::{Engine, FillDay, Filled, Made, When};
+use super::{Engine, FillDay, Filled, Made, NoFile, When};
 use model::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ impl Engine for Local {
             .cloned()
             .ok_or_else(|| "The workbook of this report is no longer here.".into())
     }
-    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String> {
+    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, NoFile> {
         let region = self.region(id)?;
         let book = self
             .books
@@ -59,7 +59,8 @@ impl Engine for Local {
     }
 }
 /// The company's own workbook with the new rows in place. What was in it stays.
-pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled, String> {
+/// Every workbook the product hands over is made here, and read back here before anybody gets it.
+pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled, NoFile> {
     let new: Vec<Record> = days
         .iter()
         .flat_map(|d| &d.rows)
@@ -74,6 +75,10 @@ pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled
         })
         .collect();
     let (bytes, notes) = book::write_with_notes(old, region, &new, &book::Options::default())?;
+    let found = check::check(old, &bytes, region, &new);
+    if !found.faults.is_empty() {
+        return Err(NoFile::Stopped(found.faults));
+    }
     let name = std::path::Path::new(&region.workbook);
     let part =
         |x: Option<&std::ffi::OsStr>| x.map_or(String::new(), |x| x.to_string_lossy().into_owned());
@@ -82,5 +87,6 @@ pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled
         name: format!("{}{day}.{}", part(name.file_stem()), part(name.extension())),
         bytes,
         notes,
+        unsure: found.unsure,
     })
 }

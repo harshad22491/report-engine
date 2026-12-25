@@ -710,7 +710,7 @@ impl Engine for DataSide {
             .cloned()
             .ok_or_else(|| "The workbook of this report is no longer here.".into())
     }
-    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String> {
+    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, NoFile> {
         let region = self.region(id)?;
         let path = self.books_dir().join(&region.workbook);
         let bytes = std::fs::read(path).map_err(|e| {

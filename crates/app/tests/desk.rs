@@ -506,7 +506,11 @@ impl app::desk::Engine for Copy {
     fn region(&mut self, id: &str) -> Result<std::sync::Arc<model::Region>, String> {
         self.inner.region(id)
     }
-    fn fill(&mut self, _: &str, _: &[app::desk::FillDay]) -> Result<app::desk::Filled, String> {
+    fn fill(
+        &mut self,
+        _: &str,
+        _: &[app::desk::FillDay],
+    ) -> Result<app::desk::Filled, app::desk::NoFile> {
         Ok(app::desk::Filled::default())
     }
 }
@@ -578,4 +582,64 @@ fn no_workbook_from_a_copy_made_before_the_date_was_over() {
     // What is in the workbook now does not follow the copy any more.
     let d = ask(&mut e, "2026-08-12", "day").unwrap();
     assert_eq!(d["copy"], Json::Null, "{d}");
+}
+
+/// The page's own engine, but its finished workbook turns out wrong when it is read back.
+struct Careless(app::desk::local::Local);
+impl app::desk::Engine for Careless {
+    fn rows(
+        &mut self,
+        rule: &model::RowRule,
+        exprs: &[model::Expr],
+        when: &app::desk::When,
+    ) -> Result<Vec<app::desk::Made>, String> {
+        self.0.rows(rule, exprs, when)
+    }
+    fn region(&mut self, id: &str) -> Result<std::sync::Arc<model::Region>, String> {
+        self.0.region(id)
+    }
+    fn fill(
+        &mut self,
+        _: &str,
+        _: &[app::desk::FillDay],
+    ) -> Result<app::desk::Filled, app::desk::NoFile> {
+        let fault = check::Fault {
+            kind: check::Kind::Value,
+            sheet: "Bills".into(),
+            cell: "C14".into(),
+            say: "“PARTY” should be “Asha & Co”, found nothing.".into(),
+        };
+        Err(app::desk::NoFile::Stopped(vec![fault; 11]))
+    }
+}
+#[test]
+fn a_workbook_that_is_not_right_is_not_handed_over_and_a_record_is_kept() {
+    let mut o = Office::new();
+    let mut e = Careless(o.engine);
+    let q = json!({"report": REPORT, "day": "2026-08-10", "anyway": true});
+    let mut call = |method: &str| {
+        let r = o.desk.call(&mut e, &clerk(), at("2026-08-10"), method, &q);
+        r.map(|r| match r {
+            app::desk::Reply::Json(j) => j,
+            app::desk::Reply::File(_) => panic!("a file"),
+        })
+    };
+    let no = call("generate").unwrap_err().json();
+    let faults = no["faults"].as_array().unwrap();
+    assert_eq!(
+        faults[0],
+        "Sheet “Bills”, cell C14: “PARTY” should be “Asha & Co”, found nothing."
+    );
+    assert_eq!(
+        (faults.len(), &faults[8]),
+        (9, &json!("… and 3 more like these."))
+    );
+    // The day is as it was: it was not generated.
+    assert_eq!(call("day").unwrap()["generated"], Json::Null);
+    let kept = call("history").unwrap().to_string();
+    assert!(
+        kept.contains("generateStopped") && kept.contains("C14"),
+        "{kept}"
+    );
+    assert!(!kept.contains("Asha"), "{kept}");
 }

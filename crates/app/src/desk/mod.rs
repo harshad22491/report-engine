@@ -46,7 +46,8 @@ pub trait Engine {
     /// The list as it stands in the old workbook, with all its rows.
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String>;
     /// The company's own workbook with these days filled in: its file name and its bytes.
-    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String>;
+    /// It was read back and compared before it is given out.
+    fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, NoFile>;
 }
 /// A copy of the database: when its reading began, and that moment's date on this computer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +89,25 @@ pub struct Filled {
     pub bytes: Vec<u8>,
     /// Anything the person should know about the file.
     pub notes: Vec<String>,
+    /// What could not be compared when the file was read back; kept with the record of the run.
+    pub unsure: Vec<String>,
+}
+/// Why there is no workbook.
+#[derive(Clone, Debug)]
+pub enum NoFile {
+    Broken(String),
+    /// It was made, but reading it back found faults, so nobody gets it.
+    Stopped(Vec<check::Fault>),
+}
+impl From<String> for NoFile {
+    fn from(s: String) -> Self {
+        NoFile::Broken(s)
+    }
+}
+impl From<&str> for NoFile {
+    fn from(s: &str) -> Self {
+        NoFile::Broken(s.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +143,11 @@ pub enum Refusal {
         say: String,
         count: usize,
     },
+    /// The finished workbook was not right when it was read back. `faults` say where, for the person.
+    Stopped {
+        say: String,
+        faults: Vec<String>,
+    },
     Broken(String),
 }
 impl Refusal {
@@ -139,13 +164,14 @@ impl Refusal {
             Refusal::NotFound(_) => 404,
             Refusal::Conflict(_) => 409,
             Refusal::Missing { .. } => 422,
-            Refusal::Broken(_) => 500,
+            Refusal::Stopped { .. } | Refusal::Broken(_) => 500,
         }
     }
     pub fn json(&self) -> Json {
         match self {
             Refusal::Wrong { say, cells } => json!({"error": say, "cells": cells}),
             Refusal::Missing { say, count } => json!({"error": say, "missing": count}),
+            Refusal::Stopped { say, faults } => json!({"error": say, "faults": faults}),
             Refusal::NotAllowed(s)
             | Refusal::NotFound(s)
             | Refusal::Conflict(s)
@@ -669,6 +695,7 @@ impl<S: Store> Desk<S> {
             name: "Mistakes.csv".into(),
             bytes: s.into_bytes(),
             notes: vec![],
+            unsure: vec![],
         })
     }
 }

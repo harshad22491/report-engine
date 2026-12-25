@@ -5,11 +5,14 @@ export class Refused extends Error {
   status: number;
   cells: { row: string; heading: string; say: string }[];
   missing: number;
+  /** Where a finished workbook was wrong, so that nobody got it. */
+  faults: string[];
   constructor(status: number, body: any) {
     super(body?.error || 'Something went wrong.');
     this.status = status;
     this.cells = Array.isArray(body?.cells) ? body.cells : [];
     this.missing = body?.missing ?? 0;
+    this.faults = Array.isArray(body?.faults) ? body.faults : [];
   }
 }
 export interface FileAnswer { name: string; blob: Blob; notes: string[] }

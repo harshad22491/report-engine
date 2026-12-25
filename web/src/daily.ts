@@ -276,12 +276,17 @@ class DayView {
     };
     // A new draw replaces the button, so the wait is shown on the one that was pressed.
     await busy(b, async () => {
+      // The reasons stay until somebody has read them.
+      const stopped = async (e: unknown) => {
+        if (!(e instanceof Refused) || !e.faults.length) throw e;
+        await ask({ title: 'No workbook was made', text: h('div', null, h('p', null, e.message.replace(/^No workbook was made\. /, '')), h('ul', null, e.faults.map((f) => h('li', null, f))), h('p', null, 'Give this list to whoever looks after the app. It is a fault in the app, not in what you typed.')), ok: 'I have read it', only: true });
+      };
       try {
         await run(false);
       } catch (e) {
-        if (!(e instanceof Refused) || !e.missing) throw e;
+        if (!(e instanceof Refused) || !e.missing) return stopped(e);
         const yes = await ask({ title: 'Make the workbook with blanks?', text: `${e.message} ${d.door === 'closed' ? "They can still be added, with a reason, and the workbook made again." : `You can fill them until ${day(d.until)} and make it again.`}`, ok: 'Make it anyway' });
-        if (yes) await run(true);
+        if (yes) await run(true).catch(stopped);
       }
     });
   }

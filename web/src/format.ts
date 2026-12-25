@@ -103,6 +103,10 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
     case 'rowPutBack': return `Put a row back${where ? `: ${where}` : ''}`;
     case 'generate':
       return `Generated the workbook, ${plural(d.rows ?? 0, 'row')}` + (d.missing ? `, with ${plural(d.missing, 'value')} still blank` : '');
+    case 'generateStopped': {
+      const at = (d.at ?? []).map((a: any) => [a.sheet, a.cell].filter(Boolean).join(' ')).filter(Boolean);
+      return `Stopped a workbook that was not right when read back, ${plural(d.faults ?? 0, 'fault')}` + (at.length ? `, first at ${at[0]}` : '');
+    }
     case 'refresh': return `Took the figures from the database again, ${plural(d.rows_changed ?? 0, 'row')} changed`;
     case 'decision': {
       const what = d.heading ? `Column ${d.heading}` : 'Which rows belong in the report';

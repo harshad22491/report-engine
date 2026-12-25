@@ -1,0 +1,16 @@
+[package]
+name = "check"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The safety net behind Generate: reads a finished workbook back with code of its own and compares it with the old file and the lines that were meant. Uses nothing of the crate that wrote it."
+
+[dependencies]
+model.workspace = true
+chrono.workspace = true
+quick-xml = "0.42"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+rust_xlsxwriter = "0.107"
