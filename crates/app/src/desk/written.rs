@@ -40,12 +40,116 @@ pub fn monthly<'a>(mut days: impl Iterator<Item = &'a NaiveDate>) -> bool {
     let first = days.next().map(|d| d.day());
     first == Some(1) && days.all(|d| d.day() == 1)
 }
-/// The result column of the written SELECT that an expression stands for.
+/// The one result column of the written SELECT that an expression stands for: itself, or in other words,
+/// also only from some day on. None for anything else.
 fn heading(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Col { alias, column } if alias == WrittenSql::ALIAS => Some(column),
+    fn read<'e>(e: &'e Expr, out: &mut Vec<&'e str>) -> bool {
+        match e {
+            Expr::Col { alias, column } if alias == WrittenSql::ALIAS => {
+                out.push(column);
+                true
+            }
+            Expr::Map { of, otherwise, .. } => {
+                read(of, out) && otherwise.as_ref().is_none_or(|o| read(o, out))
+            }
+            Expr::Case { when, otherwise } => {
+                let known = |w: &'e (Pred, Expr)| from_day(&w.0).is_some() && read(&w.1, out);
+                when.iter().all(known) && read(otherwise, out)
+            }
+            _ => false,
+        }
+    }
+    let mut all = vec![];
+    let fine = read(e, &mut all) && all.iter().all(|h| *h == all[0]);
+    fine.then(|| all[0])
+}
+/// `report date >= a day`, the only question a table of words asks.
+fn from_day(p: &Pred) -> Option<NaiveDate> {
+    match p {
+        Pred::Cmp {
+            left,
+            op: Op::Ge,
+            right,
+        } => match (&**left, &**right) {
+            (Expr::ReportDate, Expr::Const(Value::Date(d))) => Some(*d),
+            _ => None,
+        },
         _ => None,
     }
+}
+/// What the workbook gets for the value `v` of the SELECT. A row that says no day is one of the newest.
+fn worded(e: &Expr, v: &Value, day: Option<NaiveDate>) -> Value {
+    match e {
+        Expr::Map {
+            of,
+            pairs,
+            otherwise,
+        } => {
+            let k = find::cell::key(&worded(of, v, day));
+            match pairs.iter().find(|p| find::cell::key(&p.0) == k) {
+                Some(p) => p.1.clone(),
+                None => (otherwise.as_ref()).map_or(Value::Null, |o| worded(o, v, day)),
+            }
+        }
+        Expr::Case { when, otherwise } => {
+            let now = |p: &Pred| from_day(p).is_some_and(|from| day.is_none_or(|d| d >= from));
+            let e = when
+                .iter()
+                .find(|w| now(&w.0))
+                .map_or(&**otherwise, |w| &w.1);
+            worded(e, v, day)
+        }
+        _ => v.clone(),
+    }
+}
+/// The expression reads the same result column under its newer heading.
+pub fn renamed(e: &mut Expr, to: &str) {
+    match e {
+        Expr::Col { alias, column } if alias == WrittenSql::ALIAS => *column = to.into(),
+        Expr::Map { of, otherwise, .. } => {
+            renamed(of, to);
+            otherwise.iter_mut().for_each(|o| renamed(o, to));
+        }
+        Expr::Case { when, otherwise } => {
+            when.iter_mut().for_each(|w| renamed(&mut w.1, to));
+            renamed(otherwise, to);
+        }
+        _ => {}
+    }
+}
+/// The rule of a column, with its table of words, for the people who accept it.
+pub fn in_words(sql: &WrittenSql, e: &Expr) -> Option<String> {
+    fn table(e: &Expr, from: Option<NaiveDate>, out: &mut String) {
+        match e {
+            Expr::Map {
+                pairs, otherwise, ..
+            } => {
+                *out += &match from {
+                    Some(d) => format!("\nIn these words from {} on:", d.format("%d/%m/%Y")),
+                    None => "\nIn these words:".into(),
+                };
+                for (a, b) in pairs {
+                    *out += &format!("\n  {} -> {}", find::cell::show(a), find::cell::show(b));
+                }
+                *out += match otherwise {
+                    Some(_) => "\n  every other value stays as it is",
+                    None => "\n  every other value is left blank",
+                };
+            }
+            Expr::Case { when, .. } => {
+                for (p, e) in when {
+                    table(e, from_day(p), out);
+                }
+                *out += "\nBefore that: as the SELECT gives it";
+            }
+            _ => {}
+        }
+    }
+    let named = heading(e)?;
+    let column = &sql.columns.iter().find(|c| c.0 == named)?.1;
+    let mut out = format!("Column \"{column}\" of the SELECT");
+    table(e, None, &mut out);
+    Some(out)
 }
 /// Can this rule be read on these rows? A result column of a SELECT means nothing to a rule, and the reverse.
 pub fn fits(basis: &Basis, e: &Expr) -> bool {
@@ -101,7 +205,9 @@ pub fn rows(
             // A row says itself which date it is for.
             day.is_none_or(|d| when.dates.contains(&d)).then(|| Made {
                 day: day.or(one),
-                cells: at.iter().map(|i| m.cells[*i].clone()).collect(),
+                cells: (at.iter().zip(exprs))
+                    .map(|(i, e)| worded(e, &m.cells[*i], day.or(one)))
+                    .collect(),
             })
         })
         .collect())
@@ -263,9 +369,16 @@ pub fn to_lists(
                 Some(y) if !taken.contains(&y.heading.as_str()) => {
                     taken.push(&y.heading);
                     if y.heading != x.heading {
-                        for c in f.sql.iter_mut().flat_map(|s| &mut s.columns) {
-                            if c.0 == x.heading {
-                                c.0.clone_from(&y.heading);
+                        if let Some(s) = &mut f.sql {
+                            let columns = s.columns.iter_mut().map(|c| &mut c.0);
+                            for h in columns.chain(&mut s.key).filter(|h| **h == x.heading) {
+                                h.clone_from(&y.heading);
+                            }
+                            if let Source::Rule(e)
+                            | Source::RuleThenTyped(e)
+                            | Source::Unsure { best: Some(e), .. } = &mut x.source
+                            {
+                                renamed(e, &y.heading);
                             }
                         }
                         x.heading.clone_from(&y.heading);

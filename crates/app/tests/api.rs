@@ -616,6 +616,94 @@ async fn a_written_select_fills_the_report_and_is_proven_again_here() {
     );
 }
 
+/// From some day on staff write other words: nothing is written until an administrator accepts the table.
+#[tokio::test]
+async fn new_words_are_written_only_after_a_person_accepts_them() {
+    use model::*;
+    let dir = Folder::new("words");
+    let mut c = Client::start(&dir).await;
+    let book = common::old_workbook(&common::region(&common::database()));
+    let id = &book::regions(&[book::read("Bills.xlsx", &book)])[0]
+        .id
+        .clone();
+    let r = c.request("/api/setup/upload?name=Bills.xlsx", book);
+    assert_eq!(c.send(r).await.0, 200);
+    let place = dir.0.join("shop.sqlite");
+    make_database(&place);
+    let db = json!({"kind": "sqlite", "place": place});
+    c.ok("/api/setup/database", db).await;
+
+    let mut f = written(id, BILLS, false);
+    let party = f[0].fields.iter_mut().find(|x| x.heading == "PARTY");
+    let party = party.unwrap();
+    let col = Expr::Col {
+        alias: WrittenSql::ALIAS.into(),
+        column: "PARTY".into(),
+    };
+    party.source = Source::Unsure {
+        best: Some(Expr::Case {
+            when: vec![(
+                Pred::Cmp {
+                    left: Box::new(Expr::ReportDate),
+                    op: Op::Ge,
+                    right: Box::new(Expr::Const(Value::Date(common::day("2026-08-11")))),
+                },
+                Expr::Map {
+                    of: Box::new(col.clone()),
+                    pairs: [" esha", "Farid"]
+                        .map(|a| (Value::text(a), Value::text(format!("New {}", a.trim()))))
+                        .to_vec(),
+                    otherwise: Some(Box::new(col.clone())),
+                },
+            )],
+            otherwise: Box::new(col),
+        }),
+        why: "The workbook writes other words from 11/08/2026 on.".into(),
+    };
+    party.confidence = 0.5;
+    let (s, p) = c.definitions(&f).await;
+    assert_eq!((s, &p["error"]), (200, &Json::Null), "{p}");
+    let old = json!({"day": "2026-08-10"});
+    let new = json!({"day": "2026-08-11"});
+    let words = |d: &Json| -> Vec<Json> {
+        let rows = d["rows"].as_array().unwrap();
+        rows.iter().map(|r| r["cells"][2]["v"].clone()).collect()
+    };
+    let what = json!({"heading": "PARTY"});
+    let col = c.on(id, "column", what.clone()).await;
+    assert_eq!(
+        (&col["verdict"], &col["used"]),
+        (&json!("unsure"), &json!("waiting")),
+        "{col}"
+    );
+    let rule = col["rule"].as_str().unwrap();
+    assert!(
+        rule.contains("from 11/08/2026 on:") && rule.contains("esha -> New esha"),
+        "{rule}"
+    );
+    // the old file is from before that day, so the whole rule agrees with it
+    assert_eq!(col["checked"]["exceptions"], json!([]), "{col}");
+    assert_ne!(col["checked"]["cells"], 0);
+    for day in [&old, &new] {
+        let d = c.on(id, "day", day.clone()).await;
+        assert!(
+            !words(&d).is_empty() && words(&d).iter().all(Json::is_null),
+            "{d}"
+        );
+    }
+    let mut a = what.clone();
+    a["action"] = json!("accept");
+    c.on(id, "decide", a).await;
+    assert_eq!(c.on(id, "column", what).await["used"], "db");
+    let begins = |v: &Json| v.as_str().unwrap().starts_with("New ");
+    let d = c.on(id, "day", old).await;
+    assert!(!words(&d).iter().any(begins), "{d}");
+    let d = c.on(id, "day", new).await;
+    let mut got: Vec<_> = words(&d).iter().map(|v| v.to_string()).collect();
+    got.sort_unstable();
+    // a value that is not in the table stays as it is
+    assert_eq!(got, ["\"Gita\"", "\"New Farid\"", "\"New esha\""], "{d}");
+}
 #[tokio::test]
 async fn hours_to_leave_the_server_alone() {
     let dir = Folder::new("quiet");

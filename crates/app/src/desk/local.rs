@@ -73,7 +73,7 @@ pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled
                 .collect(),
         })
         .collect();
-    let bytes = book::write(old, region, &new, &book::Options::default())?;
+    let (bytes, notes) = book::write_with_notes(old, region, &new, &book::Options::default())?;
     let name = std::path::Path::new(&region.workbook);
     let part =
         |x: Option<&std::ffi::OsStr>| x.map_or(String::new(), |x| x.to_string_lossy().into_owned());
@@ -81,6 +81,6 @@ pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled
     Ok(Filled {
         name: format!("{}{day}.{}", part(name.file_stem()), part(name.extension())),
         bytes,
-        notes: vec![],
+        notes,
     })
 }

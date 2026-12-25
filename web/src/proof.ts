@@ -178,7 +178,7 @@ async function detail(side: HTMLElement, p: Proof, heading: string) {
     const b = e.currentTarget as HTMLButtonElement;
     const s = c.score;
     const text = c.verdict === 'unsure'
-      ? `The engine itself does not trust this rule${c.checked ? `: it is right on ${c.checked.matched} of ${c.checked.cells} cells of the old file` : ''}. If you accept it, the daily work will fill this column with it.`
+      ? `The engine itself does not trust this rule${c.checked ? `: it is right on ${c.checked.matched} of ${c.checked.cells} cells of the old file` : ''}. If you accept it, the daily work will fill this column with it.${c.why ? ' ' + c.why : ''}`
       : s && s.held_cells ? `On the dates kept aside it was right on ${s.held_matched} of ${s.held_cells} cells.` : 'This rule was not tested on any date kept aside.';
     if (await ask({ title: `Use this rule for ${heading}?`, text, ok: 'Use it', danger: c.verdict === 'unsure' }))
       await busy(b, async () => { await app.back.call('decide', { report: p.id, heading, action: 'accept' }); await reload(); app.redraw(); });

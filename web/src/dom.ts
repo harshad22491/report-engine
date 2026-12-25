@@ -90,7 +90,7 @@ export interface AskField {
 }
 /** A question in a dialog. Null when the person steps back. `act` may refuse: its message stays in the dialog. */
 export function ask(o: {
-  title: string; text?: Child; fields?: AskField[]; ok: string; danger?: boolean;
+  title: string; text?: Child; fields?: AskField[]; ok: string; danger?: boolean; only?: boolean;
   act?: (v: Record<string, string>) => Promise<void>;
 }): Promise<Record<string, string> | null> {
   return new Promise((done) => {
@@ -130,7 +130,7 @@ export function ask(o: {
         d.close();
       },
     }, h('h2', null, o.title), o.text ? h('div', { class: 'ask-text' }, o.text) : null, inputs, problem,
-      h('div', { class: 'row end' }, button('Cancel', () => d.close()), ok));
+      h('div', { class: 'row end' }, o.only ? null : button('Cancel', () => d.close()), ok));
     let answer: Record<string, string> | null = null;
     const back = document.activeElement as HTMLElement | null;
     const d: HTMLDialogElement = h("dialog", { onclose: (): void => { d.remove(); back?.focus?.(); done(answer); } }, form);

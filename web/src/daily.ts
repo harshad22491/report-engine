@@ -268,10 +268,11 @@ class DayView {
     const run = async (anyway: boolean) => {
       const f = await app.back.file('generate', { report: d.report, day: d.day, anyway });
       save(f.blob, f.name);
-      f.notes.forEach((n) => note(n));
       this.d = await app.back.call<Day>('day', { report: d.report, day: d.day });
       this.draw();
       note(`${f.name} is ready in your downloads.`, 'good');
+      // These need a person, so they stay until somebody has read them.
+      if (f.notes.length) await ask({ title: 'Look at this in the workbook', text: h('ul', null, f.notes.map((n) => h('li', null, n))), ok: 'I have read it', only: true });
     };
     // A new draw replaces the button, so the wait is shown on the one that was pressed.
     await busy(b, async () => {

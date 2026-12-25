@@ -584,10 +584,7 @@ impl<S: Store> Desk<S> {
             let joins = rows.map(|x| &x.joins);
             let extra = json!({
                 "rule": rule.map(|e| match &r.finding.sql {
-                    Some(w) => match w.columns.iter().find(|c| c.0 == f.heading) {
-                        Some(c) => format!("Column \"{}\" of the SELECT", c.1),
-                        None => "-".into(),
-                    },
+                    Some(w) => written::in_words(w, e).unwrap_or_else(|| "-".into()),
                     None => text::expr(e),
                 }),
                 "exact": match (rows, rule) {
@@ -831,12 +828,12 @@ fn distinct(region: &Region, mut f: Finding) -> (Region, Finding) {
         }
         for x in &mut f.fields {
             let h = x.heading.clone();
-            if let Source::Rule(e) | Source::RuleThenTyped(e) = &mut x.source {
+            if let Source::Rule(e)
+            | Source::RuleThenTyped(e)
+            | Source::Unsure { best: Some(e), .. } = &mut x.source
+            {
                 if w.columns.iter().any(|c| c.0 == h) {
-                    *e = Expr::Col {
-                        alias: WrittenSql::ALIAS.into(),
-                        column: h,
-                    };
+                    written::renamed(e, &h);
                 } else {
                     x.source = Source::Unsure {
                         best: None,
