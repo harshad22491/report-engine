@@ -8,13 +8,16 @@ use rusqlite::types::Value as Lite;
 use serde::{Deserialize, Serialize};
 use source::lite::{self, cell, quote as q, value, Forms};
 use source::plan::{How, Plan, Progress, Step};
-use source::{Catalog, Filter, Read, Source, TableInfo};
-use std::collections::{HashMap, HashSet};
+use source::tally::{self, Changes};
+use source::{Address, Catalog, Filter, Read, Source, TableInfo};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// A table up to here may be read from end to end when no index leads to the dates.
 const WHOLE_ROWS: u64 = 1_000_000;
 const NOTE: &str = "copy.json";
+/// What Tally gave, voucher by voucher.
+pub const TALLY: &str = "tally.db";
 /// A renewal reads the days since the last copy and this many before it: what is entered late or changed in
 /// the first weeks. Older rows stay as they were read.
 const MARGIN: u64 = 35;
@@ -52,6 +55,10 @@ pub struct Note {
     pub whole: DateTime<Utc>,
     /// How it was read, for the next time.
     pub plan: Option<Plan>,
+    /// Of Tally, which says so: what the last reading that found something new brought, and when.
+    pub news: Option<(DateTime<Utc>, Changes)>,
+    /// And the dates whose vouchers changed, with the reading that saw it.
+    pub touched: BTreeMap<NaiveDate, DateTime<Utc>>,
 }
 impl Note {
     pub fn load(dir: &Path) -> Option<Note> {
@@ -286,6 +293,43 @@ pub fn make(
     note.tables = cat.tables.iter().map(|t| t.table.clone()).collect();
     (note.rows, note.read, note.seconds) = (got.rows, got.rows, got.seconds);
     (note.whole, note.plan) = (note.at, Some(plan));
+    keep(dir, note)
+}
+/// All of the books that are open in Tally. What Tally gave before is kept, so only what changed since is
+/// read; `anew` reads everything.
+pub fn of_tally(
+    a: &Address,
+    dir: &Path,
+    old: Option<&Note>,
+    mut note: Note,
+    anew: bool,
+    say: &mut dyn FnMut(String),
+) -> Result<Note, String> {
+    let words = |e: source::Error| super::office::sentence(&e.to_string());
+    note.file = file_name()?;
+    let out = dir.join(&note.file);
+    let mut tell = |t: &str| {
+        say(t.to_string());
+        true
+    };
+    let c = tally::copy(a, &dir.join(TALLY), &out, anew, &mut tell).map_err(words)?;
+    let mut s = source::open(&out.to_string_lossy()).map_err(words)?;
+    for t in s.catalog().map_err(words)?.tables {
+        note.rows += t.rows.unwrap_or(0);
+        note.tables.push(t.name);
+    }
+    (note.read, note.seconds) = (c.new + c.altered + c.masters, c.seconds);
+    let old = old.filter(|o| o.of == note.of);
+    note.whole = old.filter(|_| !c.all).map_or(note.at, |o| o.whole);
+    if let Some(o) = old {
+        (note.news, note.touched) = (o.news.clone(), o.touched.clone());
+    }
+    if !c.all && c.new + c.altered + c.gone + c.masters > 0 {
+        note.touched.extend(c.days.iter().map(|d| (*d, note.at)));
+        note.touched
+            .retain(|_, at| (note.at - *at).num_days() < 400);
+        note.news = Some((note.at, c));
+    }
     keep(dir, note)
 }
 /// The tables that the SELECTs name, and the links between them.

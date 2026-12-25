@@ -85,6 +85,8 @@ fn new_mysql(about: &str) -> bool {
 pub struct SourceDoc {
     pub kind: String,
     pub place: String,
+    /// Of Tally, whose company is `database`: read from this day on, when not from the beginning.
+    pub from: String,
     pub server: String,
     pub port: String,
     pub database: String,
@@ -125,8 +127,51 @@ pub struct DataSide {
     /// Somebody asked for the next copy to be read whole.
     all_again: bool,
     pub quiet: Option<Quiet>,
+    /// Of a folder of exports: the newest file, and what all of them add up to.
+    seen: Option<Seen>,
     /// The last try to renew it went wrong; not tried again at every click.
     failed: Option<(Instant, String)>,
+}
+type Seen = (std::time::SystemTime, u64, usize);
+/// When a file of a folder was written last. Nothing in the folder can be newer than that.
+fn newest(dir: &Path) -> Option<Seen> {
+    let all = std::fs::read_dir(dir).ok()?.flatten();
+    let files = all
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file());
+    files.fold(None, |s: Option<Seen>, m| {
+        let at = m.modified().ok()?;
+        let (t, size, n) = s.unwrap_or((at, 0, 0));
+        Some((t.max(at), size + m.len(), n + 1))
+    })
+}
+/// Which database this is, so that a copy of another one is never taken for it.
+fn of(s: &SourceDoc) -> String {
+    match s.kind.as_str() {
+        "tally" => json!([s.kind, s.server, s.port, s.database, s.from]),
+        _ => json!([s.kind, s.server, s.port, s.database]),
+    }
+    .to_string()
+}
+/// Where Tally answers: this computer and port 9000 unless said otherwise.
+fn tally_at(doc: &SourceDoc) -> Result<source::Address, String> {
+    let or = |s: &str, usual: &str| match s.trim() {
+        "" => usual.to_string(),
+        s => s.to_string(),
+    };
+    let port = or(&doc.port, "9000").parse();
+    let mut options = BTreeMap::new();
+    if !doc.from.is_empty() {
+        options.insert("from".to_string(), doc.from.clone());
+    }
+    Ok(source::Address {
+        scheme: "tally".into(),
+        host: or(&doc.server, "localhost"),
+        port: Some(port.map_err(|_| "The port is a number, usually 9000.")?),
+        database: doc.database.trim().into(),
+        options,
+        ..Default::default()
+    })
 }
 /// While a date is still running its rows still change: a copy of it serves this long.
 const TODAY_SERVES: i64 = 15;
@@ -138,6 +183,13 @@ impl DataSide {
         doc: &SourceDoc,
         password: Option<String>,
     ) -> Result<Box<dyn source::Source>, String> {
+        if doc.kind == "tally" {
+            // Tally itself is only asked when the copy is renewed
+            let n = Note::load(&self.data).filter(|n| n.of == of(doc));
+            let n = n.ok_or("Tally has not been read yet.")?;
+            let place = self.data.join(&n.file);
+            return source::open(&place.to_string_lossy()).map_err(|e| sentence(&e.to_string()));
+        }
         let net = matches!(doc.kind.as_str(), "mssql" | "mysql" | "postgres");
         if !net {
             if doc.place.trim().is_empty() {
@@ -186,6 +238,13 @@ impl DataSide {
         source::open_address(&a).map_err(|e| sentence(&e.to_string()))
     }
     fn source(&mut self) -> Result<&mut Box<dyn source::Source>, String> {
+        // exports that were replaced by newer ones
+        if self.source.kind == "folder" {
+            let now = newest(Path::new(self.source.place.trim()));
+            if now != self.seen {
+                (self.open, self.copy, self.seen) = (None, None, now);
+            }
+        }
         if self.open.is_none() {
             if !self.source.ready {
                 return Err("No database is set up yet.".into());
@@ -226,6 +285,9 @@ impl DataSide {
         day: NaiveDate,
         when: &When,
     ) -> Result<Vec<Made>, String> {
+        if self.tally() {
+            self.mirror(&[], day, false, &mut |_| {})?;
+        }
         if let Some(sql) = self.query(rule, exprs, when)? {
             return self.select(&sql, exprs.len(), day);
         }
@@ -320,18 +382,19 @@ impl DataSide {
             true => Ok(None),
         }
     }
-    /// Which database this is, so that a copy of another one is never taken for it.
     fn of(&self) -> String {
-        let s = &self.source;
-        json!([s.kind, s.server, s.port, s.database]).to_string()
+        of(&self.source)
+    }
+    fn tally(&self) -> bool {
+        self.source.kind == "tally"
     }
     fn needs_copy(&self, sql: &WrittenSql) -> bool {
-        self.on_server() && sql.dialect == "sqlite"
+        (self.on_server() || self.tally()) && sql.dialect == "sqlite"
     }
     fn quiet_now(&self) -> Result<(), String> {
         match self
             .quiet
-            .filter(|q| self.on_server() && q.holds(Clock::now().time()))
+            .filter(|q| (self.on_server() || self.tally()) && q.holds(Clock::now().time()))
         {
             Some(q) => Err(q.say()),
             None => Ok(()),
@@ -356,7 +419,9 @@ impl DataSide {
     ) -> Result<(), String> {
         self.open_mirror();
         let old = self.mirror.as_ref().map(|m| m.1.clone());
-        let known = |n: &Note| more.iter().all(|q| n.queries.contains(&q.text));
+        // of Tally everything is there
+        let tally = self.tally();
+        let known = |n: &Note| tally || more.iter().all(|q| n.queries.contains(&q.text));
         let today = Clock::now().date_naive();
         let serves = |n: &Note| {
             let age = (Utc::now() - n.at).num_minutes();
@@ -395,6 +460,9 @@ impl DataSide {
         more: &[WrittenSql],
         say: &mut dyn FnMut(String),
     ) -> Result<(), String> {
+        if self.tally() {
+            return self.read_tally(old, say);
+        }
         let mut queries = old.map_or(vec![], |n| n.queries.clone());
         let mut gives = old.map_or(vec![], |n| n.gives.clone());
         for q in more {
@@ -445,6 +513,31 @@ impl DataSide {
         match self.mirror {
             Some(_) => Ok(()),
             None => Err("The new copy of the database cannot be opened.".into()),
+        }
+    }
+    fn read_tally(
+        &mut self,
+        old: Option<&Note>,
+        say: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        let at = tally_at(&self.source)?;
+        let note = Note {
+            at: Utc::now(),
+            day: Clock::now().date_naive(),
+            of: self.of(),
+            ..Note::default()
+        };
+        let anew = std::mem::take(&mut self.all_again);
+        let made = mirror::of_tally(&at, &self.data, old, note, anew, say);
+        if made.is_err() {
+            mirror::tidy(&self.data, old.map(|n| n.file.as_str()));
+        }
+        made?;
+        (self.mirror, self.open, self.copy) = (None, None, None);
+        self.open_mirror();
+        match self.mirror {
+            Some(_) => Ok(()),
+            None => Err("The new copy of the books cannot be opened.".into()),
         }
     }
     fn ask(
@@ -685,6 +778,14 @@ impl Engine for DataSide {
         }
     }
     fn copied(&mut self, sql: &WrittenSql) -> Option<Copied> {
+        if self.source.kind == "folder" {
+            let at = self.seen?.0;
+            return Some(Copied {
+                at: at.into(),
+                day: chrono::DateTime::<Clock>::from(at).date_naive(),
+                files: true,
+            });
+        }
         if !self.needs_copy(sql) {
             return None;
         }
@@ -693,7 +794,15 @@ impl Engine for DataSide {
         Some(Copied {
             at: n.at,
             day: n.day,
+            files: false,
         })
+    }
+    fn trouble(&mut self) -> Option<String> {
+        self.failed.as_ref().map(|f| f.1.clone())
+    }
+    fn touched(&mut self, day: NaiveDate) -> Option<chrono::DateTime<Utc>> {
+        self.open_mirror();
+        self.mirror.as_ref()?.1.touched.get(&day).copied()
     }
     fn renew(&mut self) -> Result<(), String> {
         self.open_mirror();
@@ -792,7 +901,7 @@ impl Office {
         let mut side = held(&self.side);
         side.open_mirror();
         let copy = (side.mirror.as_ref().map(|m| &m.1))
-            .map(|n| json!({"at": n.at, "tables": n.tables, "rows": n.rows, "read": n.read, "whole": n.whole, "seconds": n.seconds}));
+            .map(|n| json!({"at": n.at, "tables": n.tables, "rows": n.rows, "read": n.read, "whole": n.whole, "seconds": n.seconds, "news": n.news}));
         Ok(json!({"source": side.source, "quiet": side.quiet, "copy": copy, "books": self.books()}))
     }
     /// Reads everything the definitions need from the server again, also what is older than the last weeks.
@@ -858,6 +967,9 @@ impl Office {
         admin(who)?;
         self.idle()?;
         let f: SourceForm = args(a)?;
+        if f.doc.kind == "tally" {
+            return self.set_tally(who, f.doc);
+        }
         let side = held(&self.side);
         let mut doc = f.doc;
         let same_login = doc.kind == side.source.kind
@@ -902,16 +1014,62 @@ impl Office {
         let to = s.describe();
         // Everybody takes the desk before the data; the other way round two requests wait for each other.
         drop(side);
+        self.use_database(who, doc, to, Some(s))
+    }
+    /// Tally: the list of its open companies is all that is asked now. The books are read when the rules come.
+    fn set_tally(&self, who: &Actor, mut doc: SourceDoc) -> Answer<Json> {
+        doc.from = doc.from.trim().to_string();
+        if !doc.from.is_empty() {
+            let d = ["%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y", "%Y-%m-%d"]
+                .iter()
+                .find_map(|f| NaiveDate::parse_from_str(&doc.from, f).ok());
+            let d = d.ok_or_else(|| Refusal::wrong("Write the date like 01/04/2026."))?;
+            doc.from = d.to_string();
+        }
+        let at = tally_at(&doc).map_err(Refusal::wrong)?;
+        let said = |e: source::Error| Refusal::wrong(sentence(&e.to_string()));
+        let open = source::tally::companies(&at).map_err(said)?;
+        let c = source::tally::choose(&at, &open).map_err(said)?;
+        let date = |words: &str, d: Option<NaiveDate>| {
+            d.map(|d| format!("{words} {}", d.format("%d/%m/%Y")))
+        };
+        let known = [
+            date("books from", c.books_from),
+            date("last voucher on", c.last_voucher).or(Some("no vouchers yet".into())),
+        ];
+        let known: Vec<String> = known.into_iter().flatten().collect();
+        // From now on this company only, whatever else is opened in Tally.
+        doc.database = c.name.clone();
+        doc.place = String::new();
+        doc.about = Some(format!(
+            "Tally answers. “{}”: {}.",
+            c.name,
+            known.join(", ")
+        ));
+        (doc.warning, doc.notice) = (None, None);
+        (doc.ready, doc.has_password) = (true, false);
+        secret::drop(&self.id, &self.data).map_err(Refusal::Broken)?;
+        source::tally::keep_only(&self.data.join(mirror::TALLY), &c).map_err(said)?;
+        let to = doc.about.clone().unwrap_or_default();
+        self.use_database(who, doc, to, None)
+    }
+    fn use_database(
+        &self,
+        who: &Actor,
+        doc: SourceDoc,
+        to: String,
+        open: Option<Box<dyn source::Source>>,
+    ) -> Answer<Json> {
         let mut desk = held(&self.desk);
         let mut side = held(&self.side);
         desk.store.write(vec![
             Op::Doc("source".into(), json!(doc)),
             log(who, now(), "database", None, None, json!({ "to": to })),
         ])?;
-        side.open = Some(s);
-        side.copy = None;
+        side.open = open;
         side.source = doc.clone();
-        (side.mirror, side.failed) = (None, None);
+        side.seen = newest(Path::new(doc.place.trim())).filter(|_| doc.kind == "folder");
+        (side.copy, side.mirror, side.failed) = (None, None, None);
         side.open_mirror();
         if side.mirror.is_none() {
             mirror::tidy(&self.data, None);
@@ -1029,9 +1187,13 @@ impl Office {
         // One copy for all of them.
         let sqls = findings.iter().filter_map(|f| f.sql.as_ref());
         let sqls: Vec<WrittenSql> = sqls.filter(|s| tool.needs_copy(s)).cloned().collect();
+        let tally = tool.tally();
         if !sqls.is_empty() {
             let mut say = |t: String| {
-                held(&self.job).say(format!("Copying the tables these SELECTs need: {t}"))
+                held(&self.job).say(match tally {
+                    true => t,
+                    false => format!("Copying the tables these SELECTs need: {t}"),
+                })
             };
             tool.mirror(&sqls, Clock::now().date_naive(), true, &mut say)?;
         }
@@ -1056,7 +1218,7 @@ impl Office {
             return;
         }
         let mut side = held(&self.side);
-        if !side.on_server() {
+        if !side.on_server() && !side.tally() {
             return;
         }
         side.open_mirror();
@@ -1137,7 +1299,11 @@ impl Office {
     fn search(&self, who: &Actor) -> Result<(), String> {
         // Its own connection, so that the daily work goes on meanwhile.
         let (doc, mut s) = {
-            let side = held(&self.side);
+            let mut side = held(&self.side);
+            if side.tally() {
+                let mut say = |t: String| held(&self.job).say(t);
+                side.mirror(&[], Clock::now().date_naive(), false, &mut say)?;
+            }
             (side.source.clone(), side.connect(&side.source, None)?)
         };
         if !doc.ready {

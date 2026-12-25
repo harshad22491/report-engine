@@ -39,6 +39,14 @@ pub trait Engine {
     fn copied(&mut self, _sql: &WrittenSql) -> Option<Copied> {
         None
     }
+    /// Why the copy could not be made again, when the last try failed.
+    fn trouble(&mut self) -> Option<String> {
+        None
+    }
+    /// When it was seen last that something of this date had changed in the books. None: not known.
+    fn touched(&mut self, _day: NaiveDate) -> Option<DateTime<Utc>> {
+        None
+    }
     /// Make that copy again now.
     fn renew(&mut self) -> Result<(), String> {
         Ok(())
@@ -54,6 +62,8 @@ pub trait Engine {
 pub struct Copied {
     pub at: DateTime<Utc>,
     pub day: NaiveDate,
+    /// Not made by this app: a folder of exports, as old as its newest file.
+    pub files: bool,
 }
 impl Copied {
     /// Made after the date was over, so nothing of it is missing.

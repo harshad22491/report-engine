@@ -2232,6 +2232,7 @@ dependencies = [
  "chrono",
  "csv",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "jetdb",
  "model",

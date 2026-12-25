@@ -81,6 +81,7 @@ class DayView {
       d.generated ? `workbook made ${moment(d.generated.at)} by ${d.generated.by}` : '',
     ].filter(Boolean).join(' · ');
     return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null, this.copied(),
+      d.touched ? h('p', { class: 'warn-box' }, `Vouchers of this date were entered, altered or deleted after its figures were taken (seen ${moment(d.touched)}). The workbook keeps the figures as they were.`, isAdmin() ? ' “Take the figures from the database again” below brings the new ones.' : ' An administrator can take the new ones.') : null,
       d.looked_up_by ? h('p', { class: 'faint' }, `People choose the rows of this report. Add a row, type ${d.looked_up_by.join(' and ')} and save: the database then fills in the other columns it knows.`)
         : !d.rows_from_db ? h('p', { class: 'warn-box' }, d.rows_rule ? 'The rule for the rows of this report is not in use, so nothing comes from the database. ' : 'The engine found no rule for which rows belong in this report, so people add them and type the values. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
   }
@@ -89,10 +90,11 @@ class DayView {
     const { copy } = this.d;
     if (!copy) return null;
     const over = this.d.day < app.status!.today;
+    if (copy.files) return h('p', { class: copy.whole ? 'faint' : 'warn-box' }, `The newest export in the folder is of ${moment(copy.at)}.${copy.whole ? '' : ' What was entered after that is not here.'}`);
     const said = copy.whole ? `The database was read ${moment(copy.at)}.`
       : over ? `The database was read ${moment(copy.at)}, before this date was over. Rows can be missing, so no workbook is made from it.`
         : `The database was read ${moment(copy.at)}. What came in later is not here yet.`;
-    return h('div', { class: copy.whole || !over ? 'row faint' : 'row warn-box' }, h('span', null, said),
+    return h('div', { class: copy.whole || !over ? 'row faint' : 'row warn-box' }, h('span', null, said, copy.trouble && !copy.whole ? ` The last try failed: ${copy.trouble}` : ''),
       button('Read it again', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
         if (!(await this.safe())) return;
         this.d = await app.back.call<Day>('renew', { report: this.d.report, day: this.d.day });
@@ -102,7 +104,7 @@ class DayView {
   }
   none() {
     const { d } = this;
-    return h('div', { class: 'empty small' }, h('p', null, d.door === 'future' ? 'Come back on the day.' : d.rows_from_db ? 'The database has nothing for this report on this date.' : 'No rows yet. Add them by hand.'));
+    return h('div', { class: 'empty small' }, h('p', null, d.door === 'future' ? 'Come back on the day.' : d.copy && !d.copy.whole ? 'Nothing for this report on this date in what was read so far.' : d.rows_from_db ? 'The database has nothing for this report on this date.' : 'No rows yet. Add them by hand.'));
   }
   table() {
     const { d } = this;

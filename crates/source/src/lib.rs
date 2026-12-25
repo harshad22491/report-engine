@@ -30,7 +30,7 @@ mod postgres;
 mod reach;
 mod reader;
 mod sqlite;
-mod tally;
+pub mod tally;
 #[cfg(any(feature = "mssql", feature = "odbc"))]
 mod tsql;
 

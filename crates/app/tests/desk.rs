@@ -464,8 +464,15 @@ struct Copy {
     inner: app::desk::local::Local,
     made: chrono::NaiveDate,
     can_renew: Option<chrono::NaiveDate>,
+    /// The copy is a folder of exports.
+    files: bool,
+    /// Something of every date changed in the books, seen at this moment.
+    touched: Option<chrono::DateTime<chrono::Utc>>,
 }
 impl app::desk::Engine for Copy {
+    fn touched(&mut self, _: chrono::NaiveDate) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.touched
+    }
     fn rows(
         &mut self,
         rule: &model::RowRule,
@@ -497,6 +504,7 @@ impl app::desk::Engine for Copy {
         Some(app::desk::Copied {
             at: at(&self.made.to_string()).at,
             day: self.made,
+            files: self.files,
         })
     }
     fn renew(&mut self) -> Result<(), String> {
@@ -514,14 +522,16 @@ impl app::desk::Engine for Copy {
         Ok(app::desk::Filled::default())
     }
 }
-#[test]
-fn no_workbook_from_a_copy_made_before_the_date_was_over() {
+/// The report with its rows in SQL, read from a copy that was made on 11/08.
+fn from_a_copy() -> (app::desk::Desk<app::desk::store::Memory>, Copy) {
     let o = Office::new();
     let mut desk = o.desk;
     let mut e = Copy {
         inner: o.engine,
         made: day("2026-08-11"),
         can_renew: None,
+        files: false,
+        touched: None,
     };
     let mut f = finding();
     let column = |h: &str| (h.to_string(), h.to_string());
@@ -555,6 +565,11 @@ fn no_workbook_from_a_copy_made_before_the_date_was_over() {
         |_| {},
     )
     .unwrap();
+    (desk, e)
+}
+#[test]
+fn no_workbook_from_a_copy_made_before_the_date_was_over() {
+    let (mut desk, mut e) = from_a_copy();
     let mut ask = |e: &mut Copy, on: &str, method: &str| {
         let a = json!({"report": REPORT, "day": "2026-08-11", "anyway": true});
         match desk.call(e, &clerk(), at(on), method, &a)? {
@@ -582,6 +597,63 @@ fn no_workbook_from_a_copy_made_before_the_date_was_over() {
     // What is in the workbook now does not follow the copy any more.
     let d = ask(&mut e, "2026-08-12", "day").unwrap();
     assert_eq!(d["copy"], Json::Null, "{d}");
+}
+
+#[test]
+fn exports_of_the_date_itself_do_and_older_ones_do_not() {
+    let (mut desk, mut e) = from_a_copy();
+    e.files = true;
+    let mut ask = |e: &mut Copy, day: &str, method: &str| {
+        let a = json!({"report": REPORT, "day": day, "anyway": true});
+        match desk.call(e, &clerk(), at("2026-08-12"), method, &a)? {
+            app::desk::Reply::Json(j) => Ok::<_, Refusal>(j),
+            app::desk::Reply::File(f) => Ok(json!(f.notes)),
+        }
+    };
+    let notes = ask(&mut e, "2026-08-11", "generate").unwrap();
+    assert!(
+        notes[0]
+            .as_str()
+            .unwrap()
+            .contains("written on this date itself"),
+        "{notes}"
+    );
+    e.made = day("2026-08-09");
+    let no = ask(&mut e, "2026-08-10", "generate").unwrap_err();
+    let said = no.json()["error"].as_str().unwrap().to_string();
+    assert!(
+        said.contains("09/08/2026") && said.contains("Export again"),
+        "{said}"
+    );
+}
+#[test]
+fn a_date_whose_vouchers_changed_later_says_so() {
+    let (mut desk, mut e) = from_a_copy();
+    e.made = day("2026-08-12");
+    e.can_renew = Some(day("2026-08-14"));
+    let mut ask = |e: &mut Copy, who: &app::desk::Actor, on: &str, method: &str| {
+        let a = json!({"report": REPORT, "day": "2026-08-11", "anyway": true, "reason": "altered"});
+        match desk.call(e, who, at(on), method, &a).unwrap() {
+            app::desk::Reply::Json(j) => j,
+            app::desk::Reply::File(f) => json!(f.notes),
+        }
+    };
+    // a change before the workbook was made is in it
+    e.touched = Some(at("2026-08-11").at);
+    ask(&mut e, &clerk(), "2026-08-12", "generate");
+    assert_eq!(
+        ask(&mut e, &clerk(), "2026-08-12", "day")["touched"],
+        Json::Null
+    );
+    e.touched = Some(at("2026-08-13").at);
+    let d = ask(&mut e, &clerk(), "2026-08-13", "day");
+    assert!(d["touched"].is_string(), "{d}");
+    // the new figures are taken, and nothing is left to say
+    ask(&mut e, &boss(), "2026-08-14", "refresh");
+    assert_eq!(
+        ask(&mut e, &clerk(), "2026-08-14", "day")["touched"],
+        Json::Null
+    );
 }
 
 /// The page's own engine, but its finished workbook turns out wrong when it is read back.

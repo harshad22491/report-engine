@@ -13,10 +13,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// A table before its columns have a kind.
+#[derive(Default)]
 pub(crate) struct Raw {
     pub name: String,
     pub columns: Vec<String>,
+    /// What is known about them; the others are told from what stands in them.
+    pub kinds: Vec<Option<Kind>>,
     pub rows: Vec<Vec<Value>>,
+}
+impl Raw {
+    fn kind(&self, c: usize) -> Option<Kind> {
+        self.kinds.get(c).copied().flatten()
+    }
 }
 
 pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
@@ -28,7 +36,7 @@ pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
         files.push(path.to_path_buf());
     }
     let mut raws = Vec::new();
-    let mut tally = crate::tally::Tally::default();
+    let mut tally = None;
     for f in &files {
         let stem = f.file_stem().unwrap_or_default().to_string_lossy();
         let stem = stem.trim();
@@ -44,7 +52,12 @@ pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
                 let text = decode(&std::fs::read(f).map_err(|e| shut(f, e))?);
                 let head: String = text.chars().take(4000).collect();
                 if crate::tally::looks_like(&head) {
-                    tally.take(&text)?;
+                    if tally.is_none() {
+                        tally = Some(crate::tally::Kept::nowhere()?);
+                    }
+                    if let Some(t) = &mut tally {
+                        t.file(&text).map_err(|e| shut(f, e))?;
+                    }
                 }
                 vec![]
             }
@@ -52,7 +65,9 @@ pub fn open(path: &Path) -> Result<Reader<Sqlite>> {
         };
         raws.extend(one.into_iter().filter(|r| !r.columns.is_empty()));
     }
-    raws.extend(tally.done());
+    if let Some(t) = tally.filter(|t| !t.is_empty().unwrap_or(true)) {
+        raws.extend(t.tables()?);
+    }
     if raws.is_empty() {
         return Err(Error::Open(format!(
             "no CSV or Excel tables in {}",
@@ -217,8 +232,7 @@ fn headed(name: String, mut rows: Vec<Vec<Value>>, comma: bool) -> Raw {
     let Some(at) = at else {
         return Raw {
             name,
-            columns: vec![],
-            rows: vec![],
+            ..Raw::default()
         };
     };
     let head = rows[at].clone();
@@ -260,6 +274,7 @@ fn headed(name: String, mut rows: Vec<Vec<Value>>, comma: bool) -> Raw {
         name,
         columns,
         rows,
+        ..Raw::default()
     };
     if comma {
         // `1.234,50` everywhere: settle these columns here
@@ -385,12 +400,15 @@ fn order_of(rows: &[Vec<Value>], c: usize) -> Option<Order> {
 
 /// Put raw tables into an in-memory database with declared types.
 pub(crate) fn lay_out(raws: Vec<Raw>) -> Result<Connection> {
+    let con = Connection::open_in_memory().map_err(|e| Error::Open(e.to_string()))?;
+    lay_out_in(con, raws)
+}
+pub(crate) fn lay_out_in(mut con: Connection, raws: Vec<Raw>) -> Result<Connection> {
     let fail = |e: rusqlite::Error| Error::Open(e.to_string());
-    let mut con = Connection::open_in_memory().map_err(fail)?;
     // one export program writes all its dates the same way: a column in doubt follows the others
     let mut votes = (0, 0);
     for r in &raws {
-        for c in 0..r.columns.len() {
+        for c in (0..r.columns.len()).filter(|c| r.kind(*c).is_none()) {
             match order_of(&r.rows, c) {
                 Some(Order::Mdy) => votes.1 += 1,
                 Some(_) => votes.0 += 1,
@@ -413,7 +431,10 @@ pub(crate) fn lay_out(raws: Vec<Raw>) -> Result<Connection> {
             k += 1;
         }
         let kinds: Vec<As> = (0..raw.columns.len())
-            .map(|c| kind_of_column(&raw.rows, c, order_of(&raw.rows, c).unwrap_or(usual)))
+            .map(|c| match raw.kind(c) {
+                Some(k) => As::Keep(k),
+                None => kind_of_column(&raw.rows, c, order_of(&raw.rows, c).unwrap_or(usual)),
+            })
             .collect();
         let q = |n: &str| crate::reader::name(Dialect::Sqlite, n);
         let mut defs = Vec::new();

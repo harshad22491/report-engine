@@ -29,7 +29,7 @@ Everything here was run on Linux against made-up companies, except what is marke
        GRANT USAGE ON SCHEMA public TO report_reader;
        GRANT SELECT ON ALL TABLES IN SCHEMA public TO report_reader;
 
-   Also the server's name, port and database name. On SQL Server older than 2012, `ALTER ROLE` is `EXEC sp_addrolemember 'db_datareader', 'report_reader'` **[untested]**.
+   Tally: no login; see "When the client's books are in Tally". Else also the server's name, port and database name. On SQL Server older than 2012, `ALTER ROLE` is `EXEC sp_addrolemember 'db_datareader', 'report_reader'` **[untested]**.
 2. **The old Excel files**, as staff keep them, with at least four months of entries: the latest quarter of the dates is kept aside for the check. The current file must be `.xlsx` or `.xlsm`. An `.xls` or `.xlsb` can be read but not filled: save it as `.xlsx` first.
 3. **One person who fills the files**, for 30 minutes in the afternoon.
 4. **A written yes**, if an AI may see their data. An email is enough:
@@ -107,7 +107,7 @@ Build the Windows program on Linux (compiles, with ODBC in it; needs `gcc-mingw-
 3. Start it. The browser shows `http://127.0.0.1:4870`. The page opens on this PC only, not from other PCs.
 4. The first page asks for the company, your name and a password of at least 10 characters. That makes you the administrator.
 5. **Set up**, part 1: kind of database, server, name, password, then Connect. If it cannot connect, it says within half a minute what to check. A yellow box says when the connection is not encrypted or uses old encryption. The password goes to Windows' own store, for the Windows user who is signed in: always start the app as that user.
-6. Open "Hours to leave the server alone" and fill in the busy hours.
+6. Open "Hours to leave the server alone, and the last copy" and fill in the busy hours.
 7. **Set up**, part 2: add the same Excel files that you gave to `engine open`. Part 3: Load definitions, and choose `proven.json`. The app tests every rule again here.
 
 A second company on one PC: a second folder, started with `--data C:\ReportEngine\other --port 4871`.
@@ -125,6 +125,58 @@ Then **Daily work**: choose yesterday, type the open cells, Save, **Generate wor
 
 Definitions written on the copy of part 3 are SQLite. The app then keeps a copy of its own on the client's PC, with the needed tables only: the screen says when it was read, and no workbook is made from a copy older than the date. (Definitions written in the server's own language ask the server for each day.) Each day it reads small tables whole and the last five weeks of the big ones; once a week it reads everything. If somebody changes an older row of a big table, it can take up to a week to be seen; "Read everything again" on Set up brings it at once.
 
+## When the client's books are in Tally
+Tally has no login and no tables. The engine reads it in one of two ways and lays the books out as plain tables, the same tables from both. The rest of this page stays as it is; only parts 1, 3 and 6 change as written here.
+
+| | While Tally is open (best) | From exported files |
+|---|---|---|
+| Needs | Tally running with the company open, on the same PC or in the same network | Somebody who exports every day |
+| New, altered and deleted vouchers | read by themselves each morning | only when somebody exports again |
+| First reading | minutes; Tally is slow for others meanwhile | seconds |
+
+### Switch it on in Tally
+1. On the PC where Tally runs: F1 (Help) > Settings > Connectivity > Client/Server configuration. "TallyPrime acts as": **Both**. Port: **9000**. Accept, and let Tally start again.
+2. Open the company and leave Tally at its first screen. While Tally shows a message or a question it may not answer.
+3. From another PC, their IT must let port 9000 through the Windows firewall, for that one PC only. The port has no password: whoever reaches it can read the books, and change them. Never open it to the internet.
+
+The engine sends Tally nothing but requests to export. All of them go through one place in the program that refuses anything else, and a test checks every request.
+
+### Copy the books (instead of part 3)
+    engine copy --db tally://PC:9000
+    engine copy --db "tally://PC:9000/Company name" --out copy.db
+
+The first names the companies that are open and reads no voucher. The second reads all books of one company; `--from 2025-04-01` begins later, with the balances of that day. Do it outside their busy hours. If it stops, the same command goes on where it was. Run it again another day and it reads only what changed. `copy.db.tally` beside the copy is what Tally gave: it holds the client's books, so delete it with the copy.
+
+From files instead: in Tally, export **All Masters** and the **Day Book**, from the first day of the books, as **XML**, into one empty folder. Give that folder in place of the address: `engine copy --db EXPORTS --out copy.db`. Then `engine open --db copy.db ...` as in part 3.
+
+### What the AI must know about the tables
+Put this into the work folder's notes:
+- `voucher.voucher_class` is Tally's own kind (Sales, Purchase, Receipt, ...), whatever the company calls its voucher types in `voucher_type`.
+- Amounts keep Tally's sign: **minus is debit**. `debit` and `credit` hold the same without a sign. In a sale the lines of goods are plus, in a purchase minus.
+- Quantities have no sign; `direction` is `in` or `out`. Godowns and batches are in `voucher_batch`, one line for each.
+- **Cancelled** vouchers are in `voucher` with `is_cancelled = 'Yes'` and without lines. **Optional** ones are not in the books; they stand only in `voucher_optional`.
+- `affects_accounts` is `No` for orders, delivery notes and the like. Leave them out of money.
+- In `voucher_cost` every cost category adds up to the whole amount: choose one category before you add.
+- A physical stock voucher is a count, not a movement.
+- `hsn` and `gst_rate` say from which date they hold.
+- There are no closing balances. Add the opening and the movements to the date.
+
+### In the app (instead of steps 5 and 6 of part 6)
+- **Kind: "Tally, while it is open"**, the computer, the port and the company's name. From then on the app reads that set of books only; if another company is open, it says so and reads nothing.
+- Or **"Folder of CSV, Excel or Tally XML exports"**. Every day somebody exports into the same folder, replacing the old files, after the day's work is done. The app makes no workbook for a date that is newer than the files. A voucher deleted in Tally is gone only after its Day Book was exported again.
+- With Tally open, the first look at a new date reads what changed. "Hours to leave the server alone, and the last copy" shows how many vouchers were new, altered and gone.
+- If Tally is closed in the morning, the page says so. Open the company and press "Read it again".
+- If somebody alters or deletes a voucher of a date whose workbook is made, that date says so. The workbook keeps its figures until an administrator takes the new ones.
+
+### Untested against a real Tally
+**All of this chapter.** It was walked through from the first copy to the month end against a stand-in that answers as Tally's documentation describes (two years, 18,000 vouchers), never against the program itself. At the first Tally client, before anything else, compare one month of the copy with Tally's own Sales Register, Trial Balance and Stock Summary. Look at these first:
+- how long the first reading takes; a guess is ten minutes for 18,000 vouchers. Tally stands still for the others while it answers;
+- opening bills and opening batches, HSN and GST rates;
+- units such as "2 Box 5 Nos", and amounts in another currency;
+- fields the company added itself (TDL): in files they come along, over the port perhaps not;
+- Tally.ERP 9 (the menu is F12 > Advanced Configuration), Tally on a server with several users, and a company that was split by year. After a split, connect again;
+- Tally in Education mode takes only the 1st, 2nd and 31st as last day: do not test with it.
+
 ## 8. When a report or a column stays open
 - **One column is NOT SURE.** Load the report anyway. The app shows the column as "waiting" and people type it, as they do now. Tell the client which one it is.
 - **The rows are NOT ACCEPTED.** The report gives no rows in the app, however right its columns are. Leave that file as it was. The usual cause is a condition nobody wrote down: a branch, a type, a status, another date. Show the person five missing and five extra rows and ask what they have in common.
@@ -141,4 +193,4 @@ To change a rule later: change the `.sql` in the work folder, `engine prove`, lo
 - Leave a page with your phone number, the names of the administrators, and which columns are typed.
 
 ## Not tested yet
-A real Windows PC, encrypted connections from Windows, "Sign in as the Windows user", SQL Server before 2017 (2017 was tested at compatibility level 110 and with TLS 1.0 only), the ODBC way on Windows, tables of more than 1.5 million rows with `engine copy` and of many millions through the daily copy, and the time a real client takes.
+A real Tally, a real Windows PC, encrypted connections from Windows, "Sign in as the Windows user", SQL Server before 2017 (2017 was tested at compatibility level 110 and with TLS 1.0 only), the ODBC way on Windows, tables of more than 1.5 million rows with `engine copy` and of many millions through the daily copy, and the time a real client takes.

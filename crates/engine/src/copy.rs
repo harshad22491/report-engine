@@ -14,7 +14,10 @@ engine copy --db PLACE --out FILE.db --all     copy it into one file, to write d
      limits: --rows 2000000 of a table  --gb 4 in all  --seconds 60 for a question  --pause 0.5 after one
      --not 09:00-13:00 (again and again): hours in which nothing is asked
      --whole T: read a big table from end to end  --leave T.COLUMN: leave a column out
-     Passwords are never read. Stopped? The same command goes on where it was; on a finished copy it adds tables.";
+     Passwords are never read. Stopped? The same command goes on where it was; on a finished copy it adds tables.
+engine copy --db tally://PC:9000               the companies that are open in Tally; no voucher is read
+engine copy --db \"tally://PC:9000/Company\" --out FILE.db    all its books; again: only what changed since
+     --from DATE: from this day on, with the balances of that day  --anew: read everything again";
 
 const VALUES: [&str; 14] = [
     "--db",
@@ -110,10 +113,82 @@ fn want(a: &[String]) -> Res<Want> {
     })
 }
 
+/// Tally has no tables to choose from and no server that could be spared: all books come, once, and then only
+/// what changed. What was read is kept beside the copy.
+fn tally(a: &[String], place: &str) -> Res<()> {
+    let mut i = 1;
+    while i < a.len() {
+        i += match a[i].as_str() {
+            "--all" | "--anew" => 1,
+            "--db" | "--out" | "--from" => 2,
+            x => return Err(format!("{x} is not for Tally\n\n{HELP}")),
+        };
+    }
+    let mut at = source::Address::parse(place).map_err(|e| e.to_string())?;
+    if let Some(d) = arg(a, "--from") {
+        at.options.insert("from".into(), day(&d)?.to_string());
+    }
+    let date = |d: Option<chrono::NaiveDate>| d.map_or("?".into(), |d| d.to_string());
+    let Some(out) = arg(a, "--out") else {
+        let open = source::tally::companies(&at).map_err(|e| e.to_string())?;
+        for c in &open {
+            println!(
+                "{}\tbooks from {}\tlast voucher {}",
+                c.name,
+                date(c.books_from),
+                date(c.last_voucher)
+            );
+        }
+        println!(
+            "\n{} companies are open in Tally. No voucher was read.",
+            open.len()
+        );
+        return Ok(());
+    };
+    let out = Path::new(&out);
+    let (kept, half) = (keep::beside(out, ".tally"), keep::beside(out, ".part"));
+    let _ = std::fs::remove_file(&half);
+    let t = Instant::now();
+    let mut tell = |s: &str| {
+        if s.contains(": ") || !s.contains("Tally") {
+            eprintln!("{:>6.0} s  {s}", t.elapsed().as_secs_f64());
+        }
+        true
+    };
+    let anew = a.iter().any(|x| x == "--anew");
+    let c = source::tally::copy(&at, &kept, &half, anew, &mut tell)
+        .map_err(|e| format!("{e}\nWhat was read is kept; the same command goes on from there."))?;
+    std::fs::rename(&half, out).map_err(|e| format!("{}: {e}", out.display()))?;
+    match c.all {
+        true => println!("{}: all {} vouchers read, {:.0} s.", c.company, c.vouchers, c.seconds),
+        false => println!(
+            "{}: {} vouchers. Since the last time {} new, {} altered, {} deleted, and {} ledgers, items or other masters changed; {:.0} s.",
+            c.company, c.vouchers, c.new, c.altered, c.gone, c.masters, c.seconds
+        ),
+    }
+    println!("Written to {}. What Tally gave is kept in {}, so that next time only what changed is read. Both hold the client's data: keep them on this computer, and delete them when the work is done.", out.display(), kept.display());
+    Ok(())
+}
+
 pub fn copy(a: &[String]) -> Res<()> {
-    let want = want(a)?;
-    let all = a.iter().any(|x| x == "--all");
     let place = need(a, "--db")?;
+    if place.trim().to_lowercase().starts_with("tally://") {
+        return tally(a, place.trim());
+    }
+    let mut want = want(a)?;
+    if !place.contains("://") && !place.starts_with("odbc:") {
+        // a file or folder on this computer: nobody to be spared, and nothing to be left out
+        if !["--from", "--months", "--books"]
+            .iter()
+            .any(|x| arg(a, x).is_some())
+        {
+            want.from = Want::default().from;
+        }
+        if arg(a, "--pause").is_none() {
+            want.pause = 0.0;
+        }
+    }
+    let all = a.iter().any(|x| x == "--all");
     let open = || source::open(&place);
     let clock = || chrono::Local::now().time();
     let say = |s: &str| eprintln!("{s}");

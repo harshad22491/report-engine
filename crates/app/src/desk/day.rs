@@ -15,6 +15,9 @@ pub struct Frozen {
     pub at: DateTime<Utc>,
     #[serde(default)]
     pub times: u32,
+    /// When the rows were taken from the database, which can be later than the first workbook.
+    #[serde(default)]
+    pub taken: Option<DateTime<Utc>>,
 }
 /// One row as the database gives it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -63,6 +66,9 @@ struct Sheet {
     until: NaiveDate,
     /// The rows are read from a copy of the database, this one.
     copy: Option<Copied>,
+    /// The workbook is made, and later something of this date changed in the books.
+    touched: Option<DateTime<Utc>>,
+    trouble: Option<String>,
 }
 struct Line {
     key: String,
@@ -312,6 +318,9 @@ impl<S: Store> Desk<S> {
             Some(w) => engine.copied(w),
             None => None,
         };
+        let taken = frozen.as_ref().map(|f| f.taken.unwrap_or(f.at));
+        let touched = taken.and_then(|t| engine.touched(day).filter(|at| *at > t));
+        let trouble = copy.and_then(|_| engine.trouble());
         // Where people choose the rows, what the database gave is only looked up below.
         let (from_db, to_look_up) = match use_.by_people() {
             true => (vec![], from_db),
@@ -380,6 +389,8 @@ impl<S: Store> Desk<S> {
             rows,
             frozen,
             copy,
+            touched,
+            trouble,
         };
         (sheet.door, sheet.until) = door(day, now.today, self.company()?.late_days);
         if sheet.report.old_days.contains(&day) {
@@ -467,7 +478,8 @@ impl<S: Store> Desk<S> {
             "looked_up_by": s.use_.basis.as_ref().and_then(Basis::written).filter(|w| w.rows_by_people).map(|w| &w.key),
             "generated": s.frozen.as_ref().map(|f| json!({"by": f.by, "at": f.at, "times": f.times})),
             "workbook": r.workbook,
-            "copy": s.copy.map(|c| json!({"at": c.at, "whole": c.after(day)})),
+            "copy": s.copy.map(|c| json!({"at": c.at, "whole": c.after(day), "files": c.files, "trouble": s.trouble})),
+            "touched": s.touched,
         })
     }
 
@@ -788,6 +800,7 @@ impl<S: Store> Desk<S> {
             by: old.by,
             at: old.at,
             times: old.times,
+            taken: Some(now.at),
         };
         self.store.write(vec![
             Op::Doc(frozen_name(&q.report, day), json!(new)),
@@ -815,13 +828,17 @@ impl<S: Store> Desk<S> {
         if !s.rows.iter().any(Line::counts) {
             return Err(Refusal::Conflict("There are no rows on this date.".into()));
         }
-        if let Some(c) = s
-            .copy
-            .filter(|c| !c.after(day) && (c.day < day || day < now.today))
-        {
+        // Exports are often made when the day's work is done; those get a remark below.
+        let short = |c: &Copied| !c.after(day) && (c.day < day || !c.files && day < now.today);
+        if let Some(c) = s.copy.filter(short) {
+            let on = wire::say(&Value::Date(c.day), self.company()?.dates);
+            if c.files {
+                return Err(Refusal::Conflict(format!(
+                    "The exports in the folder were last written on {on}, before this date. Export again into the same folder first."
+                )));
+            }
             return Err(Refusal::Conflict(format!(
-                "The copy of the database was made on {}, before this date was over, so rows can be missing. Press “Read it again” first.",
-                wire::say(&Value::Date(c.day), self.company()?.dates)
+                "The copy of the database was made on {on}, before this date was over, so rows can be missing. Press “Read it again” first."
             )));
         }
         let homeless = (0..s.report.fields.len()).find(|f| {
@@ -862,13 +879,20 @@ impl<S: Store> Desk<S> {
             Err(NoFile::Broken(s)) => return Err(Refusal::Broken(s)),
             Err(NoFile::Stopped(f)) => return Err(self.stopped(who, now, &q.report, day, &f)?),
         };
-        if s.copy.is_some_and(|c| !c.after(day)) {
-            out.notes.push(
+        match s.copy.filter(|c| !c.after(day)) {
+            Some(c) if c.files && day < now.today => out.notes.push(
+                "The exports in the folder were written on this date itself: what was entered after that is not in the workbook."
+                    .into(),
+            ),
+            Some(_) => out.notes.push(
                 "This date is not over yet: what is entered later today is not in the workbook."
                     .into(),
-            );
+            ),
+            None => {}
         }
+        let taken = s.frozen.as_ref().map(|f| f.taken.unwrap_or(f.at));
         let kept = Frozen {
+            taken: taken.or(s.copy.map(|c| c.at)).or(Some(now.at)),
             times: s.frozen.as_ref().map_or(0, |f| f.times) + 1,
             by: who.name.clone(),
             at: now.at,

@@ -139,12 +139,21 @@ function dropZone(id: string, accept: string, take: (f: Iterable<File>) => void)
 }
 
 // ------------------------------------------------------------ the local app
-interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; notice: string | null; ready: boolean }
-interface Copied { at: string; tables: string[]; rows: number; read: number; whole: string; seconds: number }
+interface Source { kind: string; place: string; from: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; notice: string | null; ready: boolean }
+interface News { new: number; altered: number; gone: number; masters: number; days: string[] }
+interface Copied { at: string; tables: string[]; rows: number; read: number; whole: string; seconds: number; news: [string, News] | null }
+/** Tally says itself what changed, so the whole books are kept and only that is read. */
+function ofTally(c: Copied) {
+  const [at, n] = c.news ?? [];
+  const days = n?.days ?? [];
+  return [h('p', { class: 'faint' }, `Tally was read last ${moment(c.at)}, everything on ${moment(c.whole)}. Since then only what changed is read.`),
+    n ? h('p', { class: 'faint' }, `Last changes, seen ${moment(at!)}: ${plural(n.new, 'new voucher')}, ${n.altered} altered, ${n.gone} deleted${n.masters ? `, and ${plural(n.masters, 'ledger, item or other master', 'ledgers, items or other masters')}` : ''}.`
+      + (days.length ? ` Their dates: ${days.slice(-12).map(day).join(', ')}${days.length > 12 ? ` and ${days.length - 12} earlier` : ''}.` : '')) : null];
+}
 const copied = (c: Copied) =>
   `Last copy: ${moment(c.at)}, ${plural(c.tables.length, 'table')}, ${plural(c.rows, 'row')}. The server gave ${plural(c.read, 'row')} of them in ${Math.max(1, Math.round(c.seconds))} s. Everything was read on ${moment(c.whole)}, and is again after a week.`;
 interface SetupInfo { source: Source; books: BookFile[]; quiet: { from: string; to: string } | null; copy: Copied | null }
-const kinds: [string, string][] = [['mssql', 'SQL Server'], ['mysql', 'MySQL or MariaDB'], ['postgres', 'PostgreSQL'], ['sqlite', 'SQLite file'], ['folder', 'Folder of CSV or Excel exports']];
+const kinds: [string, string][] = [['mssql', 'SQL Server'], ['mysql', 'MySQL or MariaDB'], ['postgres', 'PostgreSQL'], ['tally', 'Tally, while it is open'], ['sqlite', 'SQLite file'], ['folder', 'Folder of CSV, Excel or Tally XML exports']];
 async function appStart(root: HTMLElement, http: Http) {
   if (!app.status!.user.admin) return fill(root, h('div', { class: 'empty' }, h('h2', null, 'Set up'), h('p', null, 'Only an administrator can change the set-up.')));
   const info = await http.post<SetupInfo>('setup/info');
@@ -160,43 +169,52 @@ async function appStart(root: HTMLElement, http: Http) {
   const user = input('user', 'User name', s.user);
   const password = input('password', 'Password', '', { type: 'password', autocomplete: 'new-password', placeholder: s.has_password ? 'saved; type only to change' : '' });
   const place = input('place', 'File or folder on this computer', s.place, { placeholder: 'C:\\Data\\shop.sqlite' });
+  const since = input('from', 'Read from this day on (optional)', s.from ? day(s.from) : '', { placeholder: 'from the beginning of the books' });
+  const tally = h('p', { class: 'faint' }, 'Tally must be open with the company loaded. In Tally: F1 (Help) > Settings > Connectivity > Client/Server configuration, “TallyPrime acts as” Both, port 9000. Leave the server empty when Tally runs on this computer. The app only asks for exports; it cannot change anything in Tally.');
   const tick = (id: string, label: string, hint: string, on: boolean) => {
     const box = h('input', { id: 'db-' + id, type: 'checkbox', checked: on, onchange: () => sync() });
     return { box, field: h('label', { class: 'tick', for: 'db-' + id }, box, h('span', null, label, h('span', { class: 'faint small' }, hint))) };
   };
   const windows = tick('windows', 'Sign in as the Windows user', 'No name or password here: the database knows the person who runs this app.', s.windows);
   const trust = tick('trust', 'Accept the server’s own certificate', 'Tick only when connecting fails because of the certificate, and the server is in your own network.', s.trust);
-  const net = h('div', { class: 'fields' }, server.field, port.field, database.field, windows.field, user.field, password.field, trust.field);
+  const net = h('div', { class: 'fields' }, tally, server.field, port.field, database.field, since.field, windows.field, user.field, password.field, trust.field);
   const hour = (id: string, label: string, t?: string) => input(id, label, (t ?? '').slice(0, 5), { placeholder: 'hh:mm', size: 6, class: 'short' });
   const from = hour('quiet-from', 'From', info.quiet?.from), until = hour('quiet-to', 'Until', info.quiet?.to);
-  const quiet = h('details', { class: 'quiet-hours', open: !!info.quiet }, h('summary', null, 'Hours to leave the server alone'),
+  const quiet = h('details', { class: 'quiet-hours', open: !!info.quiet }, h('summary', null, 'Hours to leave the server alone, and the last copy'),
     h('p', { class: 'faint' }, 'In these hours no table is copied from the server and no search starts. Leave both empty for none.'),
     h('div', { class: 'row hours' }, from.field, until.field, button('Save hours', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
       info.quiet = (await http.post<SetupInfo>('setup/quiet', { from: from.box.value, to: until.box.value })).quiet;
       note(info.quiet ? 'The hours are saved.' : 'No hours are set now.', 'good');
     }))),
-    info.copy ? h('p', { class: 'faint' }, copied(info.copy)) : null,
+    info.copy ? (s.kind === 'tally' ? ofTally(info.copy) : h('p', { class: 'faint' }, copied(info.copy))) : null,
     info.copy ? button('Read everything again', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
       await http.post<SetupInfo>('setup/copy', {});
       note('Everything was read again.', 'good');
       app.redraw();
     }), { class: 'small' }) : null);
-  const isNet = () => ['mssql', 'mysql', 'postgres'].includes(kind.value);
+  const isTally = () => kind.value === 'tally';
+  const isNet = () => ['mssql', 'mysql', 'postgres', 'tally'].includes(kind.value);
+  const label = (f: HTMLElement, t: string) => { f.querySelector('label')!.textContent = t; };
   const sync = () => {
     net.hidden = !isNet();
     quiet.hidden = !isNet();
     place.field.hidden = isNet();
     windows.field.hidden = kind.value !== 'mssql';
-    user.field.hidden = password.field.hidden = kind.value === 'mssql' && windows.box.checked;
+    tally.hidden = since.field.hidden = !isTally();
+    trust.field.hidden = isTally();
+    label(server.field, isTally() ? 'Computer with Tally (optional)' : 'Server');
+    label(database.field, isTally() ? 'Company, as its name stands in Tally' : 'Database');
+    user.field.hidden = password.field.hidden = isTally() || kind.value === 'mssql' && windows.box.checked;
   };
   sync();
   const said = h('div', { 'aria-live': 'polite' }, s.about ? connected(s) : null);
   const connect = button('Connect', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
     fill(said, h('p', { class: 'faint' }, 'Trying…'));
     try {
-      const n = await http.post<Source>('setup/database', { kind: kind.value, server: server.box.value, port: port.box.value, database: database.box.value, user: user.box.value, password: password.box.value, trust: trust.box.checked, windows: kind.value === 'mssql' && windows.box.checked, place: place.box.value });
+      const n = await http.post<Source>('setup/database', { kind: kind.value, server: server.box.value, port: port.box.value, database: database.box.value, user: user.box.value, password: password.box.value, trust: trust.box.checked, windows: kind.value === 'mssql' && windows.box.checked, place: place.box.value, from: isTally() ? since.box.value : '' });
       password.box.value = '';
       info.source = n;
+      if (isTally()) database.box.value = n.database;
       fill(said, connected(n));
     } catch (e) {
       fill(said, h('p', { class: 'problem', role: 'alert' }, (e as Error).message));

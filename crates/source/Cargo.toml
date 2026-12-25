@@ -15,6 +15,7 @@ csv = "1.4"
 calamine = { version = "0.40", features = ["chrono"] }
 encoding_rs = "0.8"
 quick-xml = "0.42"
+flate2 = "1"
 jetdb = "0.4"
 
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "chrono", "native-tls", "sql-browser-tokio"], optional = true }
