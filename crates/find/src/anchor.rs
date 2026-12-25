@@ -279,19 +279,14 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
     if attrs.is_empty() {
         return None;
     }
-    let keys_of = |a: &Attr| -> Vec<Key> {
-        let k = db.col(frame.nodes[a.node].table, a.col);
-        frame.rows[a.node]
-            .iter()
-            .map(|r| {
-                if *r == NONE {
-                    BLANK
-                } else {
-                    k.key(*r as usize)
-                }
-            })
-            .collect()
+    // looked up where it is asked for: written out for every row of a long table they would fill the memory
+    let key_at = |a: &Attr, r: usize| -> Key {
+        match frame.rows[a.node][r] {
+            NONE => BLANK,
+            r => db.col(frame.nodes[a.node].table, a.col).key(r as usize),
+        }
     };
+    let keys_of = |a: &Attr| -> Vec<Key> { (0..frame.n).map(|r| key_at(a, r)).collect() };
     let probes = |list: &[Attr], most: usize| -> Vec<(usize, Index)> {
         let mut o: Vec<&Attr> = list.iter().collect();
         o.sort_by(|a, b| (b.w * b.rate).total_cmp(&(a.w * a.rate)));
@@ -315,7 +310,7 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
     };
     let vote = |r: usize,
                 probes: &[(usize, Index)],
-                by: &[Vec<(Vec<Key>, f32)>],
+                by: &[Vec<(&Attr, f32)>],
                 out: &mut Vec<u32>|
      -> f32 {
         let mut cand: Vec<u32> = vec![];
@@ -338,9 +333,9 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
             for (f, a) in by.iter().enumerate() {
                 if y[f] != BLANK {
                     let mut m = 0f32;
-                    for (k, w) in a {
-                        if k[c as usize] == y[f] {
-                            m = m.max(*w);
+                    for (a, w) in a {
+                        if *w > m && key_at(a, c as usize) == y[f] {
+                            m = *w;
                         }
                     }
                     s += m;
@@ -367,10 +362,9 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
         if pr.is_empty() {
             return None;
         }
-        let cols: Vec<Vec<Key>> = attrs.iter().map(&keys_of).collect();
-        let mut by: Vec<Vec<(Vec<Key>, f32)>> = vec![vec![]; reg.f.len()];
-        for (a, k) in attrs.iter().zip(&cols) {
-            by[a.f].push((k.clone(), a.w));
+        let mut by: Vec<Vec<(&Attr, f32)>> = vec![vec![]; reg.f.len()];
+        for a in &attrs {
+            by[a.f].push((a, a.w));
         }
         let mut hit = vec![0f32; attrs.len()];
         let mut seen = vec![0f32; attrs.len()];
@@ -383,7 +377,7 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
                 let y = reg.f[a.f].keys[*r];
                 if y != BLANK {
                     seen[i] += 1.0;
-                    hit[i] += out.iter().filter(|c| cols[i][**c as usize] == y).count() as f32
+                    hit[i] += out.iter().filter(|c| key_at(a, **c as usize) == y).count() as f32
                         / out.len() as f32;
                 }
             }
@@ -406,10 +400,8 @@ fn anchor_but(db: &Db, reg: &Reg, hits: &Hits, t: usize, but: Option<usize>) -> 
     if pr.is_empty() {
         return None;
     }
-    let mut by: Vec<Vec<(Vec<Key>, f32)>> = vec![vec![]; reg.f.len()];
-    attrs
-        .iter()
-        .for_each(|a| by[a.f].push((keys_of(a), a.w * a.rate)));
+    let mut by: Vec<Vec<(&Attr, f32)>> = vec![vec![]; reg.f.len()];
+    attrs.iter().for_each(|a| by[a.f].push((a, a.w * a.rate)));
     let got = par(reg.n(), |r| {
         let mut out = vec![];
         let b = vote(r, &pr, &by, &mut out);

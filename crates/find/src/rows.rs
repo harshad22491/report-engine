@@ -491,6 +491,15 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
     let want = good.iter().filter(|g| **g).count().max(1);
     let mut filter = filter;
     if extra * 100 > hit.max(1) * 2 && !db.time.late() {
+        // the strangers that are left, all of them, with what is known one step further away
+        if let Some((p, h, e)) = closer(db, a.table, &filter, &days, &there) {
+            let (h, e) = (h * want as f64, e * want as f64);
+            if h >= hit as f64 * 0.97 && e * 2.0 < extra as f64 {
+                (filter, hit, extra) = (p, h.round() as usize, e.round() as usize);
+            }
+        }
+    }
+    if extra * 100 > hit.max(1) * 2 && !db.time.late() {
         // what is closed by rows of another table: all of it sent, paid, brought back by that day
         let at: Vec<usize> = (0..mask.len()).filter(|i| mask[*i]).collect();
         let few: Vec<usize> = at
@@ -555,6 +564,66 @@ fn open_rows(s: &mut Shape, a: &Anchor) {
     s.sure = s.found * 100 >= reg.n() * 93 && s.extra * 100 <= s.found * 6;
 }
 
+/// More conditions for rows that pass the ones known, learnt on all of these and not on a sample. Which share
+/// of the listed rows they keep, and how many others come with them, as a share of the listed.
+fn closer(
+    db: &Db,
+    t: usize,
+    filter: &Pred,
+    days: &[NaiveDate],
+    there: &std::collections::HashSet<(u32, NaiveDate)>,
+) -> Option<(Pred, f64, f64)> {
+    let n = db.rows(t);
+    let most = (1_600_000 / n.max(1)).clamp(1, 8);
+    let step = days.len().div_ceil(most);
+    let days: Vec<NaiveDate> = days.iter().rev().step_by(step).copied().collect();
+    let part = 60_000 / days.len();
+    let kept: Vec<Vec<(u32, NaiveDate)>> = par(n.div_ceil(part), |k| {
+        if db.time.late() {
+            return vec![];
+        }
+        let (mut rows, mut d) = (vec![], vec![]);
+        for r in k * part..((k + 1) * part).min(n) {
+            for x in &days {
+                rows.push(r as u32);
+                d.push(Some(*x));
+            }
+        }
+        let mut frame = Frame::new("row", t, rows, d);
+        wide(db, &mut frame);
+        let s = Scope { frame, group: None };
+        let ok = s.test(db, filter);
+        (0..ok.len())
+            .filter(|i| ok[*i])
+            .map(|i| (s.frame.rows[0][i], s.frame.day[i].unwrap()))
+            .collect()
+    });
+    let mut kept: Vec<(u32, NaiveDate)> = kept.into_iter().flatten().collect();
+    if db.time.late() || kept.is_empty() {
+        return None;
+    }
+    let listed = there.iter().filter(|x| days.contains(&x.1)).count().max(1) as f64;
+    let thin = kept.len().div_ceil(120_000);
+    kept = kept.into_iter().step_by(thin).collect();
+    let good: Vec<bool> = kept.iter().map(|x| there.contains(x)).collect();
+    let (rows, d): (Vec<u32>, Vec<NaiveDate>) = kept.into_iter().unzip();
+    let mut frame = Frame::new("row", t, rows, d.into_iter().map(Some).collect());
+    wide(db, &mut frame);
+    let facts = Facts::new(db, &frame, 16.0, true).with_heads(db, &frame, 16.0);
+    let (more, mask) = facts.filter(&vec![true; frame.n], &good, 1);
+    if more.is_empty() {
+        return None;
+    }
+    let count = |want: bool| {
+        (0..mask.len())
+            .filter(|i| mask[*i] && good[*i] == want)
+            .count()
+    };
+    let share = |k: usize| (k * thin) as f64 / listed;
+    let mut all = vec![filter.clone()];
+    all.extend(more);
+    Some((and(all), share(count(true)), share(count(false))))
+}
 fn pick(v: &[bool], at: &[usize]) -> Vec<bool> {
     at.iter().map(|i| v[*i]).collect()
 }

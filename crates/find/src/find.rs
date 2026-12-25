@@ -352,6 +352,13 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
         })
         .collect();
     order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // of the tables that will not be looked at again only the way they are joined is needed
+    let mut anchors = anchors;
+    let best = order.first().map_or(0.0, |x| x.0);
+    let going = |x: &(f32, usize)| x.0 > 0.0 && x.0 >= best * 0.35;
+    for (_, x) in order.iter().enumerate().filter(|x| x.0 >= 6 || !going(x.1)) {
+        anchors[x.1].frame.rows = vec![];
+    }
     let open: Vec<usize> = (0..reg.f.len())
         .filter(|f| {
             let x = &reg.f[*f];

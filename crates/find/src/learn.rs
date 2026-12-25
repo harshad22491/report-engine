@@ -17,6 +17,101 @@ pub struct Facts {
     pub sorted: Vec<(Expr, Vec<f64>, Vec<Value>, f32)>,
     /// How dates of the row stand to the report date.
     pub versus: Vec<(Pred, Vec<bool>, f32)>,
+    /// Codes of many words, for what they begin with.
+    pub heads: Vec<Begins>,
+}
+/// A column of short codes, too many to list.
+pub struct Begins {
+    expr: Expr,
+    ids: Vec<u32>,
+    words: Vec<String>,
+    cost: f32,
+}
+impl Begins {
+    fn all(db: &Db, frame: &Frame, dear: f32) -> Vec<Begins> {
+        let mut out: Vec<Begins> = vec![];
+        for (i, node) in frame.nodes.iter().enumerate() {
+            if node.depth >= 90 || node.depth > 2 || node.cost > dear {
+                continue;
+            }
+            for c in 0..db.width(node.table) {
+                let k = db.col(node.table, c);
+                let many = (31..=20_000).contains(&db.distinct(node.table, c));
+                if k.date || k.numeric || !many {
+                    continue;
+                }
+                let mut seen: Map<Key, u32> = Map::default();
+                let mut words: Vec<String> = vec![];
+                let ids: Vec<u32> = (0..frame.n)
+                    .map(|j| {
+                        let key = match frame.rows[i][j] {
+                            NONE => BLANK,
+                            r => k.key(r as usize),
+                        };
+                        *seen.entry(key).or_insert_with(|| {
+                            words.push(show(&frame.value(db, i, c, j)).to_lowercase());
+                            words.len() as u32 - 1
+                        })
+                    })
+                    .collect();
+                let long = words.iter().map(|w| w.chars().count()).sum::<usize>();
+                if words.len() < 4 || long > words.len() * 14 {
+                    continue;
+                }
+                out.push(Begins {
+                    expr: col(&node.alias, db.name(node.table, c)),
+                    ids,
+                    words,
+                    cost: node.cost + 1.0 + c as f32 * 0.02,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        out.truncate(16);
+        out
+    }
+    /// Per beginning of one to six letters: how many lines, how many of them marked.
+    fn count(&self, on: &[bool], good: &[bool]) -> Vec<(String, usize, usize)> {
+        let mut n = vec![(0usize, 0usize); self.words.len()];
+        for i in (0..on.len()).filter(|i| on[*i]) {
+            let x = &mut n[self.ids[i] as usize];
+            x.0 += 1;
+            x.1 += good[i] as usize;
+        }
+        let mut by: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        for (w, (a, b)) in self.words.iter().zip(&n).filter(|x| x.1 .0 > 0) {
+            for (at, c) in w.char_indices().take(6) {
+                let e = by.entry(&w[..at + c.len_utf8()]).or_default();
+                *e = (e.0 + a, e.1 + b);
+            }
+        }
+        by.into_iter()
+            .filter(|x| x.1 .1 >= 3)
+            .map(|(w, (a, b))| (w.to_string(), a, b))
+            .collect()
+    }
+    fn pred(&self, heads: &[String]) -> Pred {
+        let mut v: Vec<Pred> = heads
+            .iter()
+            .map(|h| Pred::StartsWith {
+                of: Box::new(self.expr.clone()),
+                prefix: h.to_uppercase(),
+            })
+            .collect();
+        if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            Pred::Any(v)
+        }
+    }
+    fn mask(&self, heads: &[String]) -> Vec<bool> {
+        let w: Vec<bool> = self
+            .words
+            .iter()
+            .map(|w| heads.iter().any(|h| w.starts_with(h.as_str())))
+            .collect();
+        self.ids.iter().map(|i| w[*i as usize]).collect()
+    }
 }
 
 fn h(p: f64, n: f64) -> f64 {
@@ -35,6 +130,7 @@ impl Facts {
             blank: vec![],
             sorted: vec![],
             versus: vec![],
+            heads: vec![],
         };
         for (i, node) in frame.nodes.iter().enumerate() {
             if node.depth > 1 || node.cost > dear {
@@ -103,6 +199,11 @@ impl Facts {
             }
         }
         f
+    }
+    /// With what the codes begin with; dearer to work out.
+    pub fn with_heads(mut self, db: &Db, frame: &Frame, dear: f32) -> Facts {
+        self.heads = Begins::all(db, frame, dear);
+        self
     }
 
     /// A condition that keeps (nearly) every marked line and drops as many others as it can.
@@ -194,6 +295,26 @@ impl Facts {
                 p - bp,
                 c,
             );
+        }
+        for b in self.heads.iter().filter(|_| conj) {
+            // the longest beginning that all marked lines share, or as good as all
+            let all = b.count(on, good);
+            let top = all
+                .iter()
+                .filter(|x| x.2 as f64 >= p * 0.97 - 0.5)
+                .min_by_key(|x| (x.1, std::cmp::Reverse(x.0.len())));
+            // of beginnings that let in the same lines the shortest says it
+            let top = top.and_then(|t| {
+                all.iter()
+                    .filter(|x| (x.1, x.2) == (t.1, t.2) && t.0.starts_with(&x.0))
+                    .min_by_key(|x| x.0.len())
+            });
+            if let Some((w, a, k)) = top {
+                let one = [w.clone()];
+                let m = b.mask(&one);
+                let price = width + 2.0 + 4.0 * w.chars().count() as f64 + b.cost as f64 * 1.5;
+                offer(&|| b.pred(&one), &|i| m[i], *a as f64, *k as f64, price);
+            }
         }
         for (pr, m, cost) in &self.versus {
             let (mut bn, mut bp) = (0.0, 0.0);
@@ -344,20 +465,30 @@ impl Facts {
                 }
             })
         };
-        // a condition the later ones made idle goes
-        let mut i = 0;
-        while parts.len() > 1 && i < parts.len() {
-            let mut m = on.to_vec();
-            for (j, (_, x)) in parts.iter().enumerate() {
-                if j != i {
-                    m.iter_mut().zip(x).for_each(|(a, b)| *a &= b);
+        self.idle(on, &mut parts, &mut mask);
+        // "not yet" holds for a blank date too, unless the lines say otherwise: rows that ended before the
+        // copy was made have no blanks to learn from, those of a later day have
+        for i in 0..parts.len() {
+            let Some(open) = self.not_yet(&parts[i].0) else {
+                continue;
+            };
+            let more = (0..self.n).filter(|j| {
+                on[*j]
+                    && open.1[*j]
+                    && !parts[i].1[*j]
+                    && parts.iter().enumerate().all(|(k, x)| k == i || x.1[*j])
+            });
+            let (mut b, mut g) = (0, 0);
+            more.for_each(|j| {
+                g += good[j] as usize;
+                b += !good[j] as usize;
+            });
+            if g >= b {
+                parts[i] = (open.0.clone(), open.1.clone());
+                mask = on.to_vec();
+                for (_, x) in &parts {
+                    mask.iter_mut().zip(x).for_each(|(a, b)| *a &= b);
                 }
-            }
-            if count(&m).0 <= count(&mask).0 {
-                parts.remove(i);
-                mask = m;
-            } else {
-                i += 1;
             }
         }
         // still strangers inside: maybe two kinds of rows, each with its own mark
@@ -386,7 +517,31 @@ impl Facts {
                 }
             }
         }
+        self.idle(on, &mut parts, &mut mask);
         (parts.into_iter().map(|x| x.0).collect(), mask)
+    }
+    /// Takes out conditions that the others made idle.
+    fn idle(&self, on: &[bool], parts: &mut Vec<(Pred, Vec<bool>)>, mask: &mut Vec<bool>) {
+        let count = |m: &[bool]| m.iter().filter(|x| **x).count();
+        let mut i = 0;
+        while parts.len() > 1 && i < parts.len() {
+            let mut m = on.to_vec();
+            for (_, x) in parts.iter().enumerate().filter(|x| x.0 != i).map(|x| x.1) {
+                m.iter_mut().zip(x).for_each(|(a, b)| *a &= b);
+            }
+            if count(&m) <= count(mask) {
+                parts.remove(i);
+                *mask = m;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    /// The same condition on a date with blank dates let in.
+    fn not_yet(&self, p: &Pred) -> Option<&(Pred, Vec<bool>, f32)> {
+        self.versus
+            .iter()
+            .find(|x| matches!(&x.0, Pred::Any(v) if v.len() == 2 && v[1] == *p))
     }
     /// A condition under which nearly every line is marked, covering a fair share of them.
     fn sure(&self, on: &[bool], good: &[bool]) -> Option<(Pred, Vec<bool>)> {
@@ -416,6 +571,32 @@ impl Facts {
                     one_of(cat, &keep),
                     (0..self.n).map(|i| keep[cat.ids[i] as usize]).collect(),
                 ));
+            }
+        }
+        for b in &self.heads {
+            let mut all: Vec<(String, usize, usize)> = b
+                .count(on, good)
+                .into_iter()
+                .filter(|x| x.2 * 100 >= x.1 * 97 && x.2 * 20 >= p)
+                .collect();
+            // the shortest first; what begins with one already taken adds nothing
+            all.sort_by_key(|x| (x.0.len(), std::cmp::Reverse(x.2)));
+            let mut take: Vec<(String, usize, usize)> = vec![];
+            for x in all {
+                if !take.iter().any(|t| x.0.starts_with(&t.0)) {
+                    take.push(x);
+                }
+            }
+            take.truncate(4);
+            let got: usize = take.iter().map(|x| x.2).sum();
+            if take.is_empty() || got * 10 < p {
+                continue;
+            }
+            let letters: usize = take.iter().map(|x| x.0.chars().count() + 2).sum();
+            let s = got as f64 - letters as f64 * 2.0 - b.cost as f64 * 2.0;
+            if s > best.as_ref().map_or(0.0, |x| x.0) {
+                let w: Vec<String> = take.into_iter().map(|x| x.0).collect();
+                best = Some((s, b.pred(&w), b.mask(&w)));
             }
         }
         best.map(|x| (x.1, x.2))

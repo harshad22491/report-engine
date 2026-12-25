@@ -1141,3 +1141,123 @@ fn guests_of_every_night() {
         );
     }
 }
+
+/// Taught by one day only: begun and not ended, in some places, of some buyers by their agent and of others by
+/// how their code begins. The rule must go on to a later day, on which many have not ended at all yet.
+#[test]
+fn open_on_one_day_for_two_kinds_of_buyer() {
+    use Kind::*;
+    let mut d = Dice(77);
+    let agents = ["A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8"];
+    let buyers: Vec<(String, &str)> = (0..240)
+        .map(|k| {
+            let w = word(900 + k).to_uppercase();
+            let code = if k < 9 {
+                format!("QX-{}", &w[..2])
+            } else {
+                format!("{}{k:03}", &w[..2])
+            };
+            (code, agents[d.next(8)])
+        })
+        .collect();
+    let orders: Vec<usize> = (0..3000)
+        .map(|_| {
+            if d.next(4) == 0 {
+                d.next(9)
+            } else {
+                9 + d.next(231)
+            }
+        })
+        .collect();
+    let places = ["CUT", "WELD", "PAINT", "PACK", "STORE", "LOST"];
+    // order, begun, ended, place, pieces
+    let jobs: Vec<(usize, usize, Option<usize>, &str, usize)> = (0..9000)
+        .map(|k| {
+            let from = k * 200 / 9000;
+            let to = from + 3 + d.next(37);
+            let place = places[d.next(6)];
+            let pieces = if d.next(12) == 0 { 0 } else { 1 + d.next(5) };
+            (d.next(3000), from, (to <= 200).then_some(to), place, pieces)
+        })
+        .collect();
+    let at = |x: usize| Value::DateTime(day(x).and_hms_opt(0, 0, 0).unwrap());
+    let db = Database {
+        tables: vec![
+            table(
+                "Buyer",
+                &[("Code", Text), ("Title", Text), ("Agent", Text)],
+                buyers
+                    .iter()
+                    .enumerate()
+                    .map(|(k, b)| vec![t(&b.0), t(format!("{} works", word(5000 + k))), t(b.1)])
+                    .collect(),
+            ),
+            table(
+                "Orders",
+                &[("No", Int), ("Buyer", Text), ("Item", Text)],
+                orders
+                    .iter()
+                    .enumerate()
+                    .map(|(k, b)| vec![i(70_001 + k), t(&buyers[*b].0), t(word(k % 400))])
+                    .collect(),
+            ),
+            table(
+                "Job",
+                &[
+                    ("No", Int),
+                    ("OrderNo", Int),
+                    ("Place", Text),
+                    ("Begun", DateTime),
+                    ("Ended", DateTime),
+                    ("Pieces", Int),
+                    ("Weight", Num),
+                ],
+                jobs.iter()
+                    .enumerate()
+                    .map(|(k, j)| {
+                        vec![
+                            i(400_001 + k),
+                            i(70_001 + j.0),
+                            t(j.3),
+                            at(j.1),
+                            j.2.map_or(Value::Null, at),
+                            i(j.4),
+                            n((d.next(90_000) + 100) as f64 / 1000.0),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ],
+        declared_links: vec![],
+    };
+    let open = |on: usize| -> Vec<Vec<Value>> {
+        jobs.iter()
+            .enumerate()
+            .filter(|(_, j)| {
+                let b = &buyers[orders[j.0]];
+                j.1 < on
+                    && j.2.is_none_or(|e| e >= on)
+                    && j.4 > 0
+                    && !["STORE", "LOST"].contains(&j.3)
+                    && (b.0.starts_with("QX-") || ["C3", "F6"].contains(&b.1))
+            })
+            .map(|(k, j)| {
+                let b = &buyers[orders[j.0]];
+                vec![
+                    Value::Date(day(on)),
+                    i(400_001 + k),
+                    i(70_001 + j.0),
+                    t(&b.0),
+                    t(j.3),
+                    i(j.4),
+                ]
+            })
+            .collect()
+    };
+    let heads = ["AS ON", "JOB", "ORDER", "BUYER", "PLACE", "PCS"];
+    let r = region("R", &heads, "S", &open(140));
+    let f = search(&db, std::slice::from_ref(&r), None).remove(0);
+    ruled(&f, &["AS ON"]);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (r.rows.len(), 0));
+    replay(&db, &f, &open(195), Some(vec![day(195)]), &[1]);
+}
