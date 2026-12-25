@@ -70,11 +70,16 @@ const MOST: usize = 50;
 pub struct Found {
     /// Empty: the file may be handed over.
     pub faults: Vec<Fault>,
-    /// What the old workbook does not show clearly enough to compare, for the record of the run.
+    /// What the old workbook does not show clearly enough to compare. The person is told that it was not checked.
     pub unsure: Vec<String>,
 }
 pub(crate) use Found as Faults;
 impl Faults {
+    pub fn unsure(&mut self, say: String) {
+        if !self.unsure.contains(&say) {
+            self.unsure.push(say);
+        }
+    }
     pub fn add(&mut self, kind: Kind, sheet: &str, at: Option<(u32, u32)>, say: String) {
         if self.faults.len() < MOST {
             self.faults.push(Fault {

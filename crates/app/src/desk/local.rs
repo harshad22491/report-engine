@@ -74,11 +74,12 @@ pub fn fill_book(region: &Region, old: &[u8], days: &[FillDay]) -> Result<Filled
                 .collect(),
         })
         .collect();
-    let (bytes, notes) = book::write_with_notes(old, region, &new, &book::Options::default())?;
+    let (bytes, mut notes) = book::write_with_notes(old, region, &new, &book::Options::default())?;
     let found = check::check(old, &bytes, region, &new);
     if !found.faults.is_empty() {
         return Err(NoFile::Stopped(found.faults));
     }
+    notes.extend(found.unsure.iter().map(|u| format!("Not checked: {u}.")));
     let name = std::path::Path::new(&region.workbook);
     let part =
         |x: Option<&std::ffi::OsStr>| x.map_or(String::new(), |x| x.to_string_lossy().into_owned());

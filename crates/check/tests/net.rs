@@ -350,3 +350,263 @@ fn a_damaged_file_is_not_handed_over() {
     let f = check(&bytes(&c.old), b"PK not a workbook", &c.region, &c.new).faults;
     assert_eq!(f[0].kind, Kind::File);
 }
+/// The new records with `f` left to the workbook.
+fn left(c: &mut Case, f: usize) {
+    c.new
+        .iter_mut()
+        .for_each(|r| r.cells[f].value = Value::Null);
+}
+#[test]
+fn the_number_of_a_line_may_be_the_workbooks_own() {
+    let mut c = in_one_sheet();
+    left(&mut c, 0);
+    assert_eq!(c.faults(&c.right), []);
+    c.stops("a number out of order", Kind::Value, "A17", |s| {
+        s[0].rows[16][0] = "40".into()
+    });
+}
+#[test]
+fn a_day_may_be_written_once() {
+    // two lines a day, the day on the first of them only
+    let sheet = |lines: i64| {
+        let mut rows = vec![vec!["Sales".to_string()], heads()];
+        for i in 0..lines {
+            rows.push(line(rows.len() + 1, i + 1, day(5, i as u32 / 2 + 1)));
+        }
+        rows
+    };
+    let one = |rows: Rows| {
+        vec![Sheet {
+            name: "Sales".into(),
+            rows,
+            ..Sheet::default()
+        }]
+    };
+    for mark in ["", "same", "\""] {
+        let region = region(Layout::List, &one(sheet(6)), false);
+        let once = |mut rows: Rows| {
+            for r in (3..rows.len()).step_by(2) {
+                rows[r][1] = mark.into();
+            }
+            one(rows)
+        };
+        let c = Case {
+            region,
+            old: once(sheet(6)),
+            right: once(sheet(8)),
+            new: (7..=8).map(|n| meant(n, day(5, 4))).collect(),
+        };
+        assert_eq!(c.faults(&c.right), [], "{mark}");
+        c.stops("the day itself is gone", Kind::Value, "B9", |s| {
+            s[0].rows[8][1] = mark.into()
+        });
+    }
+}
+#[test]
+fn a_grand_total_gains_the_new_part() {
+    for (a, sep, z) in [("=", "+", ""), ("=SUM(", ",", ")")] {
+        let mut c = in_one_sheet();
+        let grand = |parts: &[&str]| {
+            let f = format!("{a}{}{z}", parts.join(sep));
+            vec!["GRAND".into(), String::new(), String::new(), f]
+        };
+        c.old[0].rows.push(grand(&["D7", "D14"]));
+        c.right[0].rows.push(grand(&["D7", "D14", "D19"]));
+        assert_eq!(c.faults(&c.right), []);
+        c.stops("a part is gone", Kind::Changed, "D21", |s| {
+            s[0].rows[20] = grand(&["D7", "D13", "D19"])
+        });
+    }
+}
+#[test]
+fn a_typed_total_takes_in_the_new_lines() {
+    let mut c = in_one_sheet();
+    c.old = vec![year(&[("May total", 5, 4), ("June total", 6, 5)])];
+    c.right = vec![year(&[("May total", 5, 4), ("June total", 6, 7)])];
+    c.new = (6..=7).map(|d| meant(4 + d, day(6, d as u32))).collect();
+    let sum = |s: &mut Sheet| {
+        for r in 0..s.rows.len() {
+            let from = match s.rows[r].first().map_or("", |x| x) {
+                "May total" => 2,
+                "June total" => 8,
+                _ => continue,
+            };
+            let own = |x: &Vec<String>| x[3].parse::<i64>().unwrap();
+            s.rows[r][3] = s.rows[from..r].iter().map(own).sum::<i64>().to_string();
+        }
+    };
+    c.old.iter_mut().chain(&mut c.right).for_each(sum);
+    assert_eq!(c.faults(&c.right), []);
+    let before = c.old[0].rows[13][3].clone();
+    c.stops("as it was", Kind::Total, "D16", |s| {
+        s[0].rows[15][3] = before
+    });
+    // the same total as a sum
+    let mut now = c.right.clone();
+    now[0].rows[15][3] = "=SUM(D9:D15)".into();
+    assert_eq!(c.faults(&now), []);
+    c.stops("a sum one row short", Kind::Total, "D16", |s| {
+        s[0].rows[15][3] = "=SUM(D9:D14)".into()
+    });
+}
+#[test]
+fn a_total_of_half_a_month() {
+    let half = |v: &[(&str, u32, u32, u32)]| {
+        let mut rows = vec![vec!["Sales".to_string()], heads()];
+        let mut n = 0;
+        for (word, m, from, to) in v {
+            let first = rows.len() + 1;
+            for d in *from..=*to {
+                n += 1;
+                rows.push(line(rows.len() + 1, n, day(*m, d)));
+            }
+            rows.push(total(word, first, rows.len()));
+        }
+        vec![Sheet {
+            name: "Sales".into(),
+            rows,
+            ..Sheet::default()
+        }]
+    };
+    let old = [
+        ("Total 1-15 May", 5, 12, 15),
+        ("Total 16-31 May", 5, 16, 19),
+    ];
+    let new = [old[0], old[1], ("Total 1-15 Jun", 6, 1, 3)];
+    let old = half(&old);
+    let c = Case {
+        region: region(Layout::List, &old, false),
+        old,
+        right: half(&new),
+        new: (1..=3).map(|d| meant(8 + d, day(6, d as u32))).collect(),
+    };
+    assert_eq!(c.faults(&c.right), []);
+    c.stops("the half before as well", Kind::Total, "D16", |s| {
+        s[0].rows[15][3] = "=SUM(D8:D15)".into()
+    });
+}
+/// Names down the side, days across. `head` writes the heading over a day.
+fn across(head: impl Fn(NaiveDate) -> String) -> Case {
+    let days = |n: u32| {
+        let mut rows = vec![vec!["NAME".to_string()]];
+        rows[0].extend((1..=5).map(|d| head(day(5, d))));
+        for (i, who) in ["Asha", "Bina", "Chand"].iter().enumerate() {
+            let own = (1..=n).map(|d| (d as usize * 10 + i).to_string());
+            rows.push([who.to_string()].into_iter().chain(own).collect());
+        }
+        vec![Sheet {
+            name: "May".into(),
+            rows,
+            ..Sheet::default()
+        }]
+    };
+    let field = |heading: &str, letter: &str, derived| Field {
+        heading: heading.into(),
+        letter: letter.into(),
+        derived,
+        ..Field::default()
+    };
+    let record = |d: u32, i: usize, at: bool| {
+        let who = ["Asha", "Bina", "Chand"][i];
+        let col = ["", "B", "C", "D", "E", "F"][d as usize];
+        let own = [
+            (Value::text(who), "A"),
+            (Value::Date(day(5, d)), ""),
+            (Value::Int(d as i64 * 10 + i as i64), col),
+        ];
+        let cells = own.map(|(value, c)| Cell {
+            value,
+            at: match at && !c.is_empty() {
+                true => format!("May!{c}{}", i + 2),
+                false => String::new(),
+            },
+            ..Cell::default()
+        });
+        Record {
+            cells: cells.into(),
+        }
+    };
+    let all = |d: std::ops::RangeInclusive<u32>, at: bool| -> Vec<Record> {
+        d.flat_map(|d| (0..3).map(move |i| (d, i)))
+            .map(|(d, i)| record(d, i, at))
+            .collect()
+    };
+    Case {
+        region: Region {
+            id: "Book / list / 1".into(),
+            workbook: "Book.xlsx".into(),
+            layout: Layout::Cross {
+                measures: vec!["QTY".into()],
+            },
+            fields: vec![
+                field("NAME", "A", false),
+                field("Day", "B", true),
+                field("QTY", "B", false),
+            ],
+            rows: all(1..=3, true),
+        },
+        old: days(3),
+        right: days(4),
+        new: all(4..=4, false),
+    }
+}
+#[test]
+fn days_across_however_they_are_written() {
+    let ways: [fn(NaiveDate) -> String; 5] = [
+        |d| serial(d).to_string(),
+        |d| d.format("%-d").to_string(),
+        |d| d.format("%d/%m QTY").to_string(),
+        |d| d.format("%a %-d %b").to_string(),
+        |d| d.format("%-dth May").to_string(),
+    ];
+    for w in ways {
+        let c = across(w);
+        let found = check(&bytes(&c.old), &bytes(&c.right), &c.region, &c.new);
+        assert_eq!(
+            (found.faults, found.unsure),
+            (vec![], vec![]),
+            "{}",
+            w(day(5, 4))
+        );
+        c.stops("a value under the wrong day", Kind::Value, "E3", |s| {
+            let x = std::mem::take(&mut s[0].rows[2][4]);
+            s[0].rows[2].push(x);
+        });
+    }
+}
+#[test]
+fn what_cannot_be_read_is_said_and_does_not_stop() {
+    let c = across(|d| format!("no {}", 77 * chrono::Datelike::day(&d)));
+    let found = check(&bytes(&c.old), &bytes(&c.right), &c.region, &c.new);
+    assert_eq!(found.faults, []);
+    assert!(found.unsure[0].contains("days or names"), "{found:?}");
+    // what can be judged still is
+    c.stops("an old value", Kind::Changed, "B2", |s| {
+        s[0].rows[1][1] = "99".into()
+    });
+}
+#[test]
+fn a_month_that_is_over_has_its_total() {
+    let mut c = in_one_sheet();
+    let months = [
+        ("April total", 4, 3),
+        ("May total", 5, 4),
+        ("June total", 6, 5),
+    ];
+    c.old = vec![year(&months)];
+    c.region = region(Layout::List, &c.old, false);
+    let with = |more: &[(&'static str, u32, i64)]| vec![year(&[&months[..], more].concat())];
+    c.right = with(&[("July total", 7, 3), ("August total", 8, 2)]);
+    let day = |n: i64| {
+        if n > 15 {
+            day(8, n as u32 - 15)
+        } else {
+            day(7, n as u32 - 12)
+        }
+    };
+    c.new = (13..=17).map(|n| meant(n, day(n))).collect();
+    assert_eq!(c.faults(&c.right), []);
+    c.stops("July without a total", Kind::Total, "A23", |s| {
+        s[0].rows[23].clear()
+    });
+}

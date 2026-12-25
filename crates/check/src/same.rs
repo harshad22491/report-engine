@@ -163,14 +163,47 @@ pub fn says(cell: &Cell, want: &Value) -> bool {
     match (want.as_date(), &cell.v) {
         (Some(d), V::Num(n)) => *n == d.day() as f64,
         (Some(d), V::Text(t)) => {
-            let w = words(t);
-            w.iter().filter_map(|x| x.parse::<u32>().ok()).next() == Some(d.day()) && w.len() <= 2
+            let days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+            let start = |x: &str| x.to_lowercase().chars().take(3).collect::<String>();
+            let nth = |x: &str| matches!(x, "st" | "nd" | "rd" | "th" | "of");
+            let own = |x: &String| !nth(&x.to_lowercase()) && !days.contains(&start(x).as_str());
+            let w: Vec<String> = words(t).into_iter().filter(own).collect();
+            let part = |x: &String| x.parse::<u32>().is_ok() || month_word(x).is_some();
+            let one = w.iter().filter(|x| part(x)).count() == 1 && w.len() <= 2;
+            one && w.iter().any(|x| x.parse() == Ok(d.day())) || short_date(&w.join(" "), d)
         }
         (None, V::Text(t)) => {
             matches!(want, Value::Text(x) if squeeze(x).to_lowercase() == squeeze(t).to_lowercase())
         }
         _ => false,
     }
+}
+/// The same, where the heading may name the measure as well: `01/05 LOADS`.
+/// `by_day`: the headings came from another month's sheet, and only the day of the month is right.
+pub fn says_for(cell: &Cell, want: &Value, measure: &str, by_day: bool) -> bool {
+    if says(cell, want) {
+        return true;
+    }
+    if let (true, Some(d), V::Num(n)) = (by_day, want.as_date(), &cell.v) {
+        let zero = NaiveDate::from_ymd_opt(1899, 12, 30).expect("a real date");
+        let of = |n: f64| zero.checked_add_signed(chrono::Duration::days(n as i64));
+        return (20000.0..80000.0).contains(n) && of(*n).is_some_and(|x| x.day() == d.day());
+    }
+    let V::Text(t) = &cell.v else { return false };
+    let (t, m) = (squeeze(t).to_lowercase(), squeeze(measure).to_lowercase());
+    let rest = t.strip_suffix(&m).or_else(|| t.strip_prefix(&m));
+    let edge = |c: char| c.is_whitespace() || "-:/()".contains(c);
+    rest.filter(|r| !m.is_empty() && !r.trim_matches(edge).is_empty())
+        .is_some_and(|r| {
+            let v = V::Text(r.trim_matches(edge).to_string());
+            says(
+                &Cell {
+                    v,
+                    ..Cell::default()
+                },
+                want,
+            )
+        })
 }
 /// The marks people write for “the same as above”.
 pub fn ditto(v: &V) -> bool {
@@ -180,6 +213,11 @@ pub fn ditto(v: &V) -> bool {
         .trim_matches(|c| c == '-' || c == '.')
         .to_lowercase();
     matches!(t.as_str(), "\"" | "''" | "”" | "“" | "〃" | "do" | "ditto")
+}
+/// What people write for “the same as above”, as it is compared.
+pub fn mark(v: &V) -> Option<String> {
+    let V::Text(t) = v else { return None };
+    Some(t.trim().to_lowercase()).filter(|t| !t.is_empty())
 }
 /// The value in words, for a message.
 pub fn show(v: &Value) -> String {

@@ -79,6 +79,8 @@ impl Grid {
 #[derive(Clone, Debug, Default)]
 pub struct Workbook {
     pub sheets: Vec<Grid>,
+    /// Days are counted from 1904, as old Macs did.
+    pub late: bool,
 }
 impl Workbook {
     pub fn sheet(&self, name: &str) -> Option<&Grid> {
@@ -350,10 +352,14 @@ pub fn workbook(bytes: &[u8]) -> Result<Workbook, String> {
         .and_then(|r| part(&mut z, &r.1))
         .map_or(vec![], |x| strings(&x));
     let mut list = vec![];
+    let mut late = false;
     let mut r = Reader::from_str(&x);
     loop {
         match r.read_event().map_err(|e| e.to_string())? {
             Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "workbookPr" => {
+                late = attr(&e, "date1904").is_some_and(|v| v == "1" || v == "true");
+            }
             Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "sheet" => {
                 list.push((
                     attr(&e, "name").unwrap_or_default(),
@@ -363,7 +369,10 @@ pub fn workbook(bytes: &[u8]) -> Result<Workbook, String> {
             _ => {}
         }
     }
-    let mut out = Workbook::default();
+    let mut out = Workbook {
+        late,
+        ..Workbook::default()
+    };
     for (name, id) in list {
         let Some((kind, target)) = rel.get(&id) else {
             return Err(format!("the sheet “{name}” is missing"));

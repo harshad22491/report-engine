@@ -1,10 +1,10 @@
 //! The lines that were meant: each under its headings, on its sheet, in its block, once, and to be seen.
 use crate::read::{Cell, Grid, V};
 use crate::refs;
-use crate::same::{ditto, month_word, same, says, show, show_cell, words};
+use crate::same::{ditto, mark, month_word, same, says, says_for, show, show_cell, words};
 use crate::{name, Both, Faults, Kind, Who};
 use chrono::Datelike;
-use model::{Layout, Region, Value};
+use model::{Layout, Record, Region, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What the reader says about one old sheet of the list.
@@ -19,11 +19,18 @@ pub struct Side {
     heads: BTreeMap<usize, u32>,
     /// Groups across: where the day or name stands over a group, and how far each measure is from it.
     across: Option<Across>,
+    /// The field whose values stand over the columns of this sheet.
+    pub over: Option<usize>,
+    /// First and last column of the list.
+    pub span: (u32, u32),
 }
 #[derive(Clone, Debug)]
 struct Across {
     row: u32,
     off: BTreeMap<usize, u32>,
+    /// Which of the columns with the same heading: every measure may have all the days for itself.
+    nth: BTreeMap<usize, usize>,
+    by_day: bool,
     /// Row with the names of the measures, if there is one, and those names.
     names: Option<(u32, BTreeMap<usize, String>)>,
 }
@@ -41,6 +48,58 @@ pub struct Plan {
     pub of_block: Vec<usize>,
     /// The column with a block's title, by field, and the way it is known.
     titles: BTreeMap<usize, u32>,
+    pub habits: Habits,
+}
+/// How people fill a cell that says no value of its own.
+#[derive(Clone, Debug, Default)]
+pub struct Habits {
+    /// Fields that number the lines.
+    pub serial: HashSet<usize>,
+    /// Fields written once and left empty while they stay the same.
+    once: HashSet<usize>,
+    /// Words of this office for “the same as above”.
+    marks: HashSet<String>,
+    /// Dates written as the day of the month only.
+    days: HashSet<usize>,
+    late: bool,
+}
+impl Habits {
+    fn learn(&mut self, region: &Region, g: &Grid, side: &Side) {
+        for (f, c) in &side.cols {
+            let (mut last, mut before): (Option<f64>, Option<&Value>) = (None, None);
+            let (mut on, mut all) = (0, 0);
+            for (r, n) in &side.lines {
+                let (cell, v) = (g.at(*r, *c), &region.rows[*n].cells[*f].value);
+                if let (Some(n), None) = (cell.v.num(), &cell.f) {
+                    if let Some(l) = last {
+                        all += 1;
+                        on += (n == l + 1.0 || n == 1.0 && l > 1.0) as usize;
+                    }
+                    last = Some(n);
+                }
+                let day = v.as_date().map(|d| d.day() as f64);
+                if day.is_some() && cell.v.num() == day {
+                    self.days.insert(*f);
+                }
+                if before == Some(v) && !v.is_blank() && cell.f.is_none() {
+                    if cell.v.blank() {
+                        self.once.insert(*f);
+                    } else if let Some(t) = mark(&cell.v).filter(|t| {
+                        !same(v, &cell.v) && t.len() < 20 && !t.chars().any(|c| c.is_numeric())
+                    }) {
+                        self.marks.insert(t);
+                    }
+                }
+                before = Some(v);
+            }
+            if all > 2 && on * 10 >= all * 9 {
+                self.serial.insert(*f);
+            }
+        }
+    }
+    fn again(&self, v: &V) -> bool {
+        ditto(v) || mark(v).is_some_and(|t| self.marks.contains(&t))
+    }
 }
 /// One sheet of the finished file.
 #[derive(Clone, Debug, Default)]
@@ -141,6 +200,26 @@ impl Plan {
                 .insert(i, c);
         }
         for (sheet, side) in &mut p.sheets {
+            let Some(v) = groups.get(sheet) else { continue };
+            // the same list may be plain lines on one sheet and have days or names across on another
+            let mut on: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for (m, c, _) in v {
+                on.entry(*m).or_default().push(*c);
+            }
+            let away = |i: &usize| {
+                let said = |n: &usize| !region.rows[*n].cells[*i].value.is_blank();
+                !side.cols.contains_key(i) && side.lines.values().any(said)
+            };
+            let one: BTreeMap<usize, (u32, f64)> = on
+                .into_iter()
+                .filter_map(|(m, c)| Some((m, most(c)?)))
+                .collect();
+            side.over = p.across.iter().chain(&p.base).copied().find(away);
+            if side.over.is_none() && one.values().all(|x| x.1 > 0.9) {
+                side.cols.extend(one.into_iter().map(|(m, x)| (m, x.0)));
+            }
+        }
+        for (sheet, side) in &mut p.sheets {
             side.first = *side.lines.keys().next().expect("a side has a line");
             let Some(g) = before.sheet(sheet) else {
                 continue;
@@ -151,10 +230,31 @@ impl Plan {
                     side.heads.insert(*i, r);
                 }
             }
-            if let (Some(a), Some(v)) = (p.across, groups.get(sheet)) {
-                side.across = Across::learn(region, g, side.first, a, v);
+            if let (Some(a), Some(v)) = (side.over, groups.get(sheet)) {
+                let learn = |by_day| Across::learn(region, g, side.first, a, v, by_day);
+                side.across = learn(false).or_else(|| learn(true));
+            }
+            let wide = groups.get(sheet).into_iter().flatten().map(|x| x.1);
+            let all: BTreeSet<u32> = side.cols.values().copied().chain(wide).collect();
+            let top = most(side.heads.values().copied()).map_or(0, |x| x.0);
+            let mut span = (
+                all.first().copied().unwrap_or(1),
+                all.last().copied().unwrap_or(1),
+            );
+            while span.0 > 1 && top > 0 && !g.at(top, span.0 - 1).empty() {
+                span.0 -= 1;
+            }
+            while top > 0 && !g.at(top, span.1 + 1).empty() {
+                span.1 += 1;
+            }
+            side.span = span;
+        }
+        for (sheet, side) in &p.sheets {
+            if let Some(g) = before.sheet(sheet) {
+                p.habits.learn(region, g, side);
             }
         }
+        p.habits.late = before.late;
         p.titles = p.learn_titles(region, before);
         p
     }
@@ -225,6 +325,7 @@ impl Across {
         first: u32,
         a: usize,
         v: &[(usize, u32, usize)],
+        by_day: bool,
     ) -> Option<Self> {
         // a few hundred are enough to know the pattern
         let step = (v.len() / 1500).max(1);
@@ -233,14 +334,17 @@ impl Across {
         for (m, c, n) in &sample {
             let day = &region.rows[*n].cells[a].value;
             let from = c.saturating_sub(40).max(1);
+            let head = &region.fields[*m].heading;
             let near = (from..=*c).rev().find_map(|x| {
                 (1..first)
                     .rev()
-                    .find(|r| says(g.at(*r, x), day))
+                    .find(|r| says_for(g.at(*r, x), day, head, by_day))
                     .map(|r| (r, x))
             });
             if let Some((r, x)) = near {
-                votes.push((r, *m, c - x));
+                let same = |y: &u32| says_for(g.at(r, *y), day, head, by_day);
+                let nth = (1..x).filter(same).count();
+                votes.push((r, *m, (c - x, nth)));
             }
         }
         let row = most(votes.iter().map(|x| x.0))?.0;
@@ -249,9 +353,11 @@ impl Across {
             return None;
         }
         let ms: BTreeSet<usize> = v.iter().map(|x| x.0).collect();
-        let mut off = BTreeMap::new();
+        let (mut off, mut nth) = (BTreeMap::new(), BTreeMap::new());
         for m in &ms {
-            off.insert(*m, most(votes.iter().filter(|x| x.1 == *m).map(|x| x.2))?.0);
+            let own = most(votes.iter().filter(|x| x.1 == *m).map(|x| x.2))?.0;
+            off.insert(*m, own.0);
+            nth.insert(*m, own.1);
         }
         let names = (ms.len() > 1).then(|| {
             (row + 1..first).rev().find_map(|r| {
@@ -270,6 +376,8 @@ impl Across {
         Some(Across {
             row,
             off,
+            nth,
+            by_day,
             names: names.flatten(),
         })
     }
@@ -293,6 +401,7 @@ fn said(c: &Cell) -> String {
 pub fn place(b: &mut Both, out: &mut Faults) {
     faces(b, out);
     assign(b, out);
+    numbered(b, out);
     extra(b, out);
     where_they_belong(b, out);
     seen(b, out);
@@ -320,7 +429,8 @@ fn faces(b: &mut Both, out: &mut Faults) {
         );
     }
     for g in &b.after.sheets {
-        if b.before.sheet(&g.name).is_some() {
+        let was = b.before.sheet(&g.name);
+        if was.is_some() && (b.plan.sheets.contains_key(&g.name) || !began(b, was, g)) {
             continue;
         }
         // The old sheet whose headings it has; of several the last.
@@ -341,9 +451,18 @@ fn faces(b: &mut Both, out: &mut Faults) {
         let Some((_, like)) = like else { continue };
         let side = &b.plan.sheets[like];
         let old = b.before.sheet(like).expect("in the plan");
+        let mut cols = side.cols.clone();
         for (f, r) in &side.heads {
-            let c = side.cols[f];
-            let (want, have) = (old.at(*r, c), g.at(*r, c));
+            let want = old.at(*r, side.cols[f]);
+            // what stands behind the days moves with their number
+            let c = cols.get_mut(f).expect("it has a heading");
+            if side.over.is_some() && said(want) != said(g.at(*r, *c)) {
+                let row = g.rows.get(r).into_iter().flatten();
+                let hit = row.rev().find(|(_, x)| said(x) == said(want));
+                *c = hit.map_or(*c, |x| *x.0);
+            }
+            let c = *c;
+            let have = g.at(*r, c);
             let moving = |c: &Cell| c.f.is_some() || said(c).chars().any(|c| c.is_ascii_digit());
             if said(want) != said(have) && !moving(want) {
                 out.add(
@@ -358,8 +477,8 @@ fn faces(b: &mut Both, out: &mut Faults) {
                 );
             }
         }
-        let lines = if b.plan.across.is_some() {
-            standing(b, side, old, g)
+        let lines = if side.over.is_some() {
+            standing(b, side, old, g, &cols)
         } else {
             BTreeMap::new()
         };
@@ -367,7 +486,7 @@ fn faces(b: &mut Both, out: &mut Faults) {
             g.name.clone(),
             Face {
                 fresh: true,
-                cols: side.cols.clone(),
+                cols,
                 lines,
                 like: like.clone(),
                 first: side.first,
@@ -376,20 +495,41 @@ fn faces(b: &mut Both, out: &mut Faults) {
         );
     }
 }
+/// A sheet that waited for its first lines, under the same headings as the others, has some now.
+fn began(b: &Both, was: Option<&Grid>, g: &Grid) -> bool {
+    let typed = |g: &Grid| {
+        let all = g.rows.values().flat_map(|r| r.values());
+        all.filter(|c| c.typed()).count()
+    };
+    let more = was.is_some_and(|w| typed(w) < typed(g));
+    let like = |side: &Side, old: &Grid| {
+        let same =
+            |(f, r): (&usize, &u32)| said(old.at(*r, side.cols[f])) == said(g.at(*r, side.cols[f]));
+        side.heads.len() > 1 && side.heads.iter().all(same)
+    };
+    let mut sides = b.plan.sheets.iter();
+    more && sides.any(|(s, side)| b.before.sheet(s).is_some_and(|o| like(side, o)))
+}
 /// The names down the side of a sheet with days across go on to the next one, each once, whether they have values or not.
-fn standing(b: &Both, side: &Side, old: &Grid, new: &Grid) -> BTreeMap<u32, Who> {
-    let texts = |g: &Grid, r: u32| -> Vec<String> {
-        let c = b.plan.base.iter().filter_map(|f| side.cols.get(f));
+fn standing(
+    b: &Both,
+    side: &Side,
+    old: &Grid,
+    new: &Grid,
+    cols: &BTreeMap<usize, u32>,
+) -> BTreeMap<u32, Who> {
+    let texts = |g: &Grid, cols: &BTreeMap<usize, u32>, r: u32| -> Vec<String> {
+        let c = b.plan.base.iter().filter_map(|f| cols.get(f));
         c.map(|c| said(g.at(r, *c))).collect()
     };
     let mut left: Vec<(usize, Vec<String>)> = side
         .lines
         .iter()
-        .map(|(r, n)| (*n, texts(old, *r)))
+        .map(|(r, n)| (*n, texts(old, &side.cols, *r)))
         .collect();
     let mut out = BTreeMap::new();
     for r in new.rows.range(side.first.min(new.end())..).map(|x| *x.0) {
-        let own = texts(new, r);
+        let own = texts(new, cols, r);
         let full = own.iter().filter(|t| !t.is_empty()).count();
         let like = |x: &(usize, Vec<String>)| {
             x.1.iter()
@@ -410,16 +550,36 @@ fn standing(b: &Both, side: &Side, old: &Grid, new: &Grid) -> BTreeMap<u32, Who>
     out
 }
 impl Both<'_> {
+    /// The fields that have one column on a sheet like this one.
+    fn fields(&self, side: &Side) -> Vec<usize> {
+        let (p, plain) = (&self.plan, side.over.is_none());
+        let own = p.measures.iter().filter(|_| plain);
+        p.base.iter().chain(own).copied().collect()
+    }
+    /// The old sheet had values of this field without a column for them: a title or a block said them.
+    fn elsewhere(&self, sheet: &str, f: usize) -> bool {
+        let side = self.side(&self.faces[sheet]);
+        let said = |n: &usize| !self.region.rows[*n].cells[f].value.is_blank();
+        !side.cols.contains_key(&f) && side.lines.values().any(said)
+    }
+    /// The field over the columns, if any sheet has one there.
+    fn across(&self) -> Option<usize> {
+        let mut own = self.plan.order.iter();
+        self.plan
+            .across
+            .or_else(|| own.find_map(|s| self.plan.sheets[s].over))
+    }
     pub fn side(&self, face: &Face) -> &Side {
         &self.plan.sheets[&face.like]
     }
     /// Is there a column headed with this very day or name?
     fn exact(&self, sheet: &str, day: &Value) -> bool {
-        let at = self.group(sheet, day);
+        let one = self.side(&self.faces[sheet]).across.as_ref();
+        let at = one.and_then(|a| self.group(sheet, day, *a.off.keys().next()?));
         at.is_some_and(|(r, c)| same(day, &self.grid(sheet).at(r, c).v))
     }
     /// The column of a measure for the day or name of a record.
-    fn group(&self, sheet: &str, day: &Value) -> Option<(u32, u32)> {
+    fn group(&self, sheet: &str, day: &Value, m: usize) -> Option<(u32, u32)> {
         let face = &self.faces[sheet];
         let a = self.side(face).across.as_ref()?;
         let row = if face.fresh {
@@ -428,30 +588,78 @@ impl Both<'_> {
             self.shifts[sheet].row(a.row)
         };
         let cells = self.grid(sheet).rows.get(&row)?;
+        let head = &self.region.fields[m].heading;
         let hit = |exact: bool| {
             cells
                 .iter()
-                .find(|(_, c)| if exact { same(day, &c.v) } else { says(c, day) })
+                .filter(|(_, c)| {
+                    if exact {
+                        same(day, &c.v)
+                    } else {
+                        says_for(c, day, head, a.by_day)
+                    }
+                })
+                .nth(a.nth[&m])
                 .map(|(c, _)| (row, *c))
         };
         hit(true).or_else(|| hit(false))
     }
 }
 /// Does the cell hold what was meant?
-fn holds(g: &Grid, face: &Face, row: u32, col: u32, want: &Value) -> bool {
+fn holds(h: &Habits, g: &Grid, face: &Face, row: u32, at: (usize, u32), want: &Value) -> bool {
+    let (f, col) = at;
     let c = g.at(row, col);
     if want.is_blank() {
-        return c.f.is_some() || c.v.blank();
+        // the workbook's own number of the line is looked at later
+        return c.f.is_some() || c.v.blank() || h.serial.contains(&f) && c.v.num().is_some();
     }
     if same(want, &c.v) {
         return true;
     }
-    if !ditto(&c.v) {
+    if h.days.contains(&f) && want.as_date().map(|d| d.day() as f64) == c.v.num() {
+        return true;
+    }
+    if h.late && want.as_date().is_some() {
+        if let Some(n) = c.v.num() {
+            return same(want, &V::Num(n + 1462.0));
+        }
+    }
+    let left = |c: &Cell| h.again(&c.v) || h.once.contains(&f) && c.empty();
+    if !left(c) {
         return false;
     }
     let above = face.lines.range(..row).rev().map(|(r, _)| g.at(*r, col));
-    let mut above = above.skip_while(|c| ditto(&c.v));
+    let mut above = above.skip_while(|c| left(c));
     above.next().is_some_and(|c| same(want, &c.v))
+}
+/// The numbers the workbook gave to the new lines go on from the line above, or begin again.
+fn numbered(b: &Both, out: &mut Faults) {
+    for (s, face) in &b.faces {
+        let g = b.grid(s);
+        for (r, n) in &face.given {
+            for f in &b.plan.habits.serial {
+                let Some(c) = face.cols.get(f) else { continue };
+                let x = g.at(*r, *c);
+                let blank = b.new[*n].cells[*f].value.is_blank();
+                let (true, None, Some(have)) = (blank, &x.f, x.v.num()) else {
+                    continue;
+                };
+                let mut above = face.lines.range(..*r).rev();
+                let Some(last) = above.find_map(|(r, _)| g.at(*r, *c).v.num()) else {
+                    continue;
+                };
+                if have != last + 1.0 && have != 1.0 {
+                    let head = &b.region.fields[*f].heading;
+                    let say = format!(
+                        "“{head}” of this new line should be {}, found {}.",
+                        crate::same::plain(last + 1.0),
+                        show_cell(x)
+                    );
+                    out.add(Kind::Value, s, Some((*r, *c)), say);
+                }
+            }
+        }
+    }
 }
 fn assign(b: &mut Both, out: &mut Faults) {
     let sheets: Vec<String> = b.faces.keys().cloned().collect();
@@ -466,7 +674,6 @@ fn assign(b: &mut Both, out: &mut Faults) {
             rows.filter(|r| !face.lines.contains_key(r)).collect(),
         );
     }
-    let across = b.plan.across;
     let mut last: Option<(String, u32)> = None;
     let new = b.new;
     for (n, rec) in new.iter().enumerate() {
@@ -475,34 +682,31 @@ fn assign(b: &mut Both, out: &mut Faults) {
             continue;
         }
         let homes: Vec<&String> = home(b, n, &sheets);
+        let h = &b.plan.habits;
+        let blank = |s: &str, f: usize| val(f).is_blank() || b.elsewhere(s, f);
         let misses = |s: &str, r: u32| -> Vec<usize> {
             let (face, g) = (&b.faces[s], b.grid(s));
             let miss = |f: &&usize| {
                 !face
                     .cols
                     .get(f)
-                    .map_or(val(**f).is_blank(), |c| holds(g, face, r, *c, val(**f)))
+                    .map_or(blank(s, **f), |c| holds(h, g, face, r, (**f, *c), val(**f)))
             };
-            b.plan.base.iter().filter(miss).copied().collect()
+            let all = b.fields(b.side(face));
+            all.iter().filter(miss).copied().collect()
         };
-        let fits = |s: &str, r: u32| {
-            let (face, g) = (&b.faces[s], b.grid(s));
-            b.plan.base.iter().all(|f| {
-                face.cols
-                    .get(f)
-                    .map_or(val(*f).is_blank(), |c| holds(g, face, r, *c, val(*f)))
-            })
-        };
+        let fits = |s: &str, r: u32| misses(s, r).is_empty();
+        let over = |s: &str| b.side(&b.faces[s]).over;
+        let (wide, plain): (Vec<&String>, Vec<&String>) =
+            homes.iter().partition(|s| over(s).is_some());
         // The line under the last one first: that is where it nearly always is.
         let mut found: Option<(String, u32)> = None;
-        if across.is_none() {
-            if let Some((s, r)) = &last {
+        if !plain.is_empty() {
+            if let Some((s, r)) = last.as_ref().filter(|x| plain.contains(&&x.0)) {
                 let next = free[s].range(r + 1..).take(6).find(|r| fits(s, **r));
-                found = next
-                    .map(|r| (s.clone(), *r))
-                    .filter(|(s, _)| homes.contains(&s));
+                found = next.map(|r| (s.clone(), *r));
             }
-            for s in &homes {
+            for s in &plain {
                 found = found.or_else(|| {
                     free[*s]
                         .iter()
@@ -511,8 +715,17 @@ fn assign(b: &mut Both, out: &mut Faults) {
                 });
             }
             // A line people had begun and that is whole now.
-            for s in &homes {
-                let old = |x: &(&u32, &Who)| matches!(x.1, Who::Old(_)) && fits(s, *x.0);
+            for s in &plain {
+                let begun = |o: usize| {
+                    let was = &b.region.rows[o].cells;
+                    was.iter()
+                        .zip(&rec.cells)
+                        .any(|(a, z)| a.value.is_blank() && !z.value.is_blank())
+                };
+                let old = |x: &(&u32, &Who)| match x.1 {
+                    Who::Old(o) => begun(*o) && fits(s, *x.0),
+                    Who::New(_) => false,
+                };
                 found = found.or_else(|| {
                     b.faces[*s]
                         .lines
@@ -521,9 +734,11 @@ fn assign(b: &mut Both, out: &mut Faults) {
                         .map(|x| ((*s).clone(), *x.0))
                 });
             }
-        } else {
+        }
+        if found.is_none() {
             let known = b.plan.base.iter().filter(|f| !val(**f).is_blank()).count();
-            for s in &homes {
+            let mut near = None;
+            for s in &wide {
                 let rows = b.faces[*s].lines.keys().chain(&free[*s]);
                 let best = rows
                     .map(|r| {
@@ -535,8 +750,11 @@ fn assign(b: &mut Both, out: &mut Faults) {
                     })
                     .min();
                 // Words about a row that is already there may differ; they are the people's own.
-                if let Some((_, _, r)) = best.filter(|x| 2 * x.0 < known.max(1)) {
-                    found = found.or(Some(((*s).clone(), r)));
+                if let Some((w, m, r)) = best.filter(|x| 2 * x.0 < known.max(1)) {
+                    if near.is_none_or(|x| (w, m) < x) {
+                        near = Some((w, m));
+                        found = Some(((*s).clone(), r));
+                    }
                 }
             }
         }
@@ -544,7 +762,7 @@ fn assign(b: &mut Both, out: &mut Faults) {
             missing(b, n, &homes, &free, out);
             continue;
         };
-        if let Some(a) = across {
+        if let Some(a) = over(&s) {
             measures(b, &s, r, n, val(a), out);
         }
         if let Some(x) = free.get_mut(&s) {
@@ -560,21 +778,21 @@ fn assign(b: &mut Both, out: &mut Faults) {
 }
 /// How many measures of a record are not on this row.
 fn measured(b: &Both, sheet: &str, row: u32, n: usize) -> usize {
-    let (Some(a), face) = (b.plan.across, &b.faces[sheet]) else {
-        return 0;
-    };
-    let Some((_, start)) = b.group(sheet, &b.new[n].cells[a].value) else {
-        return b.plan.measures.len();
-    };
+    let face = &b.faces[sheet];
+    let Some(a) = b.side(face).over else { return 0 };
     let Some(x) = b.side(face).across.as_ref() else {
         return 0;
     };
     let miss = |(m, off): &(&usize, &u32)| {
+        let Some((_, start)) = b.group(sheet, &b.new[n].cells[a].value, **m) else {
+            return true;
+        };
         !holds(
+            &b.plan.habits,
             b.grid(sheet),
             face,
             row,
-            start + **off,
+            (**m, start + **off),
             &b.new[n].cells[**m].value,
         )
     };
@@ -583,19 +801,22 @@ fn measured(b: &Both, sheet: &str, row: u32, n: usize) -> usize {
 fn measures(b: &mut Both, s: &str, r: u32, n: usize, day: &Value, out: &mut Faults) {
     let face = &b.faces[s];
     let Some(x) = b.side(face).across.clone() else {
-        let say = "it could not be read where the days or names stand over the columns, so the new values could not be compared.";
-        out.add(Kind::File, s, None, say.into());
-        return;
-    };
-    let Some((top, start)) = b.group(s, day) else {
-        let say = format!("no column is headed {}; its values are missing.", show(day));
-        out.add(Kind::Value, s, None, say);
+        out.unsure("the new values under the days or names, because it could not be read where those stand over the columns".into());
         return;
     };
     let g = b.grid(s);
     let mut used = vec![];
     for (m, off) in &x.off {
-        let (c, want) = (start + off, &b.new[n].cells[*m].value);
+        let want = &b.new[n].cells[*m].value;
+        let Some((top, start)) = b.group(s, day, *m) else {
+            if !want.is_blank() {
+                let say = format!("no column is headed {}; its values are missing.", show(day));
+                out.add(Kind::Value, s, None, say);
+            }
+            continue;
+        };
+        used.push((top, start));
+        let c = start + off;
         used.push((r, c));
         if let Some((row, names)) = &x.names {
             let row = if face.fresh {
@@ -613,7 +834,7 @@ fn measures(b: &mut Both, s: &str, r: u32, n: usize, day: &Value, out: &mut Faul
                 out.add(Kind::Value, s, Some((row, c)), say);
             }
         }
-        if !holds(g, face, r, c, want) {
+        if !holds(&b.plan.habits, g, face, r, (*m, c), want) {
             let say = format!(
                 "“{}” of {} should be {}, found {}.",
                 b.region.fields[*m].heading,
@@ -624,7 +845,6 @@ fn measures(b: &mut Both, s: &str, r: u32, n: usize, day: &Value, out: &mut Faul
             out.add(Kind::Value, s, Some((r, c)), say);
         }
     }
-    used.push((top, start));
     b.faces.get_mut(s).expect("just read").used.extend(used);
 }
 /// The sheets a new line may stand on: the old sheet of its period, or else the new ones.
@@ -664,7 +884,25 @@ fn home<'s>(b: &Both, n: usize, sheets: &'s [String]) -> Vec<&'s String> {
         }
     }
     let mut fresh: Vec<&String> = sheets.iter().filter(|s| b.faces[*s].fresh).collect();
-    if let Some(a) = b.plan.across {
+    // headings such as 1, 2, 3 say no month, the name of the sheet does
+    if let Some(d) = b.across().and_then(|a| b.new[n].cells[a].value.as_date()) {
+        let of = |r: &Record| b.across().and_then(|a| r.cells[a].value.as_date());
+        // unless a sheet runs from the 26th to the 25th
+        let split = b.plan.sheets.iter().any(|(s, side)| {
+            let all = b.region.rows.iter().filter_map(|r| {
+                let own = r.cells.iter().find_map(|c| at(&c.at))?.0;
+                of(r).filter(|_| own == s && side.over.is_some())
+            });
+            let months: BTreeSet<u32> = all.map(|d| d.month()).collect();
+            months.len() > 1
+        });
+        let told = |s: &&String| !split && tells(s, d).0;
+        let hit: Vec<&String> = sheets.iter().filter(told).collect();
+        if !hit.is_empty() {
+            return hit;
+        }
+    }
+    if let Some(a) = b.across() {
         let day = &b.new[n].cells[a].value;
         if fresh.iter().any(|s| b.exact(s, day)) {
             fresh.retain(|s| b.exact(s, day));
@@ -677,7 +915,7 @@ fn home<'s>(b: &Both, n: usize, sheets: &'s [String]) -> Vec<&'s String> {
 }
 /// The day over the columns, when every sheet holds one month of them.
 fn monthly(b: &Both) -> Option<usize> {
-    let a = b.plan.across.filter(|_| b.plan.sheets.len() > 1)?;
+    let a = b.across().filter(|_| b.plan.sheets.len() > 1)?;
     let mut months: HashMap<&str, BTreeSet<(i32, u32)>> = HashMap::new();
     for r in &b.region.rows {
         let d = r.cells[a].value.as_date()?;
@@ -703,6 +941,7 @@ fn missing(
         .copied()
         .filter(|f| !rec.cells[*f].value.is_blank())
         .collect();
+    let h = &b.plan.habits;
     let mut best: Option<(usize, &String, u32)> = None;
     for s in homes {
         let (face, g) = (&b.faces[*s], b.grid(s));
@@ -710,7 +949,7 @@ fn missing(
             let ok = |f: &&usize| {
                 face.cols
                     .get(f)
-                    .is_some_and(|c| holds(g, face, *r, *c, &rec.cells[**f].value))
+                    .is_some_and(|c| holds(h, g, face, *r, (**f, *c), &rec.cells[**f].value))
             };
             let hit = known.iter().filter(ok).count();
             if hit > best.map_or(0, |x| x.0) {
@@ -727,16 +966,16 @@ fn missing(
     match best.filter(|x| 3 * x.0 >= known.len()) {
         Some((_, s, r)) => {
             let (face, g) = (&b.faces[s], b.grid(s));
-            for f in &b.plan.base {
+            for f in &b.fields(b.side(face)) {
                 let want = &rec.cells[*f].value;
                 let head = &b.region.fields[*f].heading;
                 let Some(c) = face.cols.get(f) else {
-                    if !want.is_blank() {
+                    if !want.is_blank() && !b.elsewhere(s, *f) {
                         out.add(Kind::Value, s, None, format!("there is no column “{head}”, so {} of the line {who} has no place.", show(want)));
                     }
                     continue;
                 };
-                if !holds(g, face, r, *c, want) {
+                if !holds(h, g, face, r, (*f, *c), want) {
                     out.add(
                         Kind::Value,
                         s,
@@ -796,7 +1035,10 @@ fn extra(b: &Both, out: &mut Faults) {
                     .filter(|(c, x)| x.typed() && !face.used.contains(&(*r, **c)))
                 {
                     let was = back.get(c).map(|c| old.at(*o, *c));
-                    if was.is_none_or(Cell::empty) && side.lines.contains_key(o) {
+                    // where the days stand could not be read, and that is said elsewhere
+                    let known = side.over.is_none() || side.across.is_some();
+                    let mine = known && b.shifts.get(s).is_none_or(|x| x.mine(*c));
+                    if mine && was.is_none_or(Cell::empty) && side.lines.contains_key(o) {
                         out.add(
                             Kind::Value,
                             s,
@@ -832,6 +1074,20 @@ fn extra(b: &Both, out: &mut Faults) {
         }
     }
 }
+/// Does the name of a sheet tell the month of a day, and its year?
+fn tells(name: &str, d: chrono::NaiveDate) -> (bool, bool) {
+    let w = words(name);
+    let month = w
+        .iter()
+        .any(|w| month_word(w) == Some(d.month()) || w.parse() == Ok(d.month()));
+    let named = w
+        .iter()
+        .any(|w| month_word(w).is_some_and(|m| m != d.month()));
+    let year = w
+        .iter()
+        .any(|w| w.parse() == Ok(d.year()) || w.parse() == Ok(d.year() % 100));
+    (month && !named, year)
+}
 fn where_they_belong(b: &Both, out: &mut Faults) {
     // Which words of a sheet's name tell its period, learned from the old names.
     let period = b.plan.of_sheet.iter().copied().find(|f| {
@@ -841,19 +1097,6 @@ fn where_they_belong(b: &Both, out: &mut Faults) {
             .is_some_and(|r| r.cells[*f].value.as_date().is_some())
     });
     let period = period.or_else(|| monthly(b));
-    let tells = |name: &str, d: chrono::NaiveDate| {
-        let w = words(name);
-        let month = w
-            .iter()
-            .any(|w| month_word(w) == Some(d.month()) || w.parse() == Ok(d.month()));
-        let named = w
-            .iter()
-            .any(|w| month_word(w).is_some_and(|m| m != d.month()));
-        let year = w
-            .iter()
-            .any(|w| w.parse() == Ok(d.year()) || w.parse() == Ok(d.year() % 100));
-        (month && !named, year)
-    };
     let day_of = |w: &Who, f: usize| b.record(*w).cells[f].value.as_date();
     let mut good = (0, 0, 0);
     if let Some(f) = period {
@@ -922,7 +1165,7 @@ fn where_they_belong(b: &Both, out: &mut Faults) {
         .filter(|f| !b.plan.titles.contains_key(f))
     {
         let head = &b.region.fields[*f].heading;
-        out.unsure.push(format!(
+        out.unsure(format!(
             "whether the new lines stand under the right title ({head})"
         ));
     }
@@ -984,7 +1227,16 @@ fn free(p: &str) -> String {
         skip = c == 'C' || skip && (c.is_ascii_digit() || c == '-' || c == '$');
         out.push(if c == 'C' || !skip { c } else { '_' });
     }
-    out.replace('_', "")
+    let mut out = out.replace('_', "");
+    // the number of days is another one every month: a sum of single cells has another length
+    for sep in ['+', ','] {
+        let cell = out.split(sep).nth(1).unwrap_or("").to_string();
+        let (two, one) = (format!("{sep}{cell}{sep}{cell}"), format!("{sep}{cell}"));
+        while cell.contains('C') && out.contains(&two) {
+            out = out.replace(&two, &one);
+        }
+    }
+    out
 }
 /// On a new sheet with days across: the old column every used column takes after, and those that stand behind the days.
 fn repeated(b: &Both, face: &Face, g: &Grid) -> (BTreeMap<u32, u32>, HashSet<u32>) {
@@ -1065,6 +1317,10 @@ pub fn patterns(b: &Both, out: &mut Faults) {
             .flat_map(|r| r.keys().copied())
             .collect();
         for c in width {
+            // another list beside this one
+            if c < side.span.0 || c > side.span.1 && side.over.is_none() {
+                continue;
+            }
             let mut x = Seen {
                 all: HashSet::new(),
                 last: vec![],
@@ -1101,7 +1357,8 @@ pub fn patterns(b: &Both, out: &mut Faults) {
             None => (1..=400).map(|c| (c, c)).collect(),
         };
         let field: HashMap<u32, usize> = face.cols.iter().map(|(f, c)| (*c, *f)).collect();
-        let (back, loose) = if face.fresh && b.plan.across.is_some() {
+        let over = b.side(face).over.is_some();
+        let (back, loose) = if face.fresh && over {
             repeated(b, face, g)
         } else {
             (back, HashSet::new())
@@ -1131,14 +1388,34 @@ pub fn patterns(b: &Both, out: &mut Faults) {
                             .iter()
                             .filter(|x| x.0 == *r && !field.contains_key(&x.1))
                             .map(|x| x.1);
-                        let (from, to) = (days.clone().min(), days.max());
-                        let short = refs::pieces(own).iter().any(|p| match p {
-                            refs::Piece::Area(a) if a.to.is_some() && a.from.row == *r => {
-                                from.is_some_and(|x| x < a.from.col)
-                                    || to.is_some_and(|x| x > a.last().col)
-                            }
-                            _ => false,
+                        let (from, to) = (days.clone().min(), days.clone().max());
+                        let single: BTreeSet<u32> = refs::pieces(own)
+                            .iter()
+                            .filter_map(|p| match p {
+                                refs::Piece::Area(a) if a.to.is_none() && a.from.row == *r => {
+                                    Some(a.from.col)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let step = single
+                            .iter()
+                            .zip(single.iter().skip(1))
+                            .map(|(a, z)| z - a)
+                            .min();
+                        // =C4+E4+G4: a day of the same kind is not among them
+                        let gone = step.filter(|_| single.len() > 2).is_some_and(|s| {
+                            let of = |c: u32| c.abs_diff(*single.first().unwrap_or(&c)) % s == 0;
+                            days.clone().any(|c| of(c) && !single.contains(&c))
                         });
+                        let short = gone
+                            || refs::pieces(own).iter().any(|p| match p {
+                                refs::Piece::Area(a) if a.to.is_some() && a.from.row == *r => {
+                                    from.is_some_and(|x| x < a.from.col)
+                                        || to.is_some_and(|x| x > a.last().col)
+                                }
+                                _ => false,
+                            });
                         if short
                             || !x
                                 .all
@@ -1153,14 +1430,16 @@ pub fn patterns(b: &Both, out: &mut Faults) {
                         let p = refs::pattern(own, *r, *c);
                         let known = x.all.contains(&p)
                             || f.is_some_and(|f| by_field.get(f).is_some_and(|v| v.contains(&p)));
-                        if !known {
+                        // one formula in an old line or two says nothing of the others
+                        let have = x.last.iter().filter(|x| **x).count();
+                        if !known && 2 * have >= x.last.len() {
                             let say = format!("the formula ={own} of the new line{head} is not like those above it, such as ={}.", x.sample);
                             out.add(Kind::Formula, s, Some((*r, *c)), say);
                         }
                     }
                     _ if given || !cell.v.blank() => {}
                     _ if face.fresh
-                        && b.plan.across.is_some()
+                        && over
                         && f.is_none()
                         && !loose.contains(c)
                         && !face.used.contains(&(*r, *c)) => {}
