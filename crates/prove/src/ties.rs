@@ -33,10 +33,13 @@ fn telling(hits: usize, n: usize, g: usize, of: usize, tests: usize) -> Option<f
 }
 /// A trait of some of them only: the rest may be lines people forgot. Then hardly any other may have it.
 fn partly(hits: usize, n: usize, g: usize, of: usize, tests: usize) -> Option<f64> {
-    if hits < 4 || hits * 4 < n || g * 100 > of || of < 100 {
+    if hits < 4 || hits * 4 < n || g * 50 > of || of < 100 {
         return None;
     }
-    Some(chance(hits, n, g, of, tests)).filter(|x| *x < 1e-6)
+    // two in a hundred of the found rows may have it too (a cancelled paper somebody left in), if it is
+    // beyond all doubt
+    let most = if g * 100 > of { 1e-12 } else { 1e-6 };
+    Some(chance(hits, n, g, of, tests)).filter(|x| *x < most)
 }
 /// Things (lines, documents) that are parted in two, each with its values per column.
 type Things<'a> = Vec<(bool, Vec<Vec<&'a Value>>)>;
@@ -92,7 +95,8 @@ fn best<'a>(names: &[String], things: &Things<'a>, part: bool) -> Option<Best<'a
                 _ => 0,
             };
             let tests = names.len() * (3 + many);
-            let few = part && kinds.len() <= 60;
+            // one value of very many is soon shared by a few; empty or filled is not
+            let few = part && (kinds.len() <= 60 || matches!(t, Tag::Empty | Tag::Filled));
             let p = telling(hits, n, g, of, tests);
             if let Some(p) = p.or_else(|| partly(hits, n, g, of, tests).filter(|_| few)) {
                 // a value says more than "0 or less" or "filled"
@@ -190,12 +194,20 @@ impl<'a> Items<'a> {
 /// Rows of one table that belong to the items: of the table the key is from, or of one that table points to.
 pub struct Side {
     pub name: String,
+    /// A list beside the document, many rows for each: its states, its history.
+    pub many: bool,
     pub columns: Vec<String>,
     /// Per item.
     pub rows: Vec<Vec<Vec<Value>>>,
 }
 /// Most tables looked at beyond those the key is from.
 const FAR: usize = 8;
+/// Most lists beside the documents looked at.
+const LISTS: usize = 6;
+/// Most rows read from one table.
+const ROWS: usize = 20_000;
+/// With so many tables and rows something is always shared: a list beside must say it far more clearly.
+const CLEAR: f64 = 1e-5;
 
 /// The values as a statement writes them, each once.
 fn written<'a>(v: impl Iterator<Item = &'a Value>) -> (Vec<Key>, Vec<String>) {
@@ -219,19 +231,35 @@ fn written<'a>(v: impl Iterator<Item = &'a Value>) -> (Vec<Key>, Vec<String>) {
 pub fn sides(s: &mut dyn source::Source, values: Option<&Values>, r: &Items) -> Vec<Side> {
     let mut out: Vec<Side> = vec![];
     let Some(values) = values else { return out };
-    for k in 0..r.keys.first().map_or(0, |k| k.len()) {
-        let (want, lits) = written(r.keys.iter().map(|x| x[k]));
+    // the key, and a number of the document where the key is something else (a date and a customer); it may
+    // stand on a part of the lines only
+    let id = |v: &Vec<&Value>| {
+        let filled = v.iter().filter(|x| !x.is_blank()).count();
+        let kinds = written(v.iter().copied()).0.len();
+        filled >= 20 && filled * 2 >= v.len() && kinds * 20 >= filled * 19
+    };
+    let mut by: Vec<(bool, Vec<&Value>)> = (0..r.keys.first().map_or(0, |k| k.len()))
+        .map(|k| (true, r.keys.iter().map(|x| x[k]).collect()))
+        .collect();
+    if !by.iter().any(|b| id(&b.1)) {
+        let all = (0..r.names.len()).map(|c| r.cells.iter().map(|x| x[c]).collect());
+        by.extend(all.filter(id).take(3).map(|v| (false, v)));
+    }
+    for (is_key, col) in by {
+        let (want, lits) = written(col.iter().copied());
         if want.len() < 2 {
             continue;
         }
         let mut tables: Vec<(&str, &str)> = vec![];
         for (c, n, _) in values.find(&want) {
-            if n * 10 >= want.len() * 9 {
+            // an amount that happens to be there is no number of a document
+            let own = is_key || c.keys.len() * 20 >= c.rows as usize * 19;
+            if own && n * 10 >= want.len() * 9 && !out.iter().any(|o| o.name == c.table) {
                 tables.push((&c.table, &c.column));
             }
         }
         for (table, column) in tables.into_iter().take(4) {
-            let of: Vec<Vec<&Value>> = r.keys.iter().map(|x| vec![x[k]]).collect();
+            let of: Vec<Vec<&Value>> = col.iter().map(|v| vec![*v]).collect();
             out.extend(fetch(s, r, table, column, &lits, &of));
         }
     }
@@ -265,6 +293,38 @@ pub fn sides(s: &mut dyn source::Source, values: Option<&Values>, r: &Items) -> 
             let new = fetch(s, r, &u.table, &u.column, &lits, &of);
             out.extend(new);
         }
+    }
+    // lists with many rows for each document, by a column of the same name
+    let mut lists: Vec<(usize, usize, usize, &crate::values::Col)> = vec![];
+    for i in 0..near {
+        for c in 0..out[i].columns.len() {
+            let (want, _) = written(out[i].rows.iter().flatten().map(|x| &x[c]));
+            if want.len() * 2 < r.bad.len() || want.len() < 10 {
+                continue;
+            }
+            for (u, n, rows) in values.find(&want) {
+                let many = rows as usize > n && rows as usize <= n * 60;
+                if many
+                    && n * 10 >= want.len() * 9
+                    && crate::bare(&u.column) == crate::bare(&out[i].columns[c])
+                    && !out.iter().any(|o| o.name == u.table)
+                    && !lists.iter().any(|l| l.3.table == u.table)
+                {
+                    lists.push((rows as usize, i, c, u));
+                }
+            }
+        }
+    }
+    lists.sort_by_key(|l| l.0);
+    for (_, i, c, u) in lists.into_iter().take(LISTS) {
+        let side = {
+            let of: Vec<Vec<&Value>> = (out[i].rows.iter())
+                .map(|v| v.iter().map(|x| &x[c]).collect())
+                .collect();
+            let (_, lits) = written(of.iter().flatten().copied());
+            fetch(s, r, &u.table, &u.column, &lits, &of)
+        };
+        out.extend(side.map(|s| Side { many: true, ..s }));
     }
     out
 }
@@ -307,8 +367,8 @@ pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> 
         .filter_map(|i| r.day[i])
         .collect();
     let mut found: Option<(f64, Tied)> = None;
-    let mut look = |table: &str, names: &[String], things: &Things, item: &[usize]| {
-        if let Some((p, c, t, v)) = best(names, things, part) {
+    let mut look = |table: &str, names: &[String], things: &Things, item: &[usize], most: f64| {
+        if let Some((p, c, t, v)) = best(names, things, part).filter(|b| b.0 < most) {
             let of = things.iter().filter(|x| x.0).count();
             let on = (0..things.len()).filter(|i| things[*i].0 && holds(&t, &things[*i].1[c]));
             let which: Vec<usize> = on.map(|i| item[i]).collect();
@@ -338,7 +398,13 @@ pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> 
     let own: Things = (r.bad.iter().zip(&r.cells))
         .map(|(b, c)| (*b, c.iter().map(|v| vec![*v]).collect()))
         .collect();
-    look("", &r.names, &own, &(0..r.bad.len()).collect::<Vec<_>>());
+    look(
+        "",
+        &r.names,
+        &own,
+        &(0..r.bad.len()).collect::<Vec<_>>(),
+        1.0,
+    );
     // the same key among both tells nothing
     let mut who: HashMap<Vec<Key>, Option<bool>> = HashMap::new();
     let k = |i: usize| r.keys[i].iter().map(|v| key(v)).collect::<Vec<_>>();
@@ -362,7 +428,13 @@ pub fn tie(r: &Items, sides: &[Side], part: bool, m: &mut Mask) -> Option<Tied> 
                 Some((bad, cells))
             })
             .collect();
-        look(&format!("{}.", side.name), &side.columns, &things, &item);
+        look(
+            &format!("{}.", side.name),
+            &side.columns,
+            &things,
+            &item,
+            if side.many { CLEAR } else { 1.0 },
+        );
     }
     // a day of the week: over days, not over lines, for a day may have been forgotten whole
     if found.is_none() {
@@ -472,7 +544,7 @@ pub fn cut_off(r: &Items, sides: &[Side]) -> Option<(String, bool, String)> {
         let t = (r.bad.iter().zip(&r.cells)).filter_map(|(b, v)| Some((*b, minutes(v[c])?)));
         look(name.clone(), t.collect());
     }
-    for s in sides {
+    for s in sides.iter().filter(|s| !s.many) {
         for (c, name) in s.columns.iter().enumerate() {
             let t = r.bad.iter().zip(&s.rows);
             let t = t.filter_map(|(b, v)| Some((*b, minutes(&v.first()?[c])?)));
@@ -498,14 +570,16 @@ fn fetch(
         false => hint::name(d, column),
     };
     *s.limits() = source::Limits {
-        rows: 5000,
+        rows: ROWS,
         bytes: 32 << 20,
         seconds: 15,
         lock_seconds: 5,
     };
     let mut ask = |c: &str| {
         let q = format!("SELECT * FROM {whole} WHERE {c} IN ({})", lits.join(", "));
-        s.select(&q, r.from, r.to).ok().map(|r| r.table)
+        // cut short, what is missing would look like a trait
+        let a = s.select(&q, r.from, r.to).ok();
+        a.filter(|a| a.cut.is_none()).map(|a| a.table)
     };
     let mut t = ask(&c)?;
     // 4711 in the workbook, 0004711 in the database
@@ -536,7 +610,21 @@ fn fetch(
         .collect();
     Some(Side {
         name: table.to_string(),
+        many: false,
         columns: t.columns.iter().map(|c| c.name.clone()).collect(),
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_trait_of_a_part() {
+        assert!(partly(22, 33, 3, 261, 100).is_some());
+        // too many of the found rows have it, or too few of the others
+        assert!(partly(22, 33, 6, 261, 100).is_none());
+        assert!(partly(5, 20, 5, 261, 100).is_none());
+        assert!(partly(3, 5, 0, 261, 100).is_none());
+    }
 }

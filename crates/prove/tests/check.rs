@@ -1048,3 +1048,91 @@ fn waits(p: &Proof, h: &str) -> bool {
     let f = p.finding.fields.iter().find(|f| f.heading == h).unwrap();
     matches!(f.source, Source::Unsure { best: Some(_), .. }) && f.confidence < 0.9
 }
+
+/// Which papers are called off stands in a list of their states, many for each. A list of other things beside
+/// them, just as long, is no reason.
+#[test]
+fn a_filter_in_a_list_beside() {
+    let mut w = world("states");
+    change(&w, "ALTER TABLE paper ADD COLUMN obj TEXT; UPDATE paper SET obj = 'OB' || (CAST(substr(no, 3) AS INTEGER) * 7);
+        CREATE TABLE state (obj TEXT, stat TEXT, nr INTEGER);
+        INSERT INTO state SELECT obj, 'I' || (rowid % 5), 1 FROM paper;
+        INSERT INTO state SELECT obj, 'E' || (rowid * 7 % 11), 2 FROM paper;
+        INSERT INTO state SELECT obj, 'I1', 3 FROM paper WHERE rowid % 3 = 0");
+    // of the papers in the book some thirty were never there: called off
+    let off = "CAST(substr(no, 3) AS INTEGER) % 23 = 4";
+    change(
+        &w,
+        &format!("INSERT INTO state SELECT obj, 'X9', 4 FROM paper WHERE {off}"),
+    );
+    w.region.rows.retain(|r| (1000 + paper(r)) % 23 != 4);
+    let right = RIGHT.replace(
+        "dead = 0",
+        "dead = 0 AND obj NOT IN (SELECT obj FROM state WHERE stat = 'X9')",
+    );
+    let p = run(&w, TOML, &right).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("state.stat = \"X9\""),
+        "{}",
+        p.text
+    );
+    // the lines are told apart by something that is no number of the document
+    let toml = TOML.replace("key = [\"PAPER\"]", "key = [\"DATE\", \"AMOUNT\"]");
+    let p = run(&w, &toml, RIGHT).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("state.stat = \"X9\""),
+        "{}",
+        p.text
+    );
+    // as many forgotten without a reason
+    let mut w = world("states2");
+    change(&w, "ALTER TABLE paper ADD COLUMN obj TEXT; UPDATE paper SET obj = 'OB' || (CAST(substr(no, 3) AS INTEGER) * 7);
+        CREATE TABLE state (obj TEXT, stat TEXT, nr INTEGER);
+        INSERT INTO state SELECT obj, 'I' || (rowid % 5), 1 FROM paper;
+        INSERT INTO state SELECT obj, 'E' || (rowid * 7 % 11), 2 FROM paper;
+        INSERT INTO state SELECT obj, 'I1', 3 FROM paper WHERE rowid % 3 = 0");
+    w.region.rows.retain(|r| (1000 + paper(r)) % 23 != 4);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+}
+
+/// Two in three of the extra rows have no date of a visit, a column with very many values; the others are
+/// forgotten lines.
+#[test]
+fn empty_among_very_many_values() {
+    let mut w = world("visit");
+    let off = |n: u64| n % 23 == 4;
+    change(&w, "ALTER TABLE paper ADD COLUMN visit TEXT; UPDATE paper SET visit = CASE WHEN CAST(substr(no, 3) AS INTEGER) % 23 = 4 THEN NULL ELSE 'v' || (CAST(substr(no, 3) AS INTEGER) * 13) END");
+    w.region
+        .rows
+        .retain(|r| !off(1000 + paper(r)) && (1000 + paper(r)) % 61 != 7);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("paper.visit empty"),
+        "{}",
+        p.text
+    );
+    let right = RIGHT.replace("dead = 0", "dead = 0 AND visit IS NOT NULL");
+    let p = run(&w, TOML, &right).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+}
+/// Days across: a day without a figure is an empty cell of the sheet and no line, so rows without one are no
+/// sign of a missing filter. In a plain list they are.
+#[test]
+fn an_empty_cell_of_a_grid_is_no_line() {
+    let mut w = world("grid");
+    change(
+        &w,
+        "UPDATE paper SET amt = NULL WHERE CAST(substr(no, 3) AS INTEGER) % 23 = 4",
+    );
+    w.region.rows.retain(|r| (1000 + paper(r)) % 23 != 4);
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(!p.rows.ok && p.text.contains("AMOUNT empty"), "{}", p.text);
+    w.region.layout = Layout::Cross {
+        measures: vec!["AMOUNT".into()],
+    };
+    let p = run(&w, TOML, RIGHT).unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+}

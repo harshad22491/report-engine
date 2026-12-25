@@ -178,7 +178,7 @@ pub fn other_date(r: &Items, sides: &[Side]) -> Option<String> {
             r.cells.iter().map(|x| as_date(x[c])).collect(),
         );
     }
-    for s in sides {
+    for s in sides.iter().filter(|s| !s.many) {
         for (c, name) in s.columns.iter().enumerate() {
             let v = s.rows.iter().map(|x| as_date(x.first()?.get(c)?));
             look(format!("{}.{name}", s.name), v.collect());

@@ -624,7 +624,13 @@ pub fn check(
             }
         }
     }
-    if selects && !d.rows_by_people && forgotten.len() > 1 && tied.is_none() {
+    // days across: a day without figures is an empty cell there, no line; such a row says nothing about a filter
+    let mut shown = forgotten.clone();
+    if let Layout::Cross { measures } = &raw.layout {
+        let own: Vec<usize> = (measures.iter()).filter_map(|h| at[field(h)?]).collect();
+        shown.retain(|x| own.is_empty() || own.iter().any(|c| !made.rows[*x][*c].is_blank()));
+    }
+    if selects && !d.rows_by_people && shown.len() > 1 && tied.is_none() {
         let part = |v: &[usize], kept: bool| -> Vec<usize> {
             v.iter().copied().filter(|x| late(*x) == kept).collect()
         };
@@ -639,7 +645,7 @@ pub fn check(
             seconds(&made.names, &g, &is).map(|c| made.names[c].clone())
         };
         // first what may be told: the open dates by themselves
-        let (e, g) = (part(&forgotten, false), part(&good, false));
+        let (e, g) = (part(&shown, false), part(&good, false));
         let items = of_rows(&made, &made_day, &at, &keys, &e, &g, (from, to));
         tied = match twin(&e, &g) {
             Some(h) => Some(format!("nearly all extra rows are a second row of the same {h}, which the workbook has once: a join that doubles, or only the first counts")),
@@ -650,13 +656,13 @@ pub fn check(
             }
             None => None,
         };
-        if tied.is_none() && rows.kept_extra > 0 && forgotten.len() > 1 {
-            let items = of_rows(&made, &made_day, &at, &keys, &forgotten, &good, (from, to));
+        if tied.is_none() && rows.kept_extra > 0 && shown.len() > 1 {
+            let items = of_rows(&made, &made_day, &at, &keys, &shown, &good, (from, to));
             let more = sides(s, values.get(), &items);
             let all = tie(&items, &more, true, m);
-            if twin(&forgotten, &good).is_some() || all.is_some() {
+            if twin(&shown, &good).is_some() || all.is_some() {
                 // what the extra rows of the open dates show by themselves may be named
-                let which = Items::few(&forgotten, &good);
+                let which = Items::few(&shown, &good);
                 let seen =
                     all.filter(|t| t.which.iter().filter(|i| !late(which[**i].1)).count() > 1);
                 tied = Some(match seen {
