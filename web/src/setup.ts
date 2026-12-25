@@ -140,7 +140,9 @@ function dropZone(id: string, accept: string, take: (f: Iterable<File>) => void)
 
 // ------------------------------------------------------------ the local app
 interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; ready: boolean }
-interface Copied { at: string; tables: string[]; rows: number; seconds: number }
+interface Copied { at: string; tables: string[]; rows: number; read: number; whole: string; seconds: number }
+const copied = (c: Copied) =>
+  `Last copy: ${moment(c.at)}, ${plural(c.tables.length, 'table')}, ${plural(c.rows, 'row')}. The server gave ${plural(c.read, 'row')} of them in ${Math.max(1, Math.round(c.seconds))} s. Everything was read on ${moment(c.whole)}, and is again after a week.`;
 interface SetupInfo { source: Source; books: BookFile[]; quiet: { from: string; to: string } | null; copy: Copied | null }
 const kinds: [string, string][] = [['mssql', 'SQL Server'], ['mysql', 'MySQL or MariaDB'], ['postgres', 'PostgreSQL'], ['sqlite', 'SQLite file'], ['folder', 'Folder of CSV or Excel exports']];
 async function appStart(root: HTMLElement, http: Http) {
@@ -173,7 +175,12 @@ async function appStart(root: HTMLElement, http: Http) {
       info.quiet = (await http.post<SetupInfo>('setup/quiet', { from: from.box.value, to: until.box.value })).quiet;
       note(info.quiet ? 'The hours are saved.' : 'No hours are set now.', 'good');
     }))),
-    info.copy ? h('p', { class: 'faint' }, `Last copy: ${moment(info.copy.at)}, ${plural(info.copy.tables.length, 'table')}, ${plural(info.copy.rows, 'row')}, ${Math.max(1, Math.round(info.copy.seconds))} s.`) : null);
+    info.copy ? h('p', { class: 'faint' }, copied(info.copy)) : null,
+    info.copy ? button('Read everything again', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
+      await http.post<SetupInfo>('setup/copy', {});
+      note('Everything was read again.', 'good');
+      app.redraw();
+    }), { class: 'small' }) : null);
   const isNet = () => ['mssql', 'mysql', 'postgres'].includes(kind.value);
   const sync = () => {
     net.hidden = !isNet();

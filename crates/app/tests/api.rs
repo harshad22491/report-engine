@@ -207,6 +207,7 @@ async fn signing_in_and_roles() {
         ("/api/setup/info", json!({})),
         ("/api/setup/start", json!({})),
         ("/api/setup/quiet", json!({"from": "", "to": ""})),
+        ("/api/setup/copy", json!({})),
         ("/api/setup/remove", json!({"name": "a.xlsx"})),
         (
             "/api/setup/database",
@@ -621,6 +622,7 @@ async fn hours_to_leave_the_server_alone() {
     let mut c = Client::start(&dir).await;
     let info = c.ok("/api/setup/info", json!({})).await;
     assert_eq!((&info["quiet"], &info["copy"]), (&Json::Null, &Json::Null));
+    assert_eq!(c.ask("/api/setup/copy", json!({})).await.0, 409);
     for bad in [
         json!({"from": "9", "to": "12:00"}),
         json!({"from": "09:00", "to": ""}),

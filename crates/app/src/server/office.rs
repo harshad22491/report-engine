@@ -120,6 +120,8 @@ pub struct DataSide {
     queries: BTreeMap<String, String>,
     /// The copy on disk of a server, for SELECTs written in SQLite.
     mirror: Option<(Box<dyn source::Source>, Note)>,
+    /// Somebody asked for the next copy to be read whole.
+    all_again: bool,
     pub quiet: Option<Quiet>,
     /// The last try to renew it went wrong; not tried again at every click.
     failed: Option<(Instant, String)>,
@@ -403,6 +405,10 @@ impl DataSide {
             .values()
             .map(|r| r.as_ref().clone())
             .collect();
+        let all = std::mem::take(&mut self.all_again);
+        let last = old.filter(|n| {
+            !all && n.queries == queries && (Utc::now() - n.whole).num_days() < mirror::WHOLE_AFTER
+        });
         let note = Note {
             at: Utc::now(),
             day: Clock::now().date_naive(),
@@ -414,7 +420,18 @@ impl DataSide {
         let dir = self.data.clone();
         // A connection left open overnight may be gone: begin with a new one.
         self.open = None;
-        let made = mirror::make(self.source()?.as_mut(), &dir, &regions, note, say);
+        let s = self.source()?;
+        let part = match last {
+            Some(n) => mirror::renew(s.as_mut(), &dir, n, note.clone(), say),
+            None => Ok(None),
+        };
+        let made = match part {
+            Ok(None) => mirror::make(s.as_mut(), &dir, &regions, note, say),
+            r => r.map(|n| n.unwrap_or_default()),
+        };
+        if made.is_err() {
+            mirror::tidy(&dir, old.map(|n| n.file.as_str()));
+        }
         // Nothing keeps a connection to the server between two copies.
         self.open = None;
         made?;
@@ -770,8 +787,26 @@ impl Office {
         let mut side = held(&self.side);
         side.open_mirror();
         let copy = (side.mirror.as_ref().map(|m| &m.1))
-            .map(|n| json!({"at": n.at, "tables": n.tables, "rows": n.rows, "seconds": n.seconds}));
+            .map(|n| json!({"at": n.at, "tables": n.tables, "rows": n.rows, "read": n.read, "whole": n.whole, "seconds": n.seconds}));
         Ok(json!({"source": side.source, "quiet": side.quiet, "copy": copy, "books": self.books()}))
+    }
+    /// Reads everything the definitions need from the server again, also what is older than the last weeks.
+    pub fn copy_again(&self, who: &Actor) -> Answer<Json> {
+        admin(who)?;
+        {
+            let mut side = held(&self.side);
+            side.open_mirror();
+            if side.mirror.is_none() {
+                return Err(Refusal::Conflict(
+                    "There is no copy of a database here.".into(),
+                ));
+            }
+            side.all_again = true;
+            let done = side.mirror(&[], Clock::now().date_naive(), true, &mut |_| {});
+            side.all_again = false;
+            done.map_err(Refusal::Conflict)?;
+        }
+        self.info()
     }
     /// When the server is left alone: `{from: "09:00", to: "12:00"}`, or both empty for never.
     pub fn set_quiet(&self, who: &Actor, a: &Json) -> Answer<Json> {
