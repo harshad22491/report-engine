@@ -1,9 +1,9 @@
 //! SQL Server through the ODBC driver of the PC. Everything travels as wide text and is read back by
 //! the column's type, which works the same in every driver.
-use crate::addr::Address;
+use crate::addr::{off, Address};
 use crate::convert::Filler;
 use crate::reader::{Meter, Reader, Safe, Shape, Wire};
-use crate::{tsql, Access, Catalog, Dialect, Error, Limits, Result, Rows};
+use crate::{reach, tsql, Access, Catalog, Dialect, Error, Limits, Result, Rows};
 use chrono::{Datelike, NaiveDate};
 use model::{Kind, Value};
 use odbc_api::buffers::{ColumnarBuffer, WCharColumn};
@@ -17,6 +17,13 @@ pub(crate) struct Odbc {
     con: Option<(Connection<'static>, u32)>,
     database: String,
     label: String,
+    notice: Option<String>,
+}
+impl Odbc {
+    /// The server takes no TLS 1.2, so what the driver agreed on with it is older.
+    pub(crate) fn old(&mut self) {
+        self.notice = reach::notice("1.0");
+    }
 }
 
 /// Newest first, except that 17 still talks to servers that only know old encryption.
@@ -79,10 +86,30 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Odbc>> {
         s.push_str("TrustServerCertificate=yes;");
     }
     s.push_str("ApplicationIntent=ReadOnly;APP=Report engine (reads only);");
-    start(s, &a.place())
+    let mut o = start(s, &a.place())?;
+    if a.option("encrypt").is_some_and(|v| off(v) || v == "login") {
+        o.wire.notice = Some(format!(
+            "{}. Only the password is encrypted, if the server can.",
+            reach::OPEN
+        ));
+    }
+    Ok(o)
 }
 pub(crate) fn open_string(s: &str) -> Result<Reader<Odbc>> {
-    start(s.trim().to_string(), "the ODBC address")
+    let mut o = start(s.trim().to_string(), "the ODBC address")?;
+    let said = s.to_lowercase().replace(' ', "");
+    // newer drivers encrypt unless told otherwise, older ones do not unless told so
+    let on = [
+        "encrypt=yes",
+        "encrypt=true",
+        "encrypt=mandatory",
+        "encrypt=strict",
+    ];
+    let new = said.contains("driver18") && !said.contains("encrypt=");
+    if !new && !on.iter().any(|w| said.contains(w)) {
+        o.wire.notice = reach::notice("");
+    }
+    Ok(o)
 }
 fn start(text: String, place: &str) -> Result<Reader<Odbc>> {
     let mut o = Odbc {
@@ -90,6 +117,7 @@ fn start(text: String, place: &str) -> Result<Reader<Odbc>> {
         con: None,
         database: String::new(),
         label: String::new(),
+        notice: None,
     };
     o.connect(5)?;
     let name = o
@@ -132,6 +160,18 @@ fn said(e: odbc_api::Error) -> Error {
             (_, 18456 | 18452 | 4060 | 916) | ("28000", _) => Error::Login(text),
             (_, 207 | 208) | ("42S02" | "42S22", _) => Error::Unknown(text),
             _ if lower.contains("certificate") => Error::Certificate(text),
+            // the driver knows old encryption, but this PC or the server wants no part of it
+            _ if [
+                "common algorithm",
+                "unsupported protocol",
+                "no protocols available",
+                "legacy",
+            ]
+            .iter()
+            .any(|w| lower.contains(w)) =>
+            {
+                Error::OldEncryption(format!("the ODBC driver: {text}"))
+            }
             ("08001" | "08S01" | "IM002" | "01000" | "IM003", _) => Error::Open(text),
             _ => Error::Database(text),
         };
@@ -151,7 +191,7 @@ impl Odbc {
         self.con = None;
         let env = odbc_api::environment().map_err(said)?;
         let options = ConnectionOptions {
-            login_timeout_sec: Some(20),
+            login_timeout_sec: Some(reach::PATIENCE as u32),
             ..ConnectionOptions::default()
         };
         let con = env
@@ -330,6 +370,9 @@ impl Wire for Odbc {
     }
     fn describe(&self) -> String {
         self.label.clone()
+    }
+    fn notice(&self) -> Option<String> {
+        self.notice.clone()
     }
     fn database(&self) -> Option<String> {
         Some(self.database.clone())

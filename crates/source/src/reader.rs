@@ -31,6 +31,10 @@ pub(crate) trait Wire: Send {
     fn access(&mut self) -> Result<Access> {
         Ok(Access::Unknown)
     }
+    /// What people must know about how safe this connection is.
+    fn notice(&self) -> Option<String> {
+        None
+    }
 }
 /// Text that went through the guard. Only this module can make one.
 pub(crate) struct Safe(String);
@@ -68,6 +72,9 @@ impl<W: Wire> Source for Reader<W> {
     }
     fn describe(&self) -> String {
         self.wire.describe()
+    }
+    fn notice(&self) -> Option<String> {
+        self.wire.notice()
     }
     fn catalog(&mut self) -> Result<Catalog> {
         self.catalog = None;

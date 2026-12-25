@@ -16,6 +16,8 @@ pub mod addr;
 pub mod convert;
 mod folder;
 pub mod guard;
+pub mod keep;
+pub mod lite;
 #[cfg(feature = "mssql")]
 mod mssql;
 #[cfg(feature = "mysql")]
@@ -25,6 +27,7 @@ mod odbc;
 pub mod plan;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod reach;
 mod reader;
 mod sqlite;
 mod tally;
@@ -73,8 +76,14 @@ impl std::fmt::Display for Error {
             Error::Certificate(s) => write!(f, "the server's certificate is not known: {s}"),
             Error::OldEncryption(s) => write!(
                 f,
-                "the encrypted connection failed ({s}); the server may only know old encryption, \
-                 which needs the \"ODBC Driver 17 for SQL Server\" on this PC"
+                "the encrypted connection failed; the server probably knows only old encryption, from before 2016. \
+                 {} Better: ask IT to install the SQL Server updates that bring TLS 1.2 ({s})",
+                match cfg!(feature = "odbc") {
+                    true => "It can be reached with the \"ODBC Driver 17 for SQL Server\" (free, from Microsoft) \
+                             on this PC, if Windows here still allows TLS 1.0: install it and connect again.",
+                    false => "This build of the program cannot use that; the Windows build can, with the \
+                              \"ODBC Driver 17 for SQL Server\" on the PC.",
+                }
             ),
             Error::Login(s) => write!(f, "could not sign in: {s}"),
             Error::Refused(s) => write!(f, "refused, only reading is allowed: {s}"),
@@ -246,6 +255,10 @@ pub trait Source: Send {
     fn dialect(&self) -> Dialect;
     /// For people: `SQL Server 2017 on SRV1, database Shop`. No password in it.
     fn describe(&self) -> String;
+    /// What people must know about this connection: that it is not encrypted, or in an old way.
+    fn notice(&self) -> Option<String> {
+        None
+    }
     /// Tables, columns, keys, sizes. Cheap: from the system views, nothing is counted.
     fn catalog(&mut self) -> Result<Catalog>;
     fn read(&mut self, what: &Read) -> Result<Rows>;
@@ -278,27 +291,50 @@ pub trait Source: Send {
     }
 }
 
-/// Open a database server by its parts.
+#[cfg(any(
+    feature = "mssql",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "odbc"
+))]
+fn at<T: Send + 'static>(a: &Address, open: fn(&Address) -> Result<T>) -> Result<T> {
+    let to = a.clone();
+    reach::attempt(a, move || open(&to))
+}
+/// Open a database server by its parts. Ends within half a minute, whatever the server does.
 pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
     match a.scheme.as_str() {
         "tally" => Ok(Box::new(tally::open_port(a)?)),
         #[cfg(feature = "odbc")]
-        "mssql" if a.options.contains_key("driver") => Ok(Box::new(odbc::open(a)?)),
+        "mssql" if a.options.contains_key("driver") => {
+            let mut s = at(a, odbc::open)?;
+            // the driver does not say how it encrypts; a client that knows no old way does
+            #[cfg(feature = "mssql")]
+            if !a.option("encrypt").is_some_and(addr::off)
+                && matches!(at(a, mssql::open), Err(Error::OldEncryption(_)))
+            {
+                s.wire.old();
+            }
+            Ok(Box::new(s))
+        }
         #[cfg(feature = "mssql")]
-        "mssql" => match mssql::open(a) {
+        "mssql" => match at(a, mssql::open) {
             // the encryption is too old for this client; the driver on the PC may know it
             #[cfg(feature = "odbc")]
-            Err(Error::OldEncryption(m)) => match odbc::open(a) {
-                Ok(s) => Ok(Box::new(s)),
-                Err(Error::Open(_)) => Err(Error::OldEncryption(m)),
+            Err(Error::OldEncryption(m)) => match at(a, odbc::open) {
+                Ok(mut s) => {
+                    s.wire.old();
+                    Ok(Box::new(s))
+                }
+                Err(Error::Open(why)) => Err(Error::OldEncryption(format!("{m}; {why}"))),
                 Err(e) => Err(e),
             },
             r => Ok(Box::new(r?)),
         },
         #[cfg(feature = "postgres")]
-        "postgres" => Ok(Box::new(postgres::open(a)?)),
+        "postgres" => Ok(Box::new(at(a, postgres::open)?)),
         #[cfg(feature = "mysql")]
-        "mysql" => Ok(Box::new(mysql::open(a)?)),
+        "mysql" => Ok(Box::new(at(a, mysql::open)?)),
         s => Err(Error::Open(format!("this build cannot read {s} databases"))),
     }
 }

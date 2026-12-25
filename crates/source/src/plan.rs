@@ -152,6 +152,7 @@ pub struct Progress {
     pub left: Option<f64>,
 }
 
+pub(crate) const EMPTY: &str = "it is empty";
 /// Up to here a table is copied whole without a second thought.
 const SMALL_ROWS: u64 = 50_000;
 const SMALL_BYTES: u64 = 64 << 20;
@@ -160,7 +161,7 @@ const HEAVY_ROWS: u64 = 1_000_000;
 const HEAVY_BYTES: u64 = 512 << 20;
 const SAMPLE: usize = 200;
 /// Rows entered late, and the days before the first report date that a report may look back on.
-const BEFORE: u64 = 35;
+pub(crate) const BEFORE: u64 = 35;
 const AFTER: u64 = 15;
 
 struct Seen {
@@ -247,7 +248,7 @@ fn plain(n: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-fn leads(t: &TableInfo, column: &str) -> bool {
+pub(crate) fn leads(t: &TableInfo, column: &str) -> bool {
     t.indexes
         .iter()
         .any(|i| i.first().is_some_and(|c| c.eq_ignore_ascii_case(column)))
@@ -272,7 +273,7 @@ fn date_in(v: &Value) -> Option<NaiveDate> {
     }
 }
 /// How a column's dates are written, so that the filter speaks the same way.
-fn days(t: &TableInfo, column: &str, from: NaiveDate, to: NaiveDate) -> Filter {
+pub(crate) fn days(t: &TableInfo, column: &str, from: NaiveDate, to: NaiveDate) -> Filter {
     match t.column(column).map(|c| c.kind) {
         Some(Kind::Text) => Filter::Range {
             column: column.into(),
@@ -400,7 +401,7 @@ impl Big {
 }
 
 /// One spelling for a key, whatever the two sides store it as.
-fn spell(v: &Value) -> Option<String> {
+pub(crate) fn spell(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
         Value::Text(t) => {
@@ -412,7 +413,7 @@ fn spell(v: &Value) -> Option<String> {
         v => v.as_date().map(|d| d.to_string()),
     }
 }
-fn tuples(t: &Table, columns: &[String]) -> Vec<Option<Vec<String>>> {
+pub(crate) fn tuples(t: &Table, columns: &[String]) -> Vec<Option<Vec<String>>> {
     let at: Vec<Option<&model::Column>> = columns
         .iter()
         .map(|c| t.columns.iter().find(|x| x.name.eq_ignore_ascii_case(c)))
@@ -531,7 +532,7 @@ fn links_from(l: &mut Looker, b: &Big, all: &[Big], declared: &[Link]) -> Result
     }
     Ok(out)
 }
-fn distinct(values: Vec<Value>) -> Vec<Value> {
+pub(crate) fn distinct(values: Vec<Value>) -> Vec<Value> {
     let mut seen = HashSet::new();
     values
         .into_iter()
@@ -844,7 +845,7 @@ fn decide(
             }
         }
         if t.rows == Some(0) {
-            plan.skipped.push((t.name, "it is empty".into()));
+            plan.skipped.push((t.name, EMPTY.into()));
             continue;
         }
         let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
@@ -948,6 +949,7 @@ fn decide(
         (l.cells, l.clock) = (0.0, 0.0);
         let bite = Read {
             table: b.t.name.clone(),
+            columns: b.columns.clone(),
             limit: Some(10_000),
             ..Read::default()
         };
@@ -1555,7 +1557,7 @@ fn total(p: &mut Plan) {
     p.seconds = p.steps.iter().map(|s| s.seconds).sum();
 }
 /// `12,345,678`
-fn count(n: u64) -> String {
+pub(crate) fn count(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
     for (i, c) in s.chars().enumerate() {

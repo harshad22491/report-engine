@@ -39,3 +39,5 @@ tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", optional = true, features = ["windows-native"] }
+# servers that only know old encryption, through the driver of the PC
+source = { path = "../source", optional = true, features = ["odbc"] }

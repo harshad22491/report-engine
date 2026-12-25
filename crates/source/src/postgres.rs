@@ -2,7 +2,7 @@
 use crate::addr::Address;
 use crate::convert::{decimal, kind_of, Filler};
 use crate::reader::{Meter, Reader, Safe, Shape, Wire};
-use crate::{Access, Catalog, ColumnInfo, Dialect, Error, Limits, Result, Rows, TableInfo};
+use crate::{reach, Access, Catalog, ColumnInfo, Dialect, Error, Limits, Result, Rows, TableInfo};
 use chrono::{Duration as Span, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use model::{Kind, Link, Value};
 use postgres::config::SslMode;
@@ -20,6 +20,8 @@ pub(crate) struct Postgres {
     label: String,
     /// The server's own clock against UTC, for times with a zone.
     offset: i32,
+    /// The encryption the server names; empty: none.
+    tls: String,
 }
 
 pub(crate) fn open(a: &Address) -> Result<Reader<Postgres>> {
@@ -35,7 +37,7 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Postgres>> {
         .password(&a.password)
         .dbname(database)
         .application_name("Report engine (reads only)")
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(reach::PATIENCE))
         // the second lock: the server itself refuses to write
         .options("-c default_transaction_read_only=on -c standard_conforming_strings=on -c idle_in_transaction_session_timeout=600000");
     let must = match a.option("encrypt") {
@@ -59,6 +61,7 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Postgres>> {
         database: database.clone(),
         label: String::new(),
         offset: 0,
+        tls: String::new(),
     };
     let con = p.ready()?;
     let r = con
@@ -69,6 +72,13 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Postgres>> {
         .map_err(said)?;
     let version: String = r.get(0);
     p.offset = r.get(1);
+    let tls = "SELECT COALESCE(version, '')::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+    // servers before 9.5 do not tell; then what was allowed counts
+    p.tls = match p.ask(tls) {
+        Ok(r) => r.first().map_or(String::new(), |r| r.get(0)),
+        Err(_) if must => "TLSv1.2".into(),
+        Err(_) => String::new(),
+    };
     p.label = format!(
         "PostgreSQL {} on {}, database {}",
         version.split_whitespace().next().unwrap_or(""),
@@ -141,7 +151,11 @@ impl Postgres {
                 .build()
                 .map_err(|e| Error::Open(e.to_string()))?;
             let tls = postgres_native_tls::MakeTlsConnector::new(tls);
-            self.con = Some(self.config.connect(tls).map_err(said)?);
+            // the client has a clock for the first step only
+            let config = self.config.clone();
+            let late = || Err(Error::Open("the server does not answer".into()));
+            let con = reach::within(reach::PATIENCE, move || config.connect(tls).map_err(said));
+            self.con = Some(con.unwrap_or_else(late)?);
         }
         Ok(self.con.as_mut().unwrap())
     }
@@ -362,6 +376,9 @@ impl Wire for Postgres {
     }
     fn describe(&self) -> String {
         self.label.clone()
+    }
+    fn notice(&self) -> Option<String> {
+        reach::notice(&self.tls)
     }
     fn database(&self) -> Option<String> {
         Some(self.database.clone())

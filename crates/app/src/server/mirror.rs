@@ -6,6 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use model::*;
 use rusqlite::types::Value as Lite;
 use serde::{Deserialize, Serialize};
+use source::lite::{self, cell, quote as q, value, Forms};
 use source::plan::{How, Plan, Progress, Step};
 use source::{Catalog, Filter, Read, Source, TableInfo};
 use std::collections::{HashMap, HashSet};
@@ -141,12 +142,7 @@ struct Names {
     words: HashSet<String>,
     /// Columns that are not named can change the rows: `SELECT DISTINCT *`.
     all: bool,
-    /// How a yes-or-no column is written where the SELECTs were proven: `active = 't'`.
-    yes_no: HashMap<String, (&'static str, &'static str)>,
-    /// They compare with a text that ends in a space, so such spaces were there where they were proven.
-    spaces: bool,
-    /// Yes-or-no columns that the server keeps as the numbers 0 and 1, as MySQL does.
-    flags: HashSet<String>,
+    forms: Forms,
 }
 const YES_NO: [(&str, &str); 8] = [
     ("t", "f"),
@@ -171,7 +167,7 @@ fn names(queries: &[String]) -> Names {
         });
         let whole = ["distinct", "union", "except", "intersect"];
         out.all |= (0..p.len()).any(|i| word(i, &["natural"]) || star && word(i, &whole));
-        out.spaces |= p.iter().enumerate().any(|(i, x)| {
+        out.forms.spaces |= p.iter().enumerate().any(|(i, x)| {
             let sign = |j: usize| matches!(p.get(j), Some(Part::Sign('=' | ',' | '(')));
             let t = matches!(x, Part::Text(t) if t.ends_with(' ') && !t.trim().is_empty());
             t && i > 0 && sign(i - 1)
@@ -186,7 +182,7 @@ fn names(queries: &[String]) -> Names {
             });
             if let Some(Part::Text(t)) = near {
                 if let Some(form) = YES_NO.iter().find(|f| f.0 == t || f.1 == t) {
-                    out.yes_no.entry(w.clone()).or_insert(*form);
+                    out.forms.yes_no.entry(w.clone()).or_insert(*form);
                 }
             }
         }
@@ -285,7 +281,7 @@ pub fn make(
     }
     let got = fetch(s, &cat, &plan, &mut tell)?;
     note.file = file_name()?;
-    write(&dir.join(&note.file), &got.database, &cat, &said)
+    write(&dir.join(&note.file), &got.database, &cat, &said.forms)
         .map_err(|e| format!("The copy of the database could not be written: {e}"))?;
     note.tables = cat.tables.iter().map(|t| t.table.clone()).collect();
     (note.rows, note.read, note.seconds) = (got.rows, got.rows, got.seconds);
@@ -294,10 +290,14 @@ pub fn make(
 }
 /// The tables that the SELECTs name, and the links between them.
 fn part_of(cat: &Catalog, said: &mut Names) -> Result<Catalog, String> {
-    let tables = wanted(cat, &said.words)?;
+    let mut tables = wanted(cat, &said.words)?;
+    for t in &mut tables {
+        // Passwords are never read, here as little as for the copy the definitions were written on.
+        t.columns.retain(|c| !lite::secret(c));
+    }
     let flag = |c: &&source::ColumnInfo| c.declared.to_lowercase().starts_with("tinyint(1)");
     let flags = tables.iter().flat_map(|t| &t.columns).filter(flag);
-    said.flags = flags.map(|c| c.name.to_lowercase()).collect();
+    said.forms.flags = flags.map(|c| c.name.to_lowercase()).collect();
     let here = |n: &String| tables.iter().any(|t| &t.name == n);
     Ok(Catalog {
         links: (cat.links.iter())
@@ -347,106 +347,23 @@ pub fn tidy(dir: &Path, but: Option<&str>) {
         }
     }
 }
-fn q(n: &str) -> String {
-    format!("\"{}\"", n.replace('"', "\"\""))
-}
-/// Rows as the SELECTs expect them.
-fn put(
-    c: &rusqlite::Connection,
-    name: &str,
-    t: &Table,
-    said: &Names,
-    keep: impl Fn(usize) -> bool,
-) -> rusqlite::Result<()> {
-    if t.rows == 0 {
-        return Ok(());
-    }
-    let columns: Vec<String> = t.columns.iter().map(|c| q(&c.name)).collect();
-    let marks = vec!["?"; columns.len()].join(",");
-    let columns = columns.join(",");
-    let mut put = c.prepare(&format!("INSERT INTO {name} ({columns}) VALUES ({marks})"))?;
-    let forms: Vec<_> = (t.columns.iter())
-        .map(|c| said.yes_no.get(&c.name.to_lowercase()))
-        .collect();
-    let flags: Vec<bool> = (t.columns.iter())
-        .map(|c| said.flags.contains(&c.name.to_lowercase()))
-        .collect();
-    for r in (0..t.rows).filter(|r| keep(*r)) {
-        for (i, c) in t.columns.iter().enumerate() {
-            let v = match (&c.cells[r], forms[i]) {
-                (Value::Bool(b), Some(f)) => Lite::Text(if *b { f.0 } else { f.1 }.into()),
-                (Value::Int(n @ (0 | 1)), Some(f)) if flags[i] => {
-                    Lite::Text(if *n == 1 { f.0 } else { f.1 }.into())
-                }
-                (v, _) => cell(v, said.spaces),
-            };
-            put.raw_bind_parameter(i + 1, v)?;
-        }
-        put.raw_execute()?;
-    }
-    Ok(())
-}
-fn write(path: &Path, db: &Database, cat: &Catalog, said: &Names) -> rusqlite::Result<()> {
-    let mut c = rusqlite::Connection::open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+fn write(path: &Path, db: &Database, cat: &Catalog, said: &Forms) -> rusqlite::Result<()> {
+    let mut c = lite::create(path)?;
     c.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")?;
     let tx = c.transaction()?;
     for t in &db.tables {
         let info = cat.table(&t.name);
-        let name = q(info.map_or(&t.name, |i| &i.table));
-        let defs: Vec<String> = (t.columns.iter())
-            .map(|c| {
-                let kind = match c.kind {
-                    Kind::Bool => "BOOLEAN",
-                    Kind::Int => "BIGINT",
-                    Kind::Num => "DOUBLE",
-                    Kind::Date => "DATE",
-                    Kind::DateTime => "DATETIME",
-                    Kind::Text => "TEXT",
-                };
-                format!("{} {kind}", q(&c.name))
-            })
-            .collect();
-        tx.execute_batch(&format!("CREATE TABLE {name} ({})", defs.join(", ")))?;
-        put(&tx, &name, t, said, |_| true)?;
-        let key: Vec<String> = (info.iter())
-            .flat_map(|i| &i.columns)
-            .filter(|c| c.primary_key)
-            .map(|c| c.name.clone())
-            .collect();
-        let has = |x: &&Vec<String>| {
-            !x.is_empty() && (x.iter()).all(|c| t.columns.iter().any(|y| &y.name == c))
-        };
-        let ways = info.iter().flat_map(|i| &i.indexes).chain([&key]);
-        let mut ways: Vec<_> = ways.filter(has).collect();
-        ways.sort();
-        ways.dedup();
-        for (n, way) in ways.into_iter().enumerate() {
-            let on: Vec<String> = way.iter().map(|c| q(c)).collect();
-            let own = q(&format!("way {n} {}", t.name));
-            tx.execute_batch(&format!("CREATE INDEX {own} ON {name} ({})", on.join(", ")))?;
+        let name = info.map_or(&t.name, |i| &i.table);
+        let columns = t.columns.iter().map(|c| (c.name.as_str(), c.kind));
+        lite::table(&tx, name, columns)?;
+        lite::put(&tx, name, t, said, |_| true)?;
+        if let Some(i) = info {
+            let here: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+            lite::ways(&tx, i, &here)?;
         }
     }
     tx.commit()?;
     c.execute_batch("ANALYZE")
-}
-/// Dates are texts in SQLite: `2026-07-01`, and with a time where the server keeps one. Servers take `A1` and
-/// `A1  ` for the same code and SQLite does not, so spaces at the end go unless the SELECTs count on them.
-fn cell(v: &Value, spaces: bool) -> Lite {
-    match v {
-        Value::Null => Lite::Null,
-        Value::Bool(b) => Lite::Integer(i64::from(*b)),
-        Value::Int(i) => Lite::Integer(*i),
-        Value::Num(n) => Lite::Real(*n),
-        Value::Text(t) if spaces => Lite::Text(t.to_string()),
-        Value::Text(t) => Lite::Text(t.trim_end_matches(' ').to_string()),
-        Value::Date(d) => Lite::Text(d.to_string()),
-        Value::DateTime(d) => Lite::Text(d.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
-    }
 }
 
 /// Which of the rows of a step are read again.
@@ -466,20 +383,6 @@ fn spelled(k: &Key) -> Vec<String> {
             _ => String::new(),
         })
         .collect()
-}
-fn value(v: Lite, kind: Option<Kind>) -> Value {
-    if let (Lite::Text(t), Some(Kind::Date | Kind::DateTime)) = (&v, kind) {
-        let day = || t.parse().map(Value::Date);
-        let form = "%Y-%m-%d %H:%M:%S%.f";
-        let moment = chrono::NaiveDateTime::parse_from_str(t, form).map(Value::DateTime);
-        return moment.or_else(|_| day()).unwrap_or(Value::Null);
-    }
-    match v {
-        Lite::Integer(i) => Value::Int(i),
-        Lite::Real(n) => Value::Num(n),
-        Lite::Text(t) => Value::text(t),
-        _ => Value::Null,
-    }
 }
 fn at(t: &Table, columns: &[String]) -> Option<Vec<usize>> {
     let find = |c: &String| (t.columns.iter()).position(|x| x.name.eq_ignore_ascii_case(c));
@@ -781,8 +684,8 @@ pub fn renew(
                         .sum();
                     of.extend(k.get(skip..skip + n).map(<[Value]>::to_vec));
                 }
-                went =
-                    remove(&tx, &name, &l.from_columns, &of, said.spaces, &give).map_err(lost)?;
+                went = remove(&tx, &name, &l.from_columns, &of, said.forms.spaces, &give)
+                    .map_err(lost)?;
             }
         }
         if alone.is_empty() && !matches!(how, Again::All) {
@@ -791,9 +694,17 @@ pub fn renew(
             alone = call.map_or(vec![], |l| l.to_columns.clone());
         }
         if !alone.is_empty() {
-            remove(&tx, &name, &alone, &keys(new, &alone), said.spaces, &[]).map_err(lost)?;
+            remove(
+                &tx,
+                &name,
+                &alone,
+                &keys(new, &alone),
+                said.forms.spaces,
+                &[],
+            )
+            .map_err(lost)?;
         }
-        put(&tx, &name, new, &said, |_| true).map_err(lost)?;
+        lite::put(&tx, &t.table, new, &said.forms, |_| true).map_err(lost)?;
         // A row that was in these days and is not any more was deleted, or got an older date.
         let have: HashSet<Vec<String>> = keys(new, &key).iter().map(spelled).collect();
         let mut gone: Vec<(Key, Key)> = (went.into_iter())
@@ -830,7 +741,10 @@ pub fn renew(
             let found = found.map_err(wrong)?.table;
             let want: HashSet<Vec<String>> = some.iter().map(|k| spelled(&k.0)).collect();
             let is: Vec<Vec<String>> = keys(&found, &key).iter().map(spelled).collect();
-            put(&tx, &name, &found, &said, |r| want.contains(&is[r])).map_err(lost)?;
+            lite::put(&tx, &t.table, &found, &said.forms, |r| {
+                want.contains(&is[r])
+            })
+            .map_err(lost)?;
             note.read += found.rows as u64;
             older.extend(is.into_iter().filter(|k| want.contains(k)));
         }
@@ -873,7 +787,7 @@ mod tests {
     }
     #[test]
     fn yes_and_no_as_the_select_writes_them() {
-        let form = |q: &str| names(&[q.into()]).yes_no.get("open").copied();
+        let form = |q: &str| names(&[q.into()]).forms.yes_no.get("open").copied();
         assert_eq!(form("SELECT 1 FROM r WHERE open = 't'"), Some(("t", "f")));
         assert_eq!(
             form("SELECT 1 FROM r WHERE r.open IN ('N')"),
@@ -1124,15 +1038,15 @@ mod tests {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE r (open, n)").unwrap();
         let mut said = names(&["SELECT COALESCE(n, 'N') FROM r WHERE open = 'Y'".into()]);
-        said.flags.insert("open".into());
-        put(&c, "r", &t, &said, |_| true).unwrap();
+        said.forms.flags.insert("open".into());
+        lite::put(&c, "r", &t, &said.forms, |_| true).unwrap();
         let q = "SELECT group_concat(COALESCE(open, '-')), group_concat(COALESCE(n, '-')) FROM r";
         let got: (String, String) = c.query_row(q, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(got, ("Y,N,-".into(), "1,0,-".into()));
     }
     #[test]
     fn spaces_at_the_end_of_a_code() {
-        let spaces = |q: &str| names(&[q.into()]).spaces;
+        let spaces = |q: &str| names(&[q.into()]).forms.spaces;
         assert!(!spaces("SELECT a || ' ' || b FROM t WHERE code = 'A1'"));
         assert!(!spaces("SELECT a FROM t WHERE x = ' '"));
         assert!(spaces("SELECT a FROM t WHERE code = 'A1  '"));

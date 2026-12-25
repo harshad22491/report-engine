@@ -96,6 +96,8 @@ pub struct SourceDoc {
     pub has_password: bool,
     pub about: Option<String>,
     pub warning: Option<String>,
+    /// How the connection is encrypted, when that is not as it should be.
+    pub notice: Option<String>,
     pub ready: bool,
 }
 #[derive(Deserialize, Default)]
@@ -188,7 +190,10 @@ impl DataSide {
             if !self.source.ready {
                 return Err("No database is set up yet.".into());
             }
-            self.open = Some(self.connect(&self.source.clone(), None)?);
+            let s = self.connect(&self.source.clone(), None)?;
+            // it can have changed since the database was set up
+            self.source.notice = s.notice();
+            self.open = Some(s);
         }
         self.open.as_mut().ok_or_else(|| "No database.".into())
     }
@@ -881,6 +886,7 @@ impl Office {
         doc.warning = matches!(s.access(), Ok(source::Access::CanWrite)).then(|| {
             "This login could also change data. The app only reads, but a login that can only read is safer. Ask whoever looks after the database for one.".into()
         });
+        doc.notice = s.notice();
         doc.ready = true;
         doc.has_password = match &password {
             Some(p) => !p.is_empty(),

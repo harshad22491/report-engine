@@ -1,9 +1,9 @@
 //! SQL Server without any driver installed (tiberius). Old servers that only speak TLS 1.0 need the
 //! ODBC way: this client refuses such old encryption.
-use crate::addr::Address;
+use crate::addr::{off, Address};
 use crate::convert::{decimal, Filler};
 use crate::reader::{Meter, Reader, Safe, Shape, Wire};
-use crate::{tsql, Access, Catalog, Dialect, Error, Limits, Result, Rows};
+use crate::{reach, tsql, Access, Catalog, Dialect, Error, Limits, Result, Rows};
 use chrono::{Days, Duration as Span, NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
 use model::{Kind, Value};
@@ -26,6 +26,9 @@ pub(crate) struct Mssql {
     database: String,
     label: String,
     lock_seconds: u32,
+    /// No encryption was asked for.
+    plain: bool,
+    notice: Option<String>,
 }
 
 pub(crate) fn open(a: &Address) -> Result<Reader<Mssql>> {
@@ -73,8 +76,19 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Mssql>> {
         database: a.database.clone(),
         label: String::new(),
         lock_seconds: 5,
+        plain: a.option("encrypt").is_some_and(off),
+        // the library itself takes nothing below TLS 1.2
+        notice: match a.option("encrypt") {
+            Some(v) if off(v) => Some(format!("{}, and the password too.", reach::OPEN)),
+            Some("login") => Some(format!("{}. Only the password is encrypted.", reach::OPEN)),
+            _ => None,
+        },
     };
-    let v = m.ask(tsql::VERSION)?.table;
+    let limits = Limits {
+        seconds: reach::PATIENCE as u32,
+        ..Limits::default()
+    };
+    let v = m.go(tsql::VERSION, &[], None, &limits)?.table;
     let cell = |i: usize| match v.columns.get(i).and_then(|c| c.cells.first()) {
         Some(Value::Text(t)) => t.to_string(),
         _ => String::new(),
@@ -113,9 +127,23 @@ fn said(e: tiberius::error::Error) -> Error {
     }
 }
 
+/// What went wrong before the first question.
+fn no_talk(e: tiberius::error::Error, plain: bool) -> Error {
+    use tiberius::error::{Error as E, IoErrorKind as K};
+    match &e {
+        // servers that find no common encryption often just hang up
+        E::Io {
+            kind: K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof,
+            message,
+        } if !plain => Error::OldEncryption(message.clone()),
+        E::Server(_) | E::Tls(_) => said(e),
+        _ => Error::Open(e.to_string()),
+    }
+}
+
 impl Mssql {
-    async fn connect(config: &Config, lock_seconds: u32) -> Result<Con> {
-        let wait = Instant::now() + Duration::from_secs(20);
+    async fn connect(config: &Config, plain: bool, lock_seconds: u32) -> Result<Con> {
+        let wait = Instant::now() + Duration::from_secs(reach::PATIENCE);
         let work = async {
             let tcp = TcpStream::connect_named(config)
                 .await
@@ -126,7 +154,7 @@ impl Mssql {
             let _ = tcp.set_nodelay(true);
             let mut con = Client::connect(config.clone(), tcp.compat_write())
                 .await
-                .map_err(said)?;
+                .map_err(|e| no_talk(e, plain))?;
             run_plain(&mut con, &tsql::settings(lock_seconds)).await?;
             Ok(con)
         };
@@ -150,7 +178,7 @@ impl Mssql {
             self.con = None;
             let c = self
                 .rt
-                .block_on(Self::connect(&self.config, self.lock_seconds))?;
+                .block_on(Self::connect(&self.config, self.plain, self.lock_seconds))?;
             self.con = Some(c);
         }
         let mut con = self.con.take().unwrap();
@@ -351,6 +379,9 @@ impl Wire for Mssql {
     }
     fn describe(&self) -> String {
         self.label.clone()
+    }
+    fn notice(&self) -> Option<String> {
+        self.notice.clone()
     }
     fn database(&self) -> Option<String> {
         Some(self.database.clone())

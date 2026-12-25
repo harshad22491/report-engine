@@ -97,6 +97,10 @@ impl Address {
         s
     }
 }
+/// `encrypt=no` in its spellings.
+pub(crate) fn off(v: &str) -> bool {
+    matches!(v, "no" | "off" | "false")
+}
 /// `%40` -> `@`; a % that is not followed by two hex digits stays.
 fn percent(s: &str) -> String {
     let b = s.as_bytes();

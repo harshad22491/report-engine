@@ -139,7 +139,7 @@ function dropZone(id: string, accept: string, take: (f: Iterable<File>) => void)
 }
 
 // ------------------------------------------------------------ the local app
-interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; ready: boolean }
+interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; notice: string | null; ready: boolean }
 interface Copied { at: string; tables: string[]; rows: number; read: number; whole: string; seconds: number }
 const copied = (c: Copied) =>
   `Last copy: ${moment(c.at)}, ${plural(c.tables.length, 'table')}, ${plural(c.rows, 'row')}. The server gave ${plural(c.read, 'row')} of them in ${Math.max(1, Math.round(c.seconds))} s. Everything was read on ${moment(c.whole)}, and is again after a week.`;
@@ -240,5 +240,5 @@ async function appStart(root: HTMLElement, http: Http) {
         h('div', null, h('h3', null, 'Or let the engine search'), h('p', { class: 'faint' }, 'Works without anybody’s help and finds the simpler rules. It leaves loaded definitions as they are.'), h('div', { class: 'row' }, start)))));
 }
 function connected(s: Source) {
-  return [h('p', { class: 'good-box' }, s.about), s.warning ? h('p', { class: 'warn-box' }, s.warning) : null];
+  return [h('p', { class: 'good-box' }, s.about), s.notice ? h('p', { class: 'warn-box' }, s.notice) : null, s.warning ? h('p', { class: 'warn-box' }, s.warning) : null];
 }

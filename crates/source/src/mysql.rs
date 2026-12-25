@@ -2,7 +2,7 @@
 use crate::addr::Address;
 use crate::convert::{kind_of, Filler};
 use crate::reader::{Meter, Reader, Safe, Shape, Wire};
-use crate::{Access, Catalog, ColumnInfo, Dialect, Error, Limits, Result, Rows, TableInfo};
+use crate::{reach, Access, Catalog, ColumnInfo, Dialect, Error, Limits, Result, Rows, TableInfo};
 use chrono::{NaiveDate, NaiveTime};
 use model::{Kind, Link, Value};
 use mysql::consts::{ColumnFlags, ColumnType};
@@ -17,6 +17,8 @@ pub(crate) struct MySql {
     database: String,
     label: String,
     maria: bool,
+    /// The encryption the server names; empty: none.
+    tls: String,
 }
 
 pub(crate) fn open(a: &Address) -> Result<Reader<MySql>> {
@@ -30,7 +32,7 @@ pub(crate) fn open(a: &Address) -> Result<Reader<MySql>> {
         .user(Some(a.user.clone()))
         .pass(Some(a.password.clone()))
         .db_name(Some(a.database.clone()))
-        .tcp_connect_timeout(Some(Duration::from_secs(20)));
+        .tcp_connect_timeout(Some(Duration::from_secs(reach::PATIENCE)));
     let must = a.option("encrypt").is_some_and(|e| e != "no" && e != "off");
     let never = a.option("encrypt").is_some() && !must;
     // encrypted when the server can; checked against known authorities only when it was asked for
@@ -48,6 +50,7 @@ pub(crate) fn open(a: &Address) -> Result<Reader<MySql>> {
         database: a.database.clone(),
         label: String::new(),
         maria: false,
+        tls: String::new(),
     };
     let version = match m.version() {
         // an office server without encryption; the password still travels scrambled
@@ -112,8 +115,12 @@ const LINKS: &str = "SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED
 
 impl MySql {
     fn version(&mut self) -> Result<String> {
-        let mut con = Conn::new(self.opts.clone()).map_err(said)?;
+        let quiet = Some(Duration::from_secs(reach::PATIENCE / 2));
+        let mut con = Conn::new(self.opts.clone().read_timeout(quiet)).map_err(said)?;
         let v: Option<String> = con.query_first("SELECT VERSION()").map_err(said)?;
+        let tls: Option<(String, String)> =
+            (con.query_first("SHOW SESSION STATUS LIKE 'Ssl_version'")).map_err(said)?;
+        self.tls = tls.map_or(String::new(), |t| t.1);
         self.con = Some(con);
         Ok(v.unwrap_or_default())
     }
@@ -196,6 +203,9 @@ impl Wire for MySql {
     }
     fn describe(&self) -> String {
         self.label.clone()
+    }
+    fn notice(&self) -> Option<String> {
+        reach::notice(&self.tls)
     }
     fn database(&self) -> Option<String> {
         Some(self.database.clone())

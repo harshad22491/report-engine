@@ -8,7 +8,8 @@ description = "Any company's data as model::Database; read-only on every path"
 [dependencies]
 model.workspace = true
 serde.workspace = true
-chrono.workspace = true
+serde_json.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "hooks", "limits", "functions"] }
 csv = "1.4"
 calamine = { version = "0.40", features = ["chrono"] }
@@ -41,7 +42,6 @@ mysql = ["dep:mysql"]
 odbc = ["dep:odbc-api"]
 
 [dev-dependencies]
-serde_json.workspace = true
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "chrono", "native-tls"] }
 tokio = { version = "1", features = ["net", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
