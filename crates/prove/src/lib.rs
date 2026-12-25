@@ -4,6 +4,7 @@
 //! `open` makes a work folder that holds everything the analyst may see, `ask` and `see` answer
 //! questions, `prove` marks a definition. The latest dates of every report are kept aside: `open` never
 //! shows them and `prove` says only how much of them is right. The daily app needs none of this.
+pub mod accept;
 pub mod alarm;
 pub mod ask;
 pub mod cover;
@@ -21,6 +22,7 @@ pub mod prove;
 pub mod span;
 pub mod ties;
 pub mod values;
+pub mod words;
 pub mod work;
 
 pub type Res<T> = Result<T, String>;

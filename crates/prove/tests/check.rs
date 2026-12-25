@@ -780,6 +780,11 @@ fn counted_wrong() {
     );
     let p = run(&w, &ask, &q("pcs")).unwrap();
     assert!(p.done && p.text.contains("counted by eye?"), "{}", p.text);
+    assert!(
+        say(&p, "NOTE") == Say::Waits && waits(&p, "NOTE"),
+        "{}",
+        p.text
+    );
     // always a little less is a rule nearby, whoever vouches for it
     let p = run(
         &w,
@@ -979,7 +984,8 @@ fn one_value_nearly_everywhere() {
         "NOTE = { is = \"sql\", ask = \"always?\" }",
     );
     let p = run(&w, &asked, &one).unwrap();
-    assert_eq!(say(&p, "NOTE"), Say::Accepted, "{}", p.text);
+    assert_eq!(say(&p, "NOTE"), Say::Waits, "{}", p.text);
+    assert!(p.done && waits(&p, "NOTE"), "{}", p.text);
     // codes up to the cut, words from there on
     let zone = q.replace("kind \"", "zone \"");
     for mixed in [false, true] {
@@ -1001,8 +1007,44 @@ fn one_value_nearly_everywhere() {
             );
         }
         let p = run(&w, &toml, &zone).unwrap();
-        let want = if mixed { Say::NotSure } else { Say::Accepted };
-        assert_eq!(say(&p, "NOTE"), want, "{}", p.text);
         assert!(!p.text.contains("FAR"), "{}", p.text);
+        if mixed {
+            assert_eq!(say(&p, "NOTE"), Say::NotSure, "{}", p.text);
+            continue;
+        }
+        // nobody has said yet which words to write: not in use, and the new words are there to say yes to
+        assert_eq!(say(&p, "NOTE"), Say::Waits, "{}", p.text);
+        assert!(p.done && waits(&p, "NOTE"), "{}", p.text);
+        assert!(!p.finding.mistakes.iter().any(|m| m.heading == "NOTE"));
+        let Source::Unsure {
+            best: Some(Expr::Case { when, .. }),
+            why,
+        } = source(&p, "NOTE")
+        else {
+            panic!("{:?}", source(&p, "NOTE"));
+        };
+        let Pred::Cmp { right, .. } = &when[0].0 else {
+            panic!()
+        };
+        assert_eq!(**right, Expr::Const(Value::Date(day(60))));
+        let Expr::Map { pairs, .. } = &when[0].1 else {
+            panic!()
+        };
+        let word = |a: &str, b: &str| (Value::text(a), Value::text(b));
+        assert_eq!(
+            pairs,
+            &[word("A", "AWAY"), word("F", "FAR"), word("N", "NEAR")]
+        );
+        assert!(why.contains("\"F\" became \"FAR\""), "{why}");
     }
+}
+
+fn source<'a>(p: &'a Proof, h: &str) -> &'a Source {
+    let f = p.finding.fields.iter().find(|f| f.heading == h);
+    &f.unwrap().source
+}
+/// The app may not fill the column before somebody has answered.
+fn waits(p: &Proof, h: &str) -> bool {
+    let f = p.finding.fields.iter().find(|f| f.heading == h).unwrap();
+    matches!(f.source, Source::Unsure { best: Some(_), .. }) && f.confidence < 0.9
 }

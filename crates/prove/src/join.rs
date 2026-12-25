@@ -339,12 +339,11 @@ pub fn apart(
                                 score: Score::default(),
                                 explain: "Not proven.".into(),
                             });
-                    if let Source::Rule(Expr::Col { alias, column })
-                    | Source::RuleThenTyped(Expr::Col { alias, column }) = &mut x.source
+                    if let Source::Rule(e)
+                    | Source::RuleThenTyped(e)
+                    | Source::Unsure { best: Some(e), .. } = &mut x.source
                     {
-                        if alias == WrittenSql::ALIAS {
-                            *column = own.heading.clone();
-                        }
+                        crate::words::renamed(e, WrittenSql::ALIAS, &own.heading);
                     }
                     x.heading = own.heading.clone();
                     x

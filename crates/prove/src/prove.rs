@@ -1,5 +1,6 @@
 //! Runs a definition for the dates of the old workbooks and compares cell by cell.
 //! Of the dates kept aside it says only how much is right.
+use crate::accept;
 use crate::alarm;
 use crate::ask::{log, mask_of, problem, save_mask, short};
 use crate::cover::{Count, Cover};
@@ -13,6 +14,7 @@ use crate::mask::{amounts, Mask};
 use crate::span::span_of;
 use crate::ties::{cut_off, lines_tied, seconds, sides, tie, Items};
 use crate::values::Values;
+use crate::words::{self, Words};
 use crate::work::{aside, Report, Work};
 use crate::{text, Args, Res};
 use chrono::{Datelike, Days, Months, NaiveDate};
@@ -55,6 +57,9 @@ impl Tally {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Say {
     Accepted,
+    /// Nothing is left to find out from the workbook, but somebody must answer first. The app does not fill
+    /// the column before that.
+    Waits,
     NotSure,
 }
 #[derive(Clone, Debug)]
@@ -67,6 +72,8 @@ pub struct ColumnResult {
     pub beyond: f64,
     pub say: Say,
     pub why: String,
+    /// Other words for the same values on the latest dates.
+    pub words: Option<Words>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct RowsResult {
@@ -175,13 +182,14 @@ pub fn prove(a: &[String]) -> Res<()> {
                 let typed = |c: &ColumnResult| c.verdict == Some(Verdict::Typed);
                 let selected = |c: &ColumnResult| c.verdict.as_ref().is_some_and(|v| v.selects());
                 short_list.push(format!(
-                    "{}: {} columns: {} from the database, {} formula or fixed, {} typed, {} NOT SURE; rows {}{}",
+                    "{}: {} columns: {} from the database, {} formula or fixed, {} typed, {} waiting for an answer, {} NOT SURE; rows {}{}",
                     r.name,
                     p.columns.len(),
                     count(&|c| sure(c) && selected(c)),
                     count(&|c| sure(c) && !selected(c) && !typed(c)),
                     count(&typed),
-                    count(&|c| !sure(c)),
+                    count(&|c| c.say == Say::Waits),
+                    count(&|c| c.say == Say::NotSure),
                     if p.rows.ok {
                         "accepted"
                     } else {
@@ -253,6 +261,8 @@ pub fn across(raw: &Region) -> bool {
     let n = own.iter().filter(day).count();
     n >= 10 && n * 2 >= own.len()
 }
+/// With fewer lines kept aside the app asks an administrator first (`proof::ENOUGH_CELLS` there).
+const SEEN_ENOUGH: usize = 20;
 fn seal(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -894,6 +904,7 @@ pub fn check(
             beyond: 1.0,
             say: Say::NotSure,
             why: String::new(),
+            words: None,
         };
         let Some(v) = &verdicts[i] else {
             c.why = "no verdict yet".into();
@@ -948,23 +959,33 @@ pub fn check(
                 judge(&mut c, v == &Verdict::First, single, how);
                 let asked = d.ask.iter().find(|a| field(&a.0) == Some(i));
                 if c.say == Say::NotSure && !single && v == &Verdict::Sql && c.open.holds(0.95) {
-                    if let Some(k) = other_words(f, &seen) {
-                        c.say = Say::Accepted;
-                        c.why = format!("on the dates kept aside the workbook writes other words for the same values, one for each ({k} values): the rule is right; ask the client which words to write from now on");
+                    let cells: Vec<words::Cell> = (seen.iter().zip(&once))
+                        .map(|(s, p)| words::Cell {
+                            day: reg.d[p.0],
+                            book: s.book,
+                            made: s.made,
+                            ok: s.ok,
+                            kept: s.kept,
+                        })
+                        .collect();
+                    c.words = (f.is == Is::Text).then(|| words::find(&cells)).flatten();
+                    if c.words.is_some() {
+                        c.say = Say::Waits;
+                        c.why = "on the dates kept aside the workbook writes other words for the same values, one for each. Leave the SELECT as it is; ask the client which words to write from now on (the app shows the administrator the new words)".into();
                     }
                 }
                 if c.say == Say::NotSure && how.count && !single && c.beyond >= 0.8 {
                     let near = c.open.rate() >= 0.9 && c.kept.rate() >= 0.85;
                     match asked.filter(|_| near && v == &Verdict::Sql) {
                         Some(a) => {
-                            c.say = Say::Accepted;
+                            c.say = Say::Waits;
                             c.why =
                                 format!("the misses look like miscounts; ask the client: {}", a.1);
                         }
                         None => {
                             c.why += "; they look like miscounts (small, up and down, scattered)";
                             if near {
-                                c.why += ": if nothing else explains them, accept it and ask the client: { is = \"sql\", ask = \"the question\" }";
+                                c.why += ": if nothing else explains them, say so and ask the client: { is = \"sql\", ask = \"the question\" }";
                             }
                         }
                     }
@@ -992,7 +1013,7 @@ pub fn check(
                         Changes::Other => {}
                         Changes::Never => match asked.filter(|_| v == &Verdict::Sql) {
                             Some(a) => {
-                                c.say = Say::Accepted;
+                                c.say = Say::Waits;
                                 c.why = format!(
                                     "always the same value so far; ask the client: {}",
                                     a.1
@@ -1049,7 +1070,8 @@ pub fn check(
                         format!("{}: the workbook writes {y} where the SELECT gives {z} (leading zeros). They count as the same, but the report must look as before: give the form of the workbook", f.heading),
                     ));
                 }
-                let settled = v == &Verdict::Sql && c.say == Say::Accepted;
+                accept::guard(&mut c);
+                let settled = v == &Verdict::Sql && c.say != Say::NotSure;
                 if !bad.is_empty() && (!settled || bad.len() >= 8) {
                     let mut t = differences(
                         &reg, i, &there, &bad, &made, x, &kept, &keys, m, examples, settled,
@@ -1196,6 +1218,7 @@ pub fn check(
                 accept_plain(&mut c, "the numbers do not count 1, 2, 3");
             }
         }
+        accept::guard(&mut c);
         columns.push(c);
     }
 
@@ -1261,10 +1284,12 @@ pub fn check(
             },
             if typed {
                 "typed"
-            } else if c.say == Say::Accepted {
-                "ACCEPTED"
             } else {
-                "NOT SURE"
+                match c.say {
+                    Say::Accepted => "ACCEPTED",
+                    Say::Waits => "WAITS FOR AN ANSWER",
+                    Say::NotSure => "NOT SURE",
+                }
             },
             if c.why.is_empty() {
                 String::new()
@@ -1423,9 +1448,18 @@ pub fn check(
             );
         }
     }
-    let done = rows.ok && columns.iter().all(|c| c.say == Say::Accepted);
+    let done = rows.ok && columns.iter().all(|c| c.say != Say::NotSure);
     if done {
-        out += "This report is settled.\n";
+        let waits = columns.iter().filter(|c| c.say == Say::Waits);
+        let waits: Vec<&str> = waits.map(|c| c.heading.as_str()).collect();
+        out += "This report is settled";
+        if !waits.is_empty() {
+            out += &format!(
+                ", but the app leaves {} to people until an administrator has answered",
+                waits.join(" | ")
+            );
+        }
+        out += ".\n";
     }
     let mut sheets = BTreeMap::new();
     if let Some((f, x)) = field(SHEET)
@@ -1691,40 +1725,6 @@ fn changes(f: &Fld, seen: &[Seen]) -> Changes {
         Changes::Other
     }
 }
-/// On the dates kept aside the workbook has another word for each value of the SELECT (`NEAR` for `N`), always
-/// the same one: how many such values. Values that stand once show nothing.
-fn other_words(f: &Fld, seen: &[Seen]) -> Option<usize> {
-    if f.is != Is::Text {
-        return None;
-    }
-    let kept: Vec<&Seen> = seen.iter().filter(|s| s.kept).collect();
-    let mut by: HashMap<Key, HashMap<Key, usize>> = HashMap::new();
-    for s in kept
-        .iter()
-        .filter(|s| !s.ok && !s.book.is_blank() && !s.made.is_blank())
-    {
-        *by.entry(key(s.made))
-            .or_default()
-            .entry(key(s.book))
-            .or_default() += 1;
-    }
-    let (mut told, mut words, mut more) = (0, HashSet::new(), 0);
-    for v in by.values() {
-        let (word, n) = v.iter().max_by_key(|x| x.1)?;
-        if *n >= 2 {
-            // two values under one word are no other writing
-            if !words.insert(*word) || by.contains_key(word) {
-                return None;
-            }
-            told += n;
-            more += n - 1;
-        }
-    }
-    let right = kept.iter().filter(|s| s.ok).count();
-    (words.len() >= 2 && more >= 4 && (right + told) * 100 >= kept.len() * 95)
-        .then_some(words.len())
-}
-
 /// Agreement beyond that of shuffled lines, worked out exactly from how often each value occurs.
 fn beyond(f: &Fld, pairs: &[Pair], made: &Made, x: usize, right: f64) -> f64 {
     let n = pairs.len() as f64;
@@ -2164,9 +2164,10 @@ fn report(
                         true => "",
                         false => " The workbook writes it once and leaves the lines below empty.",
                     },
-                    match c.why.split_once("ask the client: ") {
-                        Some((_, q)) => format!(" Some lines were counted otherwise. Ask: {q}"),
-                        None => String::new(),
+                    match c.kept.all < SEEN_ENOUGH || sure.min(c.beyond) < 0.9 {
+                        true =>
+                            " That is little to go by: look at the examples before you say yes.",
+                        false => "",
                     }
                 ),
             ),
@@ -2207,6 +2208,33 @@ fn report(
                 0.9,
                 "Typed by people.".into(),
             ),
+            // never in use before somebody says yes
+            (Some(Verdict::Sql), _) if rows.ok && c.say == Say::Waits => {
+                let (best, why) = match &c.words {
+                    Some(w) => (w.rule(from_sql()), w.tell()),
+                    None => (from_sql(), {
+                        let mut t = c.why.chars();
+                        let first = t
+                            .next()
+                            .map_or(String::new(), |c| c.to_uppercase().to_string());
+                        format!("{first}{}", t.as_str())
+                    }),
+                };
+                (
+                    Source::Unsure {
+                        best: Some(best),
+                        why: why.clone(),
+                    },
+                    sure.min(c.beyond).clamp(0.0, 0.85),
+                    format!(
+                        "Waits for your answer. {why} {}{rate}",
+                        match c.words {
+                            Some(_) => "Letter by letter, with the words as they were: ",
+                            None => "",
+                        }
+                    ),
+                )
+            }
             (_, _) => {
                 let why = match (ok, c.why.is_empty()) {
                     (true, _) => "Which lines the report has is not proven.".to_string(),
