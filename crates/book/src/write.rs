@@ -1,4 +1,5 @@
 //! Puts records into a copy of a workbook, in place: everything that is not touched stays as it was.
+use crate::calc::Touched;
 use crate::cross::{heading, show};
 use crate::detect::{Line, Table};
 use crate::grid::{follow, formula_of, prefix_of, CellX, SheetX, Shift};
@@ -35,12 +36,13 @@ pub fn write(
     let mut left: Vec<&Record> = new.iter().collect();
     let mut rounds = 0;
     let mut made = None;
+    let mut touched = Touched::default();
     while !left.is_empty() {
         rounds += 1;
         if rounds > 400 {
             return Err("The new rows did not fit into this workbook.".into());
         }
-        let (next, rest, now) = step(&bytes, region, &left, options, made.take())?;
+        let (next, rest, now) = step(&bytes, region, &left, options, made.take(), &mut touched)?;
         made = now;
         if rest.len() == left.len() && next == bytes {
             return Err("The new rows did not fit into this workbook.".into());
@@ -48,7 +50,7 @@ pub fn write(
         bytes = next;
         left = rest;
     }
-    Ok(bytes)
+    crate::calc::refresh(&bytes, &touched)
 }
 
 /// A sheet that was just added, still empty: its layout is known and need not be read from it.
@@ -92,6 +94,7 @@ fn step<'r>(
     new: &[&'r Record],
     options: &Options,
     mut made: Option<Made>,
+    touched: &mut Touched,
 ) -> Result<Step<'r>, String> {
     let mut pack = Pack::open(bytes)?;
     let head = crate::xlsx::head(&mut pack.zip)?;
@@ -129,6 +132,7 @@ fn step<'r>(
         samples: BTreeMap::new(),
         forms: vec![],
         serial: vec![],
+        touched,
     };
 
     // which list the first record belongs to; all records of that list go with it
@@ -632,6 +636,7 @@ struct Job<'a> {
     forms: Vec<Option<(String, u32, u32)>>,
     /// Columns that number the rows from 1, as the other sheets show, for a sheet that is still empty.
     serial: Vec<u32>,
+    touched: &'a mut Touched,
 }
 impl Job<'_> {
     fn sheet_part(&self, i: usize) -> String {
@@ -643,12 +648,15 @@ impl Job<'_> {
             .pack
             .get(&part)
             .ok_or("A sheet of the workbook could not be read.")?;
-        SheetX::parse(&x).ok_or("A sheet of the workbook could not be read.".into())
+        let mut s = SheetX::parse(&x).ok_or("A sheet of the workbook could not be read.")?;
+        s.touched = self.touched.cells.get(&part).cloned().unwrap_or_default();
+        Ok(s)
     }
     fn close(&mut self, i: usize, mut s: SheetX) {
         s.set_dimension();
         let part = self.sheet_part(i);
         self.pack.set(&part, s.text());
+        self.touched.cells.insert(part, s.touched);
     }
     /// Applies a shift everywhere it is felt. The changed sheet itself comes in open and goes out open.
     fn shift(&mut self, i: usize, s: &mut SheetX, sh: &Shift) {
@@ -1080,6 +1088,7 @@ impl Job<'_> {
                 if let Some(x) = s.row(r).cells.get_mut(&c) {
                     x.inner = inner;
                 }
+                s.touched.insert((r, c), false);
             }
         }
         self.close(i, s);
@@ -1329,6 +1338,7 @@ impl Job<'_> {
         let style = x.style().unwrap_or(0);
         x.attrs = style_attr(style) + kind;
         x.inner = format!("{}<v>{text}</v>", &x.inner[f.at.0..f.at.1]);
+        s.touched.insert((r, c), true);
     }
     /// A value as a cell, written the way the column writes it.
     fn cell(&mut self, v: &Value, style: u32, sample: Option<&Value>) -> CellX {
@@ -1897,6 +1907,7 @@ impl Job<'_> {
             }
         }
         self.pack.set(&to, s.text());
+        self.touched.new.insert(to.clone());
         self.pack.add_content_type(
             &to,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",

@@ -230,6 +230,26 @@ def place(at):
     return s.strip("'").replace("''", "'"), m[1], int(m[2])
 
 
+def saved_sums(path, to):
+    """The saved result of every plain SUM is the sum of what is saved above it: a preview does not calculate."""
+    def off(p):
+        f, v = openpyxl.load_workbook(p), openpyxl.load_workbook(p, data_only=True)
+        out = []
+        for ws in f.worksheets:
+            for row in ws.iter_rows():
+                for c in row:
+                    m = re.fullmatch(r"=SUM\((\$?[A-Z]+\$?\d+:\$?[A-Z]+\$?\d+)\)", c.value) if isinstance(c.value, str) else None
+                    if m:
+                        x = [y.value for r in v[ws.title][m[1].replace("$", "")] for y in r]
+                        want, got = sum(y for y in x if isinstance(y, (int, float)) and not isinstance(y, bool)), v[ws.title][c.coordinate].value
+                        if got is None or isinstance(got, (int, float)) and abs(got - want) > 1e-6 * max(1, abs(want)):
+                            out.append(f"{ws.title}!{c.coordinate} shows {got}, not {want}")
+        return out
+
+    bad = off(to)
+    return bad[0] if len(bad) > len(off(path)) else None
+
+
 def check(path, old, name, new, n):
     region = dict(old, rows=new)
     base = os.path.splitext(os.path.basename(path))[0]
@@ -308,6 +328,9 @@ def check(path, old, name, new, n):
                 return f"no formula in {f['heading']} of a new row", to
     changed = {place(c["at"])[0] for i in placed for c in g["rows"][i]["cells"] if c["at"]}
     why = kept(path, to, changed)
+    if why:
+        return why, to
+    why = saved_sums(path, to)
     if why:
         return why, to
     # totals
@@ -391,7 +414,29 @@ def errors(path):
     return sum(1 for ws in wb.worksheets for row in ws.iter_rows() for c in row if isinstance(c.value, str) and re.match(r"#(REF|NAME|VALUE|DIV/0|N/A|NUM)", c.value) or isinstance(c.value, str) and c.value.startswith("Err:"))
 
 
+def saved(path, right):
+    """Formulas whose saved result is not what LibreOffice works out, how many have none, and how many there are."""
+    f, v, w = (openpyxl.load_workbook(p, data_only=d) for p, d in ((path, False), (path, True), (right, True)))
+    off, none, n = [], 0, 0
+    for s in f.sheetnames:
+        for row in f[s].iter_rows():
+            for c in row:
+                if c.data_type != "f":
+                    continue
+                n += 1
+                a, b = v[s][c.coordinate].value, w[s][c.coordinate].value
+                if a is None:
+                    none += b not in (None, "")
+                elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                    if abs(a - b) > 1e-9 * max(1, abs(a), abs(b)):
+                        off.append((s, c.coordinate, c.value if isinstance(c.value, str) else "array", a, b))
+                elif a != b and not (a in (None, "") and b in (None, "")):
+                    off.append((s, c.coordinate, c.value if isinstance(c.value, str) else "array", a, b))
+    return off, none, n
+
+
 bad = {}
+tally = collections.Counter()
 if "--nocalc" not in sys.argv:
     convert([r[4] for r in made], calc)
     convert(sorted({r[5] for r in made}), calc + "/before")
@@ -401,6 +446,13 @@ if "--nocalc" not in sys.argv:
             bad[r[4]] = "LibreOffice did not open it"
         elif errors(a) > errors(b):
             bad[r[4]] = f"{errors(a)} errors after, {errors(b)} before"
+        else:
+            off, none, all_ = saved(r[4], a)
+            # a result that was wrong in the book as it came is not looked at
+            old = saved(r[5], b)[0]
+            tally.update(formulas=all_, without=none)
+            if len(off) > len(old):
+                bad[r[4]] = f"saved results: {off[:4]}"
 
 count = collections.Counter()
 for file, rid, name, why, to, _ in results:
@@ -413,3 +465,5 @@ for file, rid, name, why, to, _ in results:
 for name in dict.fromkeys(k[0] for k in count):
     n = sum(count[name, k] for k in ("ok", "refused", "wrong"))
     print(f"{name:10} {count[name, 'ok']}/{n} right, {count[name, 'refused']} refused, {count[name, 'wrong']} wrong")
+if tally:
+    print(f"{tally['formulas']} formulas in the copies, {tally['without']} left without a saved result")

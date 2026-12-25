@@ -61,7 +61,7 @@ pub enum Part<'a> {
     /// Sheet prefix as written (`Jul!`, `'My sheet'!`) or empty, then one or two ends.
     Ref(&'a str, End, Option<End>),
 }
-fn end(s: &str) -> Option<(End, usize)> {
+pub(crate) fn end(s: &str) -> Option<(End, usize)> {
     let b = s.as_bytes();
     let mut i = 0;
     let da = b.first() == Some(&b'$');

@@ -1,6 +1,7 @@
 //! Workbooks: find every list staff keep in them, straighten it out (`regions`), and put values back (`write`).
 //! Bytes in, bytes out; no files, no clock, so it runs in a browser too.
 mod blocks;
+mod calc;
 mod cross;
 mod detect;
 mod formula;

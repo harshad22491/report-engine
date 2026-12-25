@@ -183,6 +183,8 @@ pub(crate) struct SheetX {
     pub tail: String,
     /// Namespace prefix some programs write: `x:`.
     p: String,
+    /// Cells that were changed; `true` for a formula that was given its result.
+    pub touched: BTreeMap<(u32, u32), bool>,
 }
 fn without(attrs: &str, names: &[&str]) -> String {
     crate::xml::attrs(attrs)
@@ -204,6 +206,7 @@ impl SheetX {
                 rows: BTreeMap::new(),
                 tail: format!("</{p}sheetData>{}", &x[open.end..]),
                 p,
+                touched: BTreeMap::new(),
             });
         }
         let mut out = SheetX {
@@ -211,6 +214,7 @@ impl SheetX {
             rows: BTreeMap::new(),
             tail: String::new(),
             p,
+            touched: BTreeMap::new(),
         };
         let (mut next_r, mut next_c) = (0u32, 0u32);
         let mut row: Option<(u32, usize, RowX)> = None;
@@ -323,6 +327,21 @@ impl SheetX {
     }
     pub fn put(&mut self, r: u32, c: u32, x: CellX) {
         self.row(r).cells.insert(c, x);
+        self.touched.insert((r, c), false);
+    }
+    /// Saves the result of a formula, given as type and text, or takes the old one away.
+    pub fn result(&mut self, r: u32, c: u32, v: Option<(&str, String)>) {
+        let p = self.p.clone();
+        let Some(x) = self.row(r).cells.get_mut(&c) else {
+            return;
+        };
+        let f = formula_of(&x.inner).map_or(String::new(), |f| x.inner[f.at.0..f.at.1].into());
+        x.attrs = without(&x.attrs, &["t"]);
+        x.inner = f;
+        if let Some((kind, text)) = v {
+            x.attrs += kind;
+            x.inner += &format!("<{p}v>{text}</{p}v>");
+        }
     }
     /// Empties a cell but keeps its look.
     pub fn clear(&mut self, r: u32, c: u32) {
@@ -331,6 +350,7 @@ impl SheetX {
                 x.inner.clear();
                 x.attrs = without(&x.attrs, &["t"]);
             }
+            self.touched.insert((r, c), false);
         }
     }
     /// Writes every shared formula out for the cells whose group `which` names; all groups when `None`.
@@ -457,6 +477,17 @@ impl SheetX {
         }
     }
     fn move_cells(&mut self, sh: &Shift) {
+        self.touched = std::mem::take(&mut self.touched)
+            .into_iter()
+            .filter_map(|((r, c), v)| {
+                let (at, other) = if sh.columns { (c, r) } else { (r, c) };
+                if other < sh.lo || other > sh.hi {
+                    return Some(((r, c), v));
+                }
+                let to = sh.point(at)?;
+                Some((if sh.columns { (r, to) } else { (to, c) }, v))
+            })
+            .collect();
         let old = std::mem::take(&mut self.rows);
         let whole = sh.lo == 0 && sh.hi >= 16_383;
         for (r, mut row) in old {

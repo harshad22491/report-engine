@@ -51,7 +51,7 @@ impl<'a> Pack<'a> {
         if !known && !self.added.iter().any(|a| a == name) {
             self.added.push(name.to_string());
         }
-        self.changed.insert(name.to_string(), text);
+        self.changed.insert(name.to_string(), prefixed(text));
     }
     pub fn remove(&mut self, name: &str) {
         self.gone.insert(name.to_string());
@@ -161,6 +161,33 @@ impl<'a> Pack<'a> {
         }
         Ok(out.finish().map_err(|e| bad(&e))?.into_inner())
     }
+}
+/// Some programs write every tag with a prefix, `x:row`; new tags need it too, or Excel does not know them.
+fn prefixed(x: String) -> String {
+    let mut s = crate::xml::Scan::new(&x);
+    let Some(root) = s.by_ref().find(|t| t.kind != crate::xml::Kind::Close) else {
+        return x;
+    };
+    let tag = &x[root.start + 1..root.end];
+    let Some(p) = tag.find(root.name).map(|i| &tag[..i]) else {
+        return x;
+    };
+    if p.is_empty() || x.contains(" xmlns=\"") {
+        return x;
+    }
+    let mut out = String::with_capacity(x.len() + x.len() / 8);
+    let mut last = root.end;
+    out.push_str(&x[..last]);
+    for t in s {
+        let from = t.start + 1 + x[t.start + 1..].starts_with('/') as usize;
+        if x[from..].starts_with(t.name) {
+            out.push_str(&x[last..from]);
+            out.push_str(p);
+            last = from;
+        }
+    }
+    out.push_str(&x[last..]);
+    out
 }
 pub(crate) fn rels_name(of: &str) -> String {
     let (dir, file) = of.rsplit_once('/').unwrap_or(("", of));
