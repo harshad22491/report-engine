@@ -458,3 +458,124 @@ fn generate_adds_the_new_days_below_the_old_rows_and_keeps_those() {
     assert_eq!(new[0][1], model::Value::text("B-0121"));
     assert_eq!(new[0][5].as_f64(), Some(12.0));
 }
+
+/// A database server seen through a copy that was made on one day.
+struct Copy {
+    inner: app::desk::local::Local,
+    made: chrono::NaiveDate,
+    can_renew: Option<chrono::NaiveDate>,
+}
+impl app::desk::Engine for Copy {
+    fn rows(
+        &mut self,
+        rule: &model::RowRule,
+        exprs: &[model::Expr],
+        when: &app::desk::When,
+    ) -> Result<Vec<app::desk::Made>, String> {
+        self.inner.rows(rule, exprs, when)
+    }
+    fn written(
+        &mut self,
+        sql: &model::WrittenSql,
+        from: chrono::NaiveDate,
+        to: chrono::NaiveDate,
+    ) -> Result<Vec<app::desk::Made>, String> {
+        let f = finding();
+        let rule = |h: &str| match &f.fields.iter().find(|x| x.heading == h).unwrap().source {
+            model::Source::Rule(e) => e.clone(),
+            s => panic!("{h}: {s:?}"),
+        };
+        let exprs: Vec<_> = sql.columns.iter().map(|c| rule(&c.0)).collect();
+        let when = app::desk::When {
+            dates: from.iter_days().take_while(|d| *d <= to).collect(),
+            days_off: vec![],
+            known: None,
+        };
+        self.inner.rows(&f.rowset.unwrap(), &exprs, &when)
+    }
+    fn copied(&mut self, _: &model::WrittenSql) -> Option<app::desk::Copied> {
+        Some(app::desk::Copied {
+            at: at(&self.made.to_string()).at,
+            day: self.made,
+        })
+    }
+    fn renew(&mut self) -> Result<(), String> {
+        self.made = self.can_renew.ok_or("The server is left alone now.")?;
+        Ok(())
+    }
+    fn region(&mut self, id: &str) -> Result<std::sync::Arc<model::Region>, String> {
+        self.inner.region(id)
+    }
+    fn fill(&mut self, _: &str, _: &[app::desk::FillDay]) -> Result<app::desk::Filled, String> {
+        Ok(app::desk::Filled::default())
+    }
+}
+#[test]
+fn no_workbook_from_a_copy_made_before_the_date_was_over() {
+    let o = Office::new();
+    let mut desk = o.desk;
+    let mut e = Copy {
+        inner: o.engine,
+        made: day("2026-08-11"),
+        can_renew: None,
+    };
+    let mut f = finding();
+    let column = |h: &str| (h.to_string(), h.to_string());
+    f.rowset = None;
+    f.sql = Some(model::WrittenSql {
+        text: "SELECT".into(),
+        dialect: "sqlite".into(),
+        day: Some("DATE".into()),
+        key: vec!["BILL NO".into()],
+        columns: ["DATE", "BILL NO", "PARTY"].map(column).to_vec(),
+        rows_by_people: false,
+    });
+    for x in &mut f.fields {
+        x.source = match ["DATE", "BILL NO", "PARTY"].contains(&x.heading.as_str()) {
+            true => model::Source::Rule(model::Expr::Col {
+                alias: model::WrittenSql::ALIAS.into(),
+                column: x.heading.clone(),
+            }),
+            false => model::Source::Typed { why: String::new() },
+        };
+    }
+    let db = e.inner.db.clone();
+    let come = app::desk::Come::Definitions;
+    desk.install(
+        &mut e,
+        &boss(),
+        at("2026-08-10"),
+        &db,
+        vec![f],
+        come,
+        |_| {},
+    )
+    .unwrap();
+    let mut ask = |e: &mut Copy, on: &str, method: &str| {
+        let a = json!({"report": REPORT, "day": "2026-08-11", "anyway": true});
+        match desk.call(e, &clerk(), at(on), method, &a)? {
+            app::desk::Reply::Json(j) => Ok::<_, Refusal>(j),
+            app::desk::Reply::File(f) => Ok(json!(f.notes)),
+        }
+    };
+    // While the date runs the copy is of today; the person is told that more can come.
+    let d = ask(&mut e, "2026-08-11", "day").unwrap();
+    assert_eq!(d["copy"]["whole"], false, "{d}");
+    assert!(!d["rows"].as_array().unwrap().is_empty(), "{d}");
+    // The next day the same copy is not enough, and it cannot be renewed.
+    let no = ask(&mut e, "2026-08-12", "generate").unwrap_err();
+    let said = no.json()["error"].as_str().unwrap().to_string();
+    assert!(
+        said.contains("11/08/2026") && said.contains("before this date was over"),
+        "{said}"
+    );
+    let no = ask(&mut e, "2026-08-12", "renew").unwrap_err();
+    assert!(matches!(no, Refusal::Conflict(_)), "{no:?}");
+    e.can_renew = Some(day("2026-08-12"));
+    let d = ask(&mut e, "2026-08-12", "renew").unwrap();
+    assert_eq!(d["copy"]["whole"], true, "{d}");
+    assert_eq!(ask(&mut e, "2026-08-12", "generate").unwrap(), json!([]));
+    // What is in the workbook now does not follow the copy any more.
+    let d = ask(&mut e, "2026-08-12", "day").unwrap();
+    assert_eq!(d["copy"], Json::Null, "{d}");
+}

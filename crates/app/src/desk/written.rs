@@ -1,10 +1,13 @@
 //! Where the rows of a report come from: a rule the finder made, or one SELECT somebody wrote and
 //! `prove` checked against the old workbooks. Both are asked through `rows`, and only here.
+use super::proof::Habit;
 use super::{Engine, Made, When};
 use chrono::{Datelike, Days, Months, NaiveDate};
 use find::cell::{clean, text_date};
 use model::*;
 use serde_json::{json, Value as Json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub enum Basis {
@@ -139,9 +142,21 @@ fn as_day(v: &Value) -> Option<NaiveDate> {
     })
 }
 /// A SELECT may write a date or a number as text. The workbook gets what the column holds.
-pub fn fit(v: Value, kind: Kind) -> Value {
+pub fn fit(v: Value, habit: &Habit) -> Value {
+    if let Some(width) = habit.code {
+        // `42` of the database is `0042` in the workbook, and its rows are found by that.
+        let digits = match &v {
+            Value::Int(i) if *i >= 0 => i.to_string(),
+            Value::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n < 9e15 => format!("{n:.0}"),
+            Value::Text(t) if t.bytes().all(|b| b.is_ascii_digit()) => t.to_string(),
+            _ => String::new(),
+        };
+        if !digits.is_empty() && digits.len() <= width {
+            return Value::text(format!("{digits:0>width$}"));
+        }
+    }
     let Value::Text(t) = &v else { return v };
-    match kind {
+    match habit.kind {
         Kind::Date => text_date(t, false).map_or(v, Value::Date),
         Kind::Int | Kind::Num => match find::cell::number(&v) {
             Some(n) if n.fract() == 0.0 && n.abs() < 9e15 && !t.trim().starts_with('0') => {
@@ -181,5 +196,99 @@ pub fn explain(sql: &WrittenSql) -> String {
         format!("People decide which rows there are. For a row they add, one SELECT written for this report looks the other columns up by {key}.")
     } else {
         format!("One SELECT written for this report gives the rows. A row is known by {key}. The SELECT was checked against the old workbook.")
+    }
+}
+/// The definitions as they fit the lists that are read here now. A heading may have a newer name; a list that is
+/// gone or a rule without its column means that they were proven with other files or another version.
+pub fn to_lists(
+    found: Vec<Finding>,
+    lists: &BTreeMap<String, Arc<Region>>,
+) -> Result<Vec<Finding>, String> {
+    let again = "Were they proven with other files, or with another version of the engine? Then run `engine prove` again and load its new file.";
+    let mut out = vec![];
+    for mut f in found {
+        let Some(list) = lists.get(&f.region) else {
+            // Nothing was found for it, so nothing is lost.
+            if f.sql.is_none() && f.rowset.is_none() {
+                continue;
+            }
+            return Err(format!(
+                "The list “{}” is not in the Excel files here. {again}",
+                f.region
+            ));
+        };
+        let mut taken: Vec<&str> = vec![];
+        for x in &mut f.fields {
+            let now = (list.fields.iter().find(|y| y.heading == x.heading))
+                .or_else(|| list.fields.iter().find(|y| y.also.contains(&x.heading)));
+            let ruled = matches!(x.source, Source::Rule(_) | Source::RuleThenTyped(_));
+            match now {
+                Some(y) if !taken.contains(&y.heading.as_str()) => {
+                    taken.push(&y.heading);
+                    if y.heading != x.heading {
+                        for c in f.sql.iter_mut().flat_map(|s| &mut s.columns) {
+                            if c.0 == x.heading {
+                                c.0.clone_from(&y.heading);
+                            }
+                        }
+                        x.heading.clone_from(&y.heading);
+                    }
+                }
+                _ if ruled => {
+                    return Err(format!(
+                        "The list “{}” has no column “{}” of its own now. {again}",
+                        f.region, x.heading
+                    ))
+                }
+                _ => {}
+            }
+        }
+        out.push(f);
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "Nothing in this file belongs to the Excel files here. {again}"
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::proof::habits;
+    use super::*;
+    fn column(cells: &[Value]) -> Habit {
+        let rows = cells.iter().map(|v| Record {
+            cells: vec![Cell {
+                value: v.clone(),
+                ..Cell::default()
+            }],
+        });
+        let region = Region {
+            fields: vec![Field::default()],
+            rows: rows.collect(),
+            ..Region::default()
+        };
+        habits(&region).remove(0)
+    }
+    fn texts(all: &[&str]) -> Habit {
+        column(&all.iter().map(Value::text).collect::<Vec<_>>())
+    }
+    #[test]
+    fn codes_keep_their_zeros() {
+        let h = texts(&["0101", "0127", "0999", "1200"]);
+        assert_eq!(fit(Value::Int(42), &h), Value::text("0042"));
+        assert_eq!(fit(Value::Num(42.0), &h), Value::text("0042"));
+        assert_eq!(fit(Value::text("42"), &h), Value::text("0042"));
+        assert_eq!(fit(Value::Int(12345), &h), Value::Int(12345));
+        assert_eq!(fit(Value::text("A7"), &h), Value::text("A7"));
+        // no one length, no zeros, or numbers: nothing is added
+        for h in [
+            texts(&["01", "002", "0003"]),
+            texts(&["1010", "1270"]),
+            column(&[Value::Int(1), Value::Int(20)]),
+        ] {
+            assert_eq!(fit(Value::Int(42), &h), Value::Int(42));
+        }
     }
 }

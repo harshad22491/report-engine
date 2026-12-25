@@ -1081,6 +1081,26 @@ mod tests {
         }
     }
     #[test]
+    fn the_time_of_a_moment_in_every_form() {
+        for form in model::TIME_FORMS {
+            let e = Expr::Call {
+                f: Func::TimeText,
+                args: vec![
+                    Expr::Col {
+                        alias: "row".into(),
+                        column: "left at".into(),
+                    },
+                    Expr::Const(Value::text(form)),
+                ],
+            };
+            let s = expr(&e);
+            assert_eq!(s, format!("time_text(row.[left at], '{form}')"));
+            assert_eq!(parse_expr(&s), Ok(e));
+        }
+        let e = parse_expr("TIME_TEXT(row.a)").unwrap_err();
+        assert!(e.contains("takes 2"), "{e}");
+    }
+    #[test]
     fn reads_what_a_developer_types() {
         let e = parse_expr("ROUND(row.qty*row.rate, 2)").unwrap();
         assert_eq!(expr(&e), "round(row.qty * row.rate, 2)");

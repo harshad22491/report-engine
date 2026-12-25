@@ -61,6 +61,8 @@ struct Sheet {
     frozen: Option<Frozen>,
     door: Door,
     until: NaiveDate,
+    /// The rows are read from a copy of the database, this one.
+    copy: Option<Copied>,
 }
 struct Line {
     key: String,
@@ -152,6 +154,10 @@ impl Sheet {
         if self.report.fields[f].derived {
             // On a row added by hand nobody but the person knows the name in a derived column.
             return line.by_hand && Some(f) != self.report.day_field;
+        }
+        // The old workbook has it already, once for the whole line.
+        if matches!(u, Use::Typed) && !line.base[f].is_blank() {
+            return false;
         }
         // Looked up for a row somebody added: typed only while the database has no answer.
         let looked_up = self.use_.by_people() && !line.base[f].is_blank() && !self.is_key(f);
@@ -268,7 +274,7 @@ impl<S: Store> Desk<S> {
                         .enumerate()
                         .map(|(f, a)| match a {
                             Some(i) if basis.written().is_some() => {
-                                to_json(&written::fit(m.cells[*i].clone(), r.habits[f].kind))
+                                to_json(&written::fit(m.cells[*i].clone(), &r.habits[f]))
                             }
                             Some(i) => to_json(&m.cells[*i]),
                             None => Json::Null,
@@ -297,6 +303,11 @@ impl<S: Store> Desk<S> {
             Some(f) => f.rows.clone(),
             None if day > now.today => vec![],
             None => self.fetch(engine, &report, &use_, day)?,
+        };
+        let written = use_.basis.as_ref().and_then(Basis::written);
+        let copy = match written.filter(|_| frozen.is_none() && day <= now.today) {
+            Some(w) => engine.copied(w),
+            None => None,
         };
         // Where people choose the rows, what the database gave is only looked up below.
         let (from_db, to_look_up) = match use_.by_people() {
@@ -365,12 +376,17 @@ impl<S: Store> Desk<S> {
             use_,
             rows,
             frozen,
+            copy,
         };
         (sheet.door, sheet.until) = door(day, now.today, self.company()?.late_days);
         if sheet.report.old_days.contains(&day) {
             sheet.door = Door::Book;
         }
         fixed_columns(&mut sheet, day);
+        if let Layout::Cross { measures } = &sheet.report.layout.clone() {
+            let region = engine.region(id).map_err(Refusal::Broken)?;
+            known_lines(&mut sheet, &region, measures);
+        }
         if sheet.use_.by_people() {
             let all = (0..sheet.rows.len()).collect();
             let left = sheet.look_up(&to_look_up, all);
@@ -448,6 +464,7 @@ impl<S: Store> Desk<S> {
             "looked_up_by": s.use_.basis.as_ref().and_then(Basis::written).filter(|w| w.rows_by_people).map(|w| &w.key),
             "generated": s.frozen.as_ref().map(|f| json!({"by": f.by, "at": f.at, "times": f.times})),
             "workbook": r.workbook,
+            "copy": s.copy.map(|c| json!({"at": c.at, "whole": c.after(day)})),
         })
     }
 
@@ -739,6 +756,8 @@ impl<S: Store> Desk<S> {
                 "This date has not been generated yet; it already follows the database.".into(),
             ));
         };
+        // The figures of now, not those of the last copy.
+        engine.renew().map_err(Refusal::Conflict)?;
         let mut rows = self.fetch(engine, &s.report, &s.use_, day)?;
         if s.use_.by_people() {
             let mut now = self.sheet(engine, now, &q.report, Some(day))?.1;
@@ -793,6 +812,15 @@ impl<S: Store> Desk<S> {
         if !s.rows.iter().any(Line::counts) {
             return Err(Refusal::Conflict("There are no rows on this date.".into()));
         }
+        if let Some(c) = s
+            .copy
+            .filter(|c| !c.after(day) && (c.day < day || day < now.today))
+        {
+            return Err(Refusal::Conflict(format!(
+                "The copy of the database was made on {}, before this date was over, so rows can be missing. Renew the copy first.",
+                wire::say(&Value::Date(c.day), self.company()?.dates)
+            )));
+        }
         let homeless = (0..s.report.fields.len()).find(|f| {
             let blank = |l: &Line| l.counts() && s.value(l, *f).is_blank();
             s.places(*f) && s.rows.iter().any(blank)
@@ -827,6 +855,12 @@ impl<S: Store> Desk<S> {
         let region = engine.region(&q.report).map_err(Refusal::Broken)?;
         number_on(&s.report, &s.use_, &region, &mut days);
         let mut out = engine.fill(&q.report, &days).map_err(Refusal::Broken)?;
+        if s.copy.is_some_and(|c| !c.after(day)) {
+            out.notes.push(
+                "This date is not over yet: what is entered later today is not in the workbook."
+                    .into(),
+            );
+        }
         let kept = Frozen {
             times: s.frozen.as_ref().map_or(0, |f| f.times) + 1,
             by: who.name.clone(),
@@ -903,6 +937,44 @@ fn fixed_columns(s: &mut Sheet, day: NaiveDate) {
                     s.rows[i].base[f] = Value::Int(k)
                 }
                 _ => {}
+            }
+        }
+    }
+}
+/// Where the days stand side by side a line has its number and names once, for all days. What people typed there
+/// before is not asked again.
+fn known_lines(s: &mut Sheet, region: &Region, measures: &[String]) {
+    let Some(sql) = s.use_.basis.as_ref().and_then(Basis::written) else {
+        return;
+    };
+    let r = &s.report;
+    let is_day = |f: &usize| Some(*f) == r.day_field;
+    let at = |h: &String| r.fields.iter().position(|x| &x.heading == h);
+    let key: Vec<usize> = (sql.key.iter().filter_map(at))
+        .filter(|f| !is_day(f))
+        .collect();
+    let ask: Vec<usize> = (0..r.fields.len())
+        .filter(|f| !is_day(f) && matches!(s.use_.columns[*f], Use::Typed))
+        .filter(|f| !measures.contains(&r.fields[*f].heading))
+        .collect();
+    let mut known: HashMap<(String, usize), Value> = HashMap::new();
+    for x in &region.rows {
+        let v = |f: &usize| written::fit(x.cells[*f].value.clone(), &r.habits[*f]);
+        let Some(k) = written::row_key(&key.iter().map(v).collect::<Vec<_>>()) else {
+            continue;
+        };
+        for f in ask.iter().filter(|f| !x.cells[**f].value.is_blank()) {
+            known.insert((k.clone(), *f), x.cells[*f].value.clone());
+        }
+    }
+    for l in &mut s.rows {
+        let v: Vec<Value> = key.iter().map(|f| l.base[*f].clone()).collect();
+        let Some(k) = written::row_key(&v) else {
+            continue;
+        };
+        for f in &ask {
+            if let Some(v) = known.get(&(k.clone(), *f)) {
+                l.base[*f] = v.clone();
             }
         }
     }

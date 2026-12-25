@@ -35,10 +35,30 @@ pub trait Engine {
     ) -> Result<Vec<Made>, String> {
         Err("Written SELECTs run in the installed app, which has the database.".into())
     }
+    /// When these rows come from a copy of the database and not from itself: the copy they come from.
+    fn copied(&mut self, _sql: &WrittenSql) -> Option<Copied> {
+        None
+    }
+    /// Make that copy again now.
+    fn renew(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// The list as it stands in the old workbook, with all its rows.
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String>;
     /// The company's own workbook with these days filled in: its file name and its bytes.
     fn fill(&mut self, id: &str, days: &[FillDay]) -> Result<Filled, String>;
+}
+/// A copy of the database: when its reading began, and that moment's date on this computer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Copied {
+    pub at: DateTime<Utc>,
+    pub day: NaiveDate,
+}
+impl Copied {
+    /// Made after the date was over, so nothing of it is missing.
+    pub fn after(&self, day: NaiveDate) -> bool {
+        self.day > day
+    }
 }
 /// Which report dates, and which days of the week nobody works.
 #[derive(Clone, Debug)]
@@ -231,8 +251,21 @@ impl Report {
         let Some(ff) = self.finding.fields.iter().find(|x| &x.heading == h) else {
             return Verdict::Typed;
         };
-        let v = proof::verdict(ff);
-        if v != Verdict::Proved || self.finding.sql.is_none() {
+        if self.finding.sql.is_none() {
+            return proof::verdict(ff);
+        }
+        // `prove` has looked at every difference and told slips from a wrong rule, which a share alone cannot:
+        // one slip in 45 cells is already below it.
+        let v = match &ff.source {
+            Source::Rule(_)
+                if ff.score.held_cells >= proof::ENOUGH_CELLS
+                    && ff.confidence >= proof::ENOUGH_SURE =>
+            {
+                Verdict::Proved
+            }
+            _ => proof::verdict(ff),
+        };
+        if v != Verdict::Proved {
             return v;
         }
         let share = |right: usize, all: usize| right as f64 / all.max(1) as f64;
@@ -287,6 +320,10 @@ impl<S: Store> Desk<S> {
             "mistakes" => self.mistakes()?,
             "mistakes_file" => return self.mistakes_file().map(Reply::File),
             "day" => self.day(engine, who, now, &q.report, q.day)?,
+            "renew" => {
+                engine.renew().map_err(Refusal::Conflict)?;
+                self.day(engine, who, now, &q.report, q.day)?
+            }
             "save" => self.save(engine, who, now, a)?,
             "correct" => self.correct(engine, who, now, a)?,
             "add_row" => self.add_row(engine, who, now, a)?,

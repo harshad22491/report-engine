@@ -2,6 +2,7 @@
 pub mod auth;
 pub mod http;
 pub mod logs;
+pub mod mirror;
 pub mod office;
 pub mod secret;
 pub mod sqlite;
@@ -63,5 +64,6 @@ fn nightly(o: &Office) {
             t.elapsed().as_millis(),
         );
     }
+    o.copy_of_the_night();
     held(&o.side).rest();
 }

@@ -1,5 +1,6 @@
 //! One company: its folder, its store, its database, its workbooks, and the search for the rules.
 use super::logs::{tidy, Log};
+use super::mirror::{self, Note, Quiet};
 use super::sqlite::Sqlite;
 use super::{auth, secret};
 use crate::desk::local::fill_book;
@@ -117,7 +118,16 @@ pub struct DataSide {
     copy: Option<(Arc<Database>, Instant, Instant)>,
     regions: Option<BTreeMap<String, Arc<Region>>>,
     queries: BTreeMap<String, String>,
+    /// The copy on disk of a server, for SELECTs written in SQLite.
+    mirror: Option<(Box<dyn source::Source>, Note)>,
+    pub quiet: Option<Quiet>,
+    /// The last try to renew it went wrong; not tried again at every click.
+    failed: Option<(Instant, String)>,
 }
+/// While a date is still running its rows still change: a copy of it serves this long.
+const TODAY_SERVES: i64 = 15;
+/// Seconds before a failed copy is tried again by itself.
+const AGAIN: u64 = 600;
 impl DataSide {
     fn connect(
         &self,
@@ -303,8 +313,137 @@ impl DataSide {
             true => Ok(None),
         }
     }
-    fn ask(&mut self, query: &str, from: NaiveDate, to: NaiveDate) -> Result<Table, source::Error> {
+    /// Which database this is, so that a copy of another one is never taken for it.
+    fn of(&self) -> String {
+        let s = &self.source;
+        json!([s.kind, s.server, s.port, s.database]).to_string()
+    }
+    fn needs_copy(&self, sql: &WrittenSql) -> bool {
+        self.on_server() && sql.dialect == "sqlite"
+    }
+    fn quiet_now(&self) -> Result<(), String> {
+        match self
+            .quiet
+            .filter(|q| self.on_server() && q.holds(Clock::now().time()))
+        {
+            Some(q) => Err(q.say()),
+            None => Ok(()),
+        }
+    }
+    fn open_mirror(&mut self) {
+        if self.mirror.is_none() {
+            let note = Note::load(&self.data).filter(|n| n.of == self.of());
+            self.mirror = note.and_then(|n| {
+                let s = source::open(&self.data.join(&n.file).to_string_lossy()).ok()?;
+                Some((s, n))
+            });
+        }
+    }
+    /// The copy, made or renewed when it cannot hold all of date `need`. `fresh`: renewed in any case.
+    fn mirror(
+        &mut self,
+        more: &[WrittenSql],
+        need: NaiveDate,
+        fresh: bool,
+        say: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        self.open_mirror();
+        let old = self.mirror.as_ref().map(|m| m.1.clone());
+        let known = |n: &Note| more.iter().all(|q| n.queries.contains(&q.text));
+        let today = Clock::now().date_naive();
+        let serves = |n: &Note| {
+            let age = (Utc::now() - n.at).num_minutes();
+            known(n) && (n.day > need || need >= today && n.day == today && age < TODAY_SERVES)
+        };
+        if !fresh && old.as_ref().is_some_and(serves) {
+            return Ok(());
+        }
+        let tried = self
+            .failed
+            .as_ref()
+            .filter(|f| !fresh && f.0.elapsed().as_secs() < AGAIN);
+        let new = match tried {
+            Some(f) => Err(f.1.clone()),
+            None => self.quiet_now().and_then(|_| {
+                let r = self.make_mirror(old.as_ref(), more, say);
+                self.failed = r.as_ref().err().map(|e| (Instant::now(), e.clone()));
+                r
+            }),
+        };
+        match (new, old) {
+            (Ok(()), _) => Ok(()),
+            (Err(e), _) if fresh => Err(e),
+            // It has a part of this date at least; who asks is told when it was made.
+            (Err(_), Some(n)) if known(&n) && n.day >= need => Ok(()),
+            (Err(e), Some(n)) if known(&n) => Err(format!(
+                "The copy of the database was made on {}, so it cannot have all of this date. A new one could not be made: {e}",
+                n.day.format("%d/%m/%Y")
+            )),
+            (Err(e), _) => Err(e),
+        }
+    }
+    fn make_mirror(
+        &mut self,
+        old: Option<&Note>,
+        more: &[WrittenSql],
+        say: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        let mut queries = old.map_or(vec![], |n| n.queries.clone());
+        let mut gives = old.map_or(vec![], |n| n.gives.clone());
+        for q in more {
+            if !queries.contains(&q.text) {
+                queries.push(q.text.clone());
+            }
+            gives.extend(q.columns.iter().map(|c| c.1.clone()));
+        }
+        gives.sort();
+        gives.dedup();
+        let regions: Vec<Region> = self
+            .regions()?
+            .values()
+            .map(|r| r.as_ref().clone())
+            .collect();
+        let note = Note {
+            at: Utc::now(),
+            day: Clock::now().date_naive(),
+            of: self.of(),
+            queries,
+            gives,
+            ..Note::default()
+        };
+        let dir = self.data.clone();
+        // A connection left open overnight may be gone: begin with a new one.
+        self.open = None;
+        let made = mirror::make(self.source()?.as_mut(), &dir, &regions, note, say);
+        // Nothing keeps a connection to the server between two copies.
+        self.open = None;
+        made?;
+        self.mirror = None;
+        self.open_mirror();
+        match self.mirror {
+            Some(_) => Ok(()),
+            None => Err("The new copy of the database cannot be opened.".into()),
+        }
+    }
+    fn ask(
+        &mut self,
+        copy: bool,
+        query: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Table, source::Error> {
         let gone = |s: String| source::Error::Refused(s);
+        if copy {
+            let m = self
+                .mirror
+                .as_mut()
+                .ok_or_else(|| gone("There is no copy of the database.".into()))?;
+            let got = m.0.select(query, from, to)?;
+            return match got.cut {
+                Some(cap) => Err(gone(format!("the SELECT gave too much ({cap})"))),
+                None => Ok(got.table),
+            };
+        }
         let mut got = self.source().map_err(gone)?.select(query, from, to);
         if matches!(
             got,
@@ -324,7 +463,7 @@ impl DataSide {
     }
     fn select(&mut self, query: &str, width: usize, day: NaiveDate) -> Result<Vec<Made>, String> {
         let t = self
-            .ask(query, day, day)
+            .ask(false, query, day, day)
             .map_err(|e| sentence(&e.to_string()))?;
         if t.columns.len() != width + 1 {
             return Err("The database answered with other columns than asked.".into());
@@ -466,7 +605,7 @@ fn is_book(n: &str) -> bool {
         .any(|e| n.ends_with(e))
 }
 /// `could not open: x` -> `Could not open: x.`
-fn sentence(s: &str) -> String {
+pub fn sentence(s: &str) -> String {
     let mut c = s.trim().trim_end_matches('.').chars();
     let first = c
         .next()
@@ -490,16 +629,21 @@ impl Engine for DataSide {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<Made>, String> {
-        let speaks = match self.source()?.dialect() {
-            source::Dialect::Sqlite => "sqlite",
-            source::Dialect::SqlServer => "sqlserver",
-            source::Dialect::Postgres => "postgres",
-            source::Dialect::MySql => "mysql",
-        };
-        if sql.dialect != speaks {
-            return Err(format!("The SELECT was written for another kind of database ({}), and this one is {speaks}.", sql.dialect));
+        let copy = self.needs_copy(sql);
+        if copy {
+            self.mirror(std::slice::from_ref(sql), to, false, &mut |_| {})?;
+        } else {
+            let speaks = match self.source()?.dialect() {
+                source::Dialect::Sqlite => "sqlite",
+                source::Dialect::SqlServer => "sqlserver",
+                source::Dialect::Postgres => "postgres",
+                source::Dialect::MySql => "mysql",
+            };
+            if sql.dialect != speaks {
+                return Err(format!("The SELECT was written for another kind of database ({}), and this one is {speaks}. Prove the definitions on this database, or in SQLite on a copy of it.", sql.dialect));
+            }
         }
-        match self.ask(&sql.text, from, to) {
+        match self.ask(copy, &sql.text, from, to) {
             Ok(t) => written::made(sql, &t),
             // Too much for one go: month by month.
             Err(source::Error::Timeout(_)) if (to - from).num_days() > 31 => {
@@ -508,7 +652,7 @@ impl Engine for DataSide {
                     let next = a.with_day(1).unwrap_or(a) + chrono::Months::new(1);
                     let z = (next - chrono::Days::new(1)).min(to);
                     let t = self
-                        .ask(&sql.text, a, z)
+                        .ask(copy, &sql.text, a, z)
                         .map_err(|e| sentence(&e.to_string()))?;
                     all.extend(written::made(sql, &t)?);
                     a = next;
@@ -517,6 +661,26 @@ impl Engine for DataSide {
             }
             Err(e) => Err(sentence(&e.to_string())),
         }
+    }
+    fn copied(&mut self, sql: &WrittenSql) -> Option<Copied> {
+        if !self.needs_copy(sql) {
+            return None;
+        }
+        self.open_mirror();
+        let n = &self.mirror.as_ref()?.1;
+        Some(Copied {
+            at: n.at,
+            day: n.day,
+        })
+    }
+    fn renew(&mut self) -> Result<(), String> {
+        self.open_mirror();
+        // Two people who press it one after the other need one copy.
+        let new = |n: &Note| (Utc::now() - n.at).num_seconds() < 60;
+        if self.mirror.as_ref().is_none_or(|m| new(&m.1)) {
+            return Ok(());
+        }
+        self.mirror(&[], Clock::now().date_naive(), true, &mut |_| {})
     }
     fn region(&mut self, id: &str) -> Result<Arc<Region>, String> {
         self.regions()?
@@ -568,6 +732,8 @@ impl Office {
                 .to_string()
         };
         let store = Sqlite::open(&data.join("company.db")).map_err(words)?;
+        let quiet =
+            (store.doc("quiet").map_err(words)?).and_then(|j| serde_json::from_value(j).ok());
         let id = match store.meta("id").map_err(words)? {
             Some(id) => id,
             None => {
@@ -587,6 +753,7 @@ impl Office {
                 data: data.into(),
                 id: id.clone(),
                 source,
+                quiet,
                 ..DataSide::default()
             }),
             id,
@@ -600,8 +767,41 @@ impl Office {
 
     // ------------------------------------------------------------ set up
     pub fn info(&self) -> Answer<Json> {
-        let source = held(&self.side).source.clone();
-        Ok(json!({"source": source, "books": self.books()}))
+        let mut side = held(&self.side);
+        side.open_mirror();
+        let copy = (side.mirror.as_ref().map(|m| &m.1))
+            .map(|n| json!({"at": n.at, "tables": n.tables, "rows": n.rows, "seconds": n.seconds}));
+        Ok(json!({"source": side.source, "quiet": side.quiet, "copy": copy, "books": self.books()}))
+    }
+    /// When the server is left alone: `{from: "09:00", to: "12:00"}`, or both empty for never.
+    pub fn set_quiet(&self, who: &Actor, a: &Json) -> Answer<Json> {
+        admin(who)?;
+        let at = |k: &str| {
+            let t = a[k].as_str().unwrap_or("").trim().replace('.', ":");
+            match t.is_empty() {
+                true => Ok(None),
+                false => chrono::NaiveTime::parse_from_str(&t, "%H:%M")
+                    .map(Some)
+                    .map_err(|_| {
+                        Refusal::wrong(format!("“{t}” is not a time. Write it like 09:30."))
+                    }),
+            }
+        };
+        let quiet = match (at("from")?, at("to")?) {
+            (None, None) => None,
+            (Some(a), Some(b)) if a == b => {
+                return Err(Refusal::wrong("The two times are the same."))
+            }
+            (Some(from), Some(to)) => Some(Quiet { from, to }),
+            _ => return Err(Refusal::wrong("Give both times, or none.")),
+        };
+        let did = quiet.map(|q| json!({"from": q.from.format("%H:%M").to_string(), "to": q.to.format("%H:%M").to_string()}));
+        held(&self.desk).store.write(vec![
+            Op::Doc("quiet".into(), json!(quiet)),
+            log(who, now(), "quiet", None, None, json!({ "after": did })),
+        ])?;
+        held(&self.side).quiet = quiet;
+        self.info()
     }
     fn books(&self) -> Json {
         let dir = self.data.join("books");
@@ -618,7 +818,7 @@ impl Office {
         admin(who)?;
         self.idle()?;
         let f: SourceForm = args(a)?;
-        let mut side = held(&self.side);
+        let side = held(&self.side);
         let mut doc = f.doc;
         let same_login = doc.kind == side.source.kind
             && doc.server == side.source.server
@@ -659,13 +859,22 @@ impl Office {
             None => {}
         }
         let to = s.describe();
-        held(&self.desk).store.write(vec![
+        // Everybody takes the desk before the data; the other way round two requests wait for each other.
+        drop(side);
+        let mut desk = held(&self.desk);
+        let mut side = held(&self.side);
+        desk.store.write(vec![
             Op::Doc("source".into(), json!(doc)),
             log(who, now(), "database", None, None, json!({ "to": to })),
         ])?;
         side.open = Some(s);
         side.copy = None;
         side.source = doc.clone();
+        (side.mirror, side.failed) = (None, None);
+        side.open_mirror();
+        if side.mirror.is_none() {
+            mirror::tidy(&self.data, None);
+        }
         Ok(json!(doc))
     }
     pub fn upload(&self, who: &Actor, name: &str, bytes: &[u8]) -> Answer<Json> {
@@ -725,6 +934,7 @@ impl Office {
         Ok(())
     }
     pub fn start(self: &Arc<Self>, who: &Actor) -> Answer<Json> {
+        held(&self.side).quiet_now().map_err(Refusal::Conflict)?;
         let labels = [
             "Reading the Excel files",
             "Reading the database",
@@ -750,6 +960,7 @@ impl Office {
         if !held(&self.side).source.ready {
             return Err(Refusal::wrong("Connect the database first."));
         }
+        held(&self.side).quiet_now().map_err(Refusal::Conflict)?;
         let labels = [
             "Reading the Excel files",
             "Running the SELECTs over the old dates and setting them beside the files",
@@ -766,15 +977,23 @@ impl Office {
                 id: self.id.clone(),
                 source: side.source.clone(),
                 copy: side.copy.clone(),
+                quiet: side.quiet,
                 ..DataSide::default()
             }
         };
         let lists = tool.regions()?;
-        if let Some(f) = findings.iter().find(|f| !lists.contains_key(&f.region)) {
-            return Err(format!("The list “{}” is not in the Excel files here. Were the definitions proven with other files?", f.region));
-        }
+        let findings = written::to_lists(findings, lists)?;
         let n: usize = lists.len();
         held(&self.job).next(Some(text::count(n, "list")));
+        // One copy for all of them.
+        let sqls = findings.iter().filter_map(|f| f.sql.as_ref());
+        let sqls: Vec<WrittenSql> = sqls.filter(|s| tool.needs_copy(s)).cloned().collect();
+        if !sqls.is_empty() {
+            let mut say = |t: String| {
+                held(&self.job).say(format!("Copying the tables these SELECTs need: {t}"))
+            };
+            tool.mirror(&sqls, Clock::now().date_naive(), true, &mut say)?;
+        }
         // The tables themselves are only needed for rules of the finder.
         let db = match findings.iter().all(|f| f.rowset.is_none()) {
             true => Arc::default(),
@@ -785,7 +1004,35 @@ impl Office {
             .install(&mut tool, who, now(), &db, findings, from, |t| {
                 held(&self.job).say(t.to_string())
             })
-            .map_err(|e| e.json()["error"].as_str().unwrap_or("").to_string())
+            .map_err(|e| e.json()["error"].as_str().unwrap_or("").to_string())?;
+        let mut side = held(&self.side);
+        (side.mirror, side.failed) = (None, None);
+        Ok(())
+    }
+    /// The first copy of a day is made at night, so that the morning finds it. Only when copies are in use.
+    pub fn copy_of_the_night(&self) {
+        if held(&self.job).running {
+            return;
+        }
+        let mut side = held(&self.side);
+        if !side.on_server() {
+            return;
+        }
+        side.open_mirror();
+        let n = Clock::now();
+        let old = |m: &(Box<dyn source::Source>, Note)| m.1.day < n.date_naive();
+        let wait = side
+            .failed
+            .as_ref()
+            .is_some_and(|f| f.0.elapsed().as_secs() < AGAIN);
+        if wait || !side.mirror.as_ref().is_some_and(old) || side.quiet_now().is_err() {
+            return;
+        }
+        let t = Instant::now();
+        let ok =
+            side.mirror(&[], n.date_naive(), false, &mut |_| {}).is_ok() && side.failed.is_none();
+        self.log
+            .line("copy", if ok { 200 } else { 500 }, t.elapsed().as_millis());
     }
     /// One long piece of work at a time, with its progress to look at.
     fn work(

@@ -2,7 +2,7 @@
 use super::text;
 use super::wire::{same, to_json};
 use super::Engine;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -126,6 +126,9 @@ pub struct Habit {
     /// Words that come back often, commonest first.
     pub usual: Vec<String>,
     pub samples: Vec<Shown>,
+    /// Codes of digits, all this long, that can begin with zeros: `0042`.
+    #[serde(default)]
+    pub code: Option<usize>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Checked {
@@ -181,6 +184,7 @@ pub fn habits(region: &Region) -> Vec<Habit> {
             } else {
                 Kind::Text
             };
+            let code = code_width(&words, n);
             let mut usual: Vec<_> = words.into_iter().filter(|w| w.1 >= 3).collect();
             usual.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
             let samples = (0..region.rows.len())
@@ -199,9 +203,23 @@ pub fn habits(region: &Region) -> Vec<Habit> {
                 filled: n as f64 / region.rows.len().max(1) as f64,
                 usual: usual.into_iter().take(40).map(|w| w.0.into()).collect(),
                 samples,
+                code,
             }
         })
         .collect()
+}
+fn code_width(words: &HashMap<&str, usize>, filled: usize) -> Option<usize> {
+    let mut widths: HashMap<usize, (usize, bool)> = HashMap::new();
+    for (w, n) in words {
+        if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) {
+            let x = widths.entry(w.len()).or_default();
+            x.0 += n;
+            x.1 |= w.len() > 1 && w.starts_with('0');
+        }
+    }
+    // A slip or two has another length. Zeros in codes of many lengths have no rule to add them by.
+    let (width, (n, zeros)) = widths.into_iter().max_by_key(|w| w.1 .0)?;
+    (zeros && n * 100 >= filled * 95).then_some(width)
 }
 /// The dates people have already filled in. In a sheet with a column per day an empty column does not count.
 pub fn filled_days(region: &Region, days: &[Option<NaiveDate>]) -> BTreeSet<NaiveDate> {
@@ -272,7 +290,9 @@ pub fn day_column(region: &Region, finding: Option<&Finding>) -> Option<usize> {
             let h = &w.columns.iter().find(|c| &c.1 == day)?.0;
             return region.fields.iter().position(|x| &x.heading == h);
         }
-        let day = f.rowset.as_ref()?.day.as_ref().map(|d| &d.date);
+        let day = (f.rowset.as_ref()?.day.as_ref())
+            .filter(|d| d.window == Window::Same)
+            .map(|d| &d.date);
         let is_day = |e: &Expr| match e {
             Expr::ReportDate => true,
             Expr::Call {
@@ -287,10 +307,21 @@ pub fn day_column(region: &Region, finding: Option<&Finding>) -> Option<usize> {
             .find(|x| matches!(&x.source, Source::Rule(e) if is_day(e)))?;
         region.fields.iter().position(|x| x.heading == hit.heading)
     };
-    (0..region.fields.len())
-        .find(|c| region.fields[*c].derived && dates(*c))
-        .or_else(|| by_rule().filter(|c| dates(*c)))
-        .or_else(|| (0..region.fields.len()).find(|c| dates(*c)))
+    // The month of a sheet is a date too, but not the day of its rows.
+    let months = |c: usize| {
+        let mut all = region
+            .rows
+            .iter()
+            .filter_map(|r| r.cells.get(c)?.value.as_date());
+        all.all(|d| d.day() == 1)
+    };
+    let all: Vec<usize> = (0..region.fields.len()).filter(|c| dates(*c)).collect();
+    let derived = |c: &&usize| region.fields[**c].derived;
+    by_rule()
+        .filter(|c| all.contains(c))
+        .or_else(|| all.iter().filter(derived).find(|c| !months(**c)).copied())
+        .or_else(|| all.iter().find(|c| !months(**c)).copied())
+        .or_else(|| all.first().copied())
 }
 
 fn shown(
@@ -455,7 +486,7 @@ pub fn compare(
         let kinds = habits(region);
         for m in &mut made {
             for ((f, _), v) in exprs.iter().zip(&mut m.cells) {
-                *v = super::written::fit(std::mem::take(v), kinds[*f].kind);
+                *v = super::written::fit(std::mem::take(v), &kinds[*f]);
             }
         }
     }

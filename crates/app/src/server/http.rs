@@ -373,6 +373,7 @@ async fn setup(
         "progress" => Ok(o.progress()),
         "info" => admin(who).and_then(|_| o.info()),
         "database" => o.set_database(who, &a),
+        "quiet" => o.set_quiet(who, &a),
         "remove" => o.remove(who, &a),
         "start" => o.start(who),
         "clear" => admin(who).map(|_| o.clear()),

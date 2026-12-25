@@ -691,6 +691,11 @@ mod tests {
             say(call(Func::Round, vec![money, Expr::Const(Value::Int(2))])),
             "The quantity on the goods receipt line times the rate on the goods receipt line, rounded."
         );
+        let time = vec![col("g", "grn_date"), Expr::Const(Value::text("HH:MM"))];
+        assert_eq!(
+            say(call(Func::TimeText, time)),
+            "The time of the date on the goods receipt."
+        );
         assert_eq!(
             rows(&r),
             "One line for each goods receipt line. The date on the goods receipt is the report date. Only where the status of the goods receipt is not “X”."
