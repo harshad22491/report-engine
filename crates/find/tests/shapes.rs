@@ -1398,3 +1398,95 @@ fn a_word_that_fell_out_of_use() {
         );
     }
 }
+
+/// The same few people every day, chosen by hand, each with three totals, and no line on a day off.
+#[test]
+fn the_same_people_every_day_without_their_days_off() {
+    use Kind::*;
+    let mut d = Dice(64);
+    let who = |k: usize| word(3000 + k).to_uppercase();
+    // person, day, taken, given, state
+    let mut work: Vec<(usize, usize, usize, usize, &str)> = vec![];
+    for x in 0..160 {
+        for p in (0..90).filter(|p| *p >= 20 || (p * 7 + x) % 9 != 0) {
+            for _ in 0..1 + d.next(3) {
+                let g = 500 + d.next(90_000);
+                let state = if d.next(20) == 0 { "UNDONE" } else { "DONE" };
+                work.push((p, x, g, g - d.next(400), state));
+            }
+        }
+    }
+    let three = |x: usize| n(x as f64 / 1000.0);
+    let db = Database {
+        tables: vec![
+            table(
+                "Person",
+                &[("Code", Text), ("Name", Text), ("Shop", Text)],
+                (0..90)
+                    .map(|k| {
+                        vec![
+                            t(who(k)),
+                            t(format!("{} {}", word(k), word(k + 300))),
+                            t(["A", "B"][k % 2]),
+                        ]
+                    })
+                    .collect(),
+            ),
+            table(
+                "Work",
+                &[
+                    ("Id", Int),
+                    ("Person", Text),
+                    ("DoneOn", Date),
+                    ("Taken", Num),
+                    ("Given", Num),
+                    ("State", Text),
+                ],
+                work.iter()
+                    .enumerate()
+                    .map(|(k, w)| {
+                        vec![
+                            i(k + 1),
+                            t(who(w.0)),
+                            Value::Date(day(w.1)),
+                            three(w.2),
+                            three(w.3),
+                            t(w.4),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ],
+        declared_links: vec![],
+    };
+    let lines = |from: usize, to: usize| -> Vec<Vec<Value>> {
+        let mut by: std::collections::BTreeMap<(usize, usize), (usize, usize)> = Default::default();
+        for w in &work {
+            if w.0 < 20 && (from..to).contains(&w.1) && w.4 == "DONE" {
+                let x = by.entry((w.1, w.0)).or_default();
+                *x = (x.0 + w.2, x.1 + w.3);
+            }
+        }
+        by.into_iter()
+            .map(|((x, p), g)| {
+                let name = t(format!("{} {}", word(p), word(p + 300)));
+                vec![
+                    Value::Date(day(x)),
+                    t(who(p)),
+                    name,
+                    three(g.0),
+                    three(g.1),
+                    three(g.0 - g.1),
+                ]
+            })
+            .collect()
+    };
+    let heads = ["ON", "WHO", "NAME", "TAKEN", "GIVEN", "LOSS"];
+    let r = region("R", &heads, "S", &lines(10, 70));
+    let f = search(&db, std::slice::from_ref(&r), None).remove(0);
+    ruled(&f, &["ON"]);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (r.rows.len(), 0));
+    assert!(f.mistakes.iter().any(find::question));
+    let later = (120..150).map(day).collect();
+    replay(&db, &f, &lines(120, 150), Some(later), &[0, 1]);
+}

@@ -407,7 +407,7 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
             // the right rows say more than one more column that happens to agree
             // and rows that are right to the last one say it loudest: a posting made for every open day has the
             // day as a column of its own, and misses the days nobody posted
-            let exact = if f1 >= 0.998 && reg.n() >= 60 {
+            let exact = if f1 >= 0.998 && reg.n() >= 60 && natural(&s.rule.filter) {
                 12.0
             } else {
                 0.0
@@ -1130,6 +1130,13 @@ fn finish(
             explain: text,
         });
     }
+    if let Some((p, left)) = at_rest(db, reg, &a.shape, &shown) {
+        for s in [Some(&mut a.shape), a.whole.as_mut()].into_iter().flatten() {
+            s.rule.filter = and(vec![s.rule.filter.clone(), p.clone()]);
+            s.extra = left;
+        }
+    }
+    chosen.extend(by_hand(db, reg, &a.shape.rule));
     // every lookup the columns use joins the rule; in a grouped report plain columns become part of the key
     let mut rule = a.shape.rule.clone();
     let mut need = vec![];
@@ -1251,6 +1258,126 @@ fn seldom(reg: &Reg, lab: &Lab, f: usize, e: &Expr, x: &[Value]) -> Option<Strin
         format!("Where nothing else is found the rule says {word}, which the latest dates hardly show: ask whether it is still written.")
     })
 }
+/// The lookups of a frame for other rows and days of the same table.
+fn like(db: &Db, old: &Frame, rows: Vec<u32>, days: Vec<chrono::NaiveDate>) -> Option<Frame> {
+    if old.nodes.iter().skip(1).any(|n| n.link.is_none()) {
+        return None;
+    }
+    let days = days.into_iter().map(Some).collect();
+    let mut frame = Frame::new("row", old.nodes[0].table, rows, days);
+    for n in &old.nodes[1..] {
+        frame.follow(db, n.parent, n.link.as_ref().unwrap());
+    }
+    let same = frame.nodes.len() == old.nodes.len()
+        && frame
+            .nodes
+            .iter()
+            .zip(&old.nodes)
+            .all(|(a, b)| a.alias == b.alias);
+    same.then_some(frame)
+}
+/// A list of the same people or things every day leaves out those with nothing to show for the day: the
+/// condition that a total is there, and how many lines are still too many with it.
+fn at_rest(db: &Db, reg: &Reg, s: &Shape, shown: &[(usize, Expr, f64)]) -> Option<(Pred, usize)> {
+    if s.group || !s.daily || s.extra < 3 {
+        return None;
+    }
+    let old = &s.lab.scope.frame;
+    let there: std::collections::HashSet<(u32, chrono::NaiveDate)> = (0..old.n)
+        .filter_map(|i| Some((old.rows[0][i], old.day[i]?)))
+        .collect();
+    let days: std::collections::BTreeSet<chrono::NaiveDate> =
+        reg.d.iter().flatten().copied().collect();
+    let n = db.rows(old.nodes[0].table);
+    // a sample of the days when there are many
+    let step = (n * days.len()).div_ceil(400_000).max(1);
+    let days: Vec<chrono::NaiveDate> = days.into_iter().step_by(step).collect();
+    if n * days.len() > 800_000 {
+        return None;
+    }
+    let (rows, day): (Vec<u32>, Vec<chrono::NaiveDate>) = days
+        .iter()
+        .flat_map(|d| (0..n as u32).map(move |r| (r, *d)))
+        .unzip();
+    let all = Scope {
+        frame: like(db, old, rows.clone(), day.clone())?,
+        group: None,
+    };
+    let ok = all.test(db, &s.rule.filter);
+    let (rows, day): (Vec<u32>, Vec<chrono::NaiveDate>) = rows
+        .into_iter()
+        .zip(day)
+        .zip(ok)
+        .filter(|(x, ok)| *ok && !there.contains(x))
+        .map(|x| x.0)
+        .unzip();
+    if rows.len() < 3 {
+        return None;
+    }
+    let extra = Scope {
+        frame: like(db, old, rows, day)?,
+        group: None,
+    };
+    let empty = |s: &Scope, e: &Expr| s.eval(db, e).iter().filter(|v| v.is_blank()).count();
+    shown
+        .iter()
+        .filter_map(|(_, e, _)| {
+            // the total itself, before an empty one is made 0
+            let e = match e {
+                Expr::Call {
+                    f: Func::Coalesce,
+                    args,
+                } => args.first()?,
+                e => e,
+            };
+            if !matches!(e, Expr::Agg { over: Some(_), .. }) {
+                return None;
+            }
+            let rest = extra.frame.n - empty(&extra, e);
+            let lost = empty(&s.lab.scope, e);
+            (rest * 20 <= extra.frame.n && lost * 200 <= old.n).then(|| {
+                let p = Pred::Not(Box::new(Pred::Blank(Box::new(e.clone()))));
+                (p, rest * step)
+            })
+        })
+        .min_by_key(|x| x.1)
+}
+/// Rows that nothing in the data picks but their own names: somebody keeps that list, and it will change.
+fn by_hand(db: &Db, reg: &Reg, rule: &RowRule) -> Option<Mistake> {
+    let t = db.raw.tables.iter().position(|t| t.name == rule.table)?;
+    let parts = match &rule.filter {
+        Pred::All(v) => v.clone(),
+        p => vec![p.clone()],
+    };
+    parts.iter().find_map(|p| {
+        let Pred::In { of, values } = p else {
+            return None;
+        };
+        let Expr::Col { alias, column } = &**of else {
+            return None;
+        };
+        let c = (0..db.width(t)).find(|c| db.name(t, *c) == column)?;
+        let more = db.rows(t).saturating_sub(values.len());
+        if alias != "row" || values.len() < 3 || more == 0 || db.distinct(t, c) < db.rows(t) {
+            return None;
+        }
+        Some(Mistake {
+            at: reg.sheet(0).to_string(),
+            heading: String::new(),
+            in_book: Value::Null,
+            expected: Value::Null,
+            kind: MistakeKind::Other,
+            explain: format!(
+                "The list always shows the same {} of the {} in {} of the database, and nothing there tells why. \
+                 Who decides who is on it? A new one will not appear by itself.",
+                values.len(),
+                values.len() + more,
+                rule.table
+            ),
+            confidence: 0.7,
+        })
+    })
+}
 /// People, places or things the database has rows for and the workbook never names, though it goes on naming
 /// the same others: they were picked by somebody. The rows then keep to those named, and the rest is asked.
 fn picked(reg: &Reg, s: &Shape, k: usize, f: usize) -> Option<(Pred, Mistake)> {
@@ -1296,6 +1423,34 @@ fn picked(reg: &Reg, s: &Shape, k: usize, f: usize) -> Option<(Pred, Mistake)> {
     let values = named.values().map(|x| reg.f[f].y[x.1].clone()).collect();
     let of = Box::new(s.rule.group_by.get(k)?.clone());
     Some((Pred::In { of, values }, m))
+}
+/// A condition a person would set for the rows of a list: no sums in it, and no day that must be the report date,
+/// which is a list of that day's rows in disguise.
+fn natural(p: &Pred) -> bool {
+    fn sums(e: &Expr) -> bool {
+        match e {
+            Expr::Agg { .. } => true,
+            Expr::Call { args, .. } => args.iter().any(sums),
+            Expr::Case { when, otherwise } => {
+                when.iter().any(|w| sums(&w.1) || !natural(&w.0)) || sums(otherwise)
+            }
+            Expr::Map { of, .. } => sums(of),
+            _ => false,
+        }
+    }
+    match p {
+        Pred::All(v) | Pred::Any(v) => v.iter().all(natural),
+        Pred::Not(p) => natural(p),
+        Pred::Cmp { left, op, right } => {
+            !(sums(left) || sums(right) || *op == Op::Eq && **right == Expr::ReportDate)
+        }
+        Pred::In { of, .. }
+        | Pred::Blank(of)
+        | Pred::StartsWith { of, .. }
+        | Pred::Contains { of, .. } => !sums(of),
+        Pred::True => true,
+        Pred::Exists(..) => false,
+    }
 }
 /// A column of the row or of a lookup, at most written another way: what people correct by hand.
 fn plain(e: &Expr) -> bool {
