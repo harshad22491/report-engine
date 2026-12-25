@@ -98,28 +98,35 @@ pub fn open(a: &[String]) -> Res<()> {
     if raws.is_empty() {
         return Err("no lists were found in these workbooks".into());
     }
-    let mut more: Vec<Vec<String>> = vec![vec![]; raws.len()];
+    let mut more: Vec<(Vec<String>, bool)> = vec![(vec![], false); raws.len()];
     if !a.has("apart") {
         let groups = groups(&raws);
         more = groups
             .iter()
-            .map(|g| g[1..].iter().map(|i| raws[*i].id.clone()).collect())
+            .map(|g| {
+                let ids = g.of[1..].iter().map(|i| raws[*i].id.clone());
+                (ids.collect(), g.sheets)
+            })
             .collect();
         raws = groups
             .iter()
-            .map(|g| together(&g.iter().map(|i| &raws[*i]).collect::<Vec<_>>()))
+            .map(|g| {
+                let parts: Vec<&Region> = g.of.iter().map(|i| &raws[*i]).collect();
+                together(&parts, g.sheets)
+            })
             .collect();
     }
     let reports: Vec<Report> = names(&raws)
         .into_iter()
         .zip(&raws)
         .zip(more)
-        .map(|((name, raw), more)| {
-            let (day, cut) = split(&Reg::new(raw));
+        .map(|((name, raw), (more, sheets))| {
+            let (day, cut) = split(&mut Reg::new(raw));
             Report {
                 name,
                 region: raw.id.clone(),
                 more,
+                sheets,
                 day,
                 cut,
             }
@@ -363,6 +370,12 @@ fn schema(db: &Database, left: &[String], kept: &YesNo, m: &mut Mask) -> String 
             } else {
                 samples(&cells, 4, am, m)
             };
+            // CHAR columns: a comparison with the bare code fails in SQLite and PostgreSQL
+            let pad = |v: &&&Value| matches!(v, Value::Text(t) if t.len() > 1 && t.ends_with(' '));
+            let what = match cells.iter().filter(pad).count() * 10 > full.max(1) {
+                true => format!("{what}; padded with blanks: compare trim({})", c.name),
+                false => what,
+            };
             let what = match kept.get(&(t.name.clone(), c.name.clone())) {
                 Some(k) => format!("{what}; a statement has to write {k}"),
                 None => what,
@@ -463,7 +476,14 @@ fn about(
             if own.derived {
                 "  (from the layout or the sheet name)".to_string()
             } else {
-                format!("  (column {})", own.letter)
+                format!(
+                    "  (column {}{})",
+                    own.letter,
+                    match own.also.is_empty() {
+                        true => String::new(),
+                        false => format!("; elsewhere it is called {}", own.also.join(", ")),
+                    }
+                )
             }
         );
         out += &format!(
@@ -480,6 +500,9 @@ fn about(
                 .filter(|_| h.distinct > 8)
                 .unwrap_or_else(|| samples(&cells, 5, am, m))
         );
+        for n in &own.notes {
+            out += &format!("Note: {}\n", m.text(n));
+        }
         if let Some((t, share)) = &own.formula {
             out += &format!("Formula in {:.0}% of the cells: ={t}\n", share * 100.0);
         }
@@ -544,6 +567,17 @@ fn key_of(reg: &Reg, f: Option<&Finding>) -> Vec<usize> {
             .len()
     };
     let mut k: Vec<usize> = vec![];
+    // a list per sheet: the day and the sheet
+    let sheet = reg
+        .raw
+        .fields
+        .iter()
+        .position(|f| f.derived && f.heading == crate::join::SHEET);
+    if let (Some(d), Some(s)) = (reg.day, sheet) {
+        if apart(&[d, s]) * 100 >= n * 98 {
+            return vec![d, s];
+        }
+    }
     if let Some(d) = reg.day.filter(|d| apart(&[*d]) * 100 >= n * 98) {
         return vec![d];
     }
@@ -620,8 +654,12 @@ fn draft(
     }
     if !r.more.is_empty() {
         t += &format!(
-            "# One definition for {} lists of the workbooks: the same headings, other dates.\n",
-            r.more.len() + 1
+            "# One definition for {} lists of the workbooks: the same headings, {}.\n",
+            r.more.len() + 1,
+            match r.sheets {
+                true => "a sheet for each; the heading Sheet says which, and the SELECT gives its name as a column",
+                false => "other dates",
+            }
         );
         for id in std::iter::once(&r.region).chain(&r.more) {
             t += &format!("#   {}\n", q(&id.replace(['\n', '\r'], " ")));
@@ -712,6 +750,9 @@ struct Pages<'a> {
 }
 impl Pages<'_> {
     fn piece(&self, i: usize) -> Option<String> {
+        if crate::prove::across(&self.raws[i]) {
+            return Some(crate::prove::ACROSS.into());
+        }
         let (j, why) = piece_of(self.raws, i)?;
         // a piece of a piece is a piece of the whole
         let j = piece_of(self.raws, j).map_or(j, |x| x.0);
@@ -740,6 +781,7 @@ impl Pages<'_> {
                 r.name,
                 raw.fields.len(),
                 match raw.layout {
+                    _ if r.sheets => "the same list on several sheets",
                     Layout::List => "one list",
                     Layout::SheetPerPeriod => "a sheet per period",
                     Layout::Cross { .. } => "blocks side by side, written out as lines here",

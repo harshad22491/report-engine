@@ -28,12 +28,19 @@ pub struct Report {
     /// More lists that are the same report: other months, on other sheets or in other files.
     #[serde(default)]
     pub more: Vec<String>,
+    /// They are one list per sheet (a branch, a shift), with the same dates: the heading `Sheet` tells them apart.
+    #[serde(default)]
+    pub sheets: bool,
     /// The heading that says which report date a line belongs to.
     pub day: Option<String>,
     /// First report date that is kept aside. None: every fourth line is.
     pub cut: Option<NaiveDate>,
 }
 impl Report {
+    /// The lines of all its lists.
+    pub fn whole(&self, all: &[Region]) -> Res<Region> {
+        Ok(crate::join::together(&self.parts(all)?, self.sheets))
+    }
     /// Every list of the workbooks this report stands for.
     pub fn parts<'a>(&self, all: &'a [Region]) -> Res<Vec<&'a Region>> {
         std::iter::once(&self.region)
@@ -208,16 +215,21 @@ pub fn regions(dir: &Path) -> Res<Vec<Region>> {
         }
         books.push(b);
     }
-    Ok(book::regions(&books))
+    let mut all = book::regions(&books);
+    all.iter_mut().for_each(crate::ditto::fill);
+    Ok(all)
 }
 
 /// The day field and the dates kept aside: the latest quarter, at least one of them.
-pub fn split(reg: &Reg) -> (Option<String>, Option<NaiveDate>) {
-    let Some(day) = reg.day else {
+pub fn split(reg: &mut Reg) -> (Option<String>, Option<NaiveDate>) {
+    let Some(day) = crate::filed::choose(reg) else {
         return (None, None);
     };
+    if reg.day != Some(day) {
+        reg.set_day(Some(day));
+    }
     let mut days: Vec<NaiveDate> = vec![];
-    if let Some(s) = span_of(reg) {
+    if let Some(s) = span_of(&*reg) {
         // a slip of the finger (2062 for 2026) is not the latest date
         days.extend((0..reg.n()).filter(|l| !s.odd[*l]).filter_map(|l| reg.d[l]));
     }

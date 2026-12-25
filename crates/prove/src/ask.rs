@@ -255,7 +255,7 @@ pub fn find_values(a: &[String]) -> Res<()> {
     if let Some(h) = a.get("heading") {
         let r = w.report(a.get("report").ok_or("--heading needs --report NAME too")?)?;
         let regions = w.regions()?;
-        let raw = crate::join::together(&r.parts(&regions)?);
+        let raw = r.whole(&regions)?;
         let mut reg = Reg::new(&raw);
         let hidden = aside(&mut reg, r);
         let f = reg

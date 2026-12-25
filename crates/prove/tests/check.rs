@@ -92,11 +92,12 @@ fn build(name: &str, days: &[u64], until: u64) -> World {
         rows,
         ..Default::default()
     };
-    let (d, cut) = split(&find::reg::Reg::new(&region));
+    let (d, cut) = split(&mut find::reg::Reg::new(&region));
     let report = Report {
         name: "book".into(),
         region: region.id.clone(),
         more: vec![],
+        sheets: false,
         day: d,
         cut,
     };
@@ -280,7 +281,7 @@ fn change(w: &World, sql: &str) {
     c.execute_batch(sql).unwrap();
 }
 fn again(w: &mut World) {
-    (w.report.day, w.report.cut) = split(&find::reg::Reg::new(&w.region));
+    (w.report.day, w.report.cut) = split(&mut find::reg::Reg::new(&w.region));
 }
 fn date(w: &mut World, line: usize, d: NaiveDate) {
     w.region.rows[line].cells[0].value = Value::Date(d);
@@ -463,14 +464,14 @@ fn one_definition_for_several_lists() {
     b.rows[l].cells[2].value = Value::Num(7.0);
     // the later list comes first in the workbook
     let all = [b.clone(), a.clone()];
-    assert_eq!(prove::join::groups(&all), [[1, 0]]);
+    assert_eq!(prove::join::groups(&all)[0].of, [1, 0]);
     let parts = [&all[1], &all[0]];
     let mut v = world("whole");
-    v.region = prove::join::together(&parts);
+    v.region = prove::join::together(&parts, false);
     assert_eq!(v.region.rows.len(), w.region.rows.len());
     let p = run(&v, TOML, RIGHT).unwrap();
     assert!(p.done, "{}", p.text);
-    let f = prove::join::apart(&p.finding, &parts);
+    let f = prove::join::apart(&p.finding, &parts, None);
     assert_eq!(
         (f[0].region.as_str(), f[1].region.as_str()),
         (a.id.as_str(), b.id.as_str())
@@ -816,5 +817,192 @@ fn the_definition_names_the_report_date() {
     let p = run(&w, &toml, &q.replace("nm \"", "'?' || nm \"")).unwrap();
     for i in 185..240 {
         assert!(!p.text.contains(&format!("P-{}", 1000 + i)), "{}", p.text);
+    }
+}
+
+/// One list per site: they are one report, the sheet says which site, and each gets its own rows.
+#[test]
+fn a_sheet_per_site() {
+    let mut w = build("sites", &(0..320).map(|i| i / 4).collect::<Vec<_>>(), 80);
+    change(&w, "ALTER TABLE paper ADD COLUMN site TEXT; UPDATE paper SET site = 'site ' || ((CAST(substr(no, 3) AS INTEGER) - 1000) % 4 + 1), dead = 0; UPDATE paper SET firm = CAST(substr(site, 6) AS INTEGER)");
+    let q = RIGHT
+        .replace("dead = 0 AND ", "")
+        .replace("amt \"", "site \"Sheet\", amt \"");
+    let c = rusqlite::Connection::open(&w.db).unwrap();
+    let mut rows = c
+        .prepare(
+            "SELECT no, dt, nm, amt, site FROM paper JOIN firm ON firm.id = paper.firm ORDER BY no",
+        )
+        .unwrap();
+    let mut lists: Vec<Region> = vec![];
+    for h in 1..=4 {
+        let mut r = w.region.clone();
+        r.id = format!("B.xlsx / SITE {h} / 1");
+        r.fields.retain(|f| !f.derived);
+        r.fields
+            .iter_mut()
+            .zip("ABCDEFGH".chars())
+            .for_each(|(f, l)| f.letter = l.into());
+        r.rows.clear();
+        lists.push(r);
+    }
+    lists[2].fields[2].heading = "BUYER".into();
+    let heads: Vec<String> = lists[0].fields.iter().map(|f| f.heading.clone()).collect();
+    let all: Vec<(String, String, String, f64, String)> = rows
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    for (no, d, firm, amt, site) in all {
+        let h: usize = site[5..].parse().unwrap();
+        let n = lists[h - 1].rows.len() + 4;
+        let cells = heads.iter().enumerate().map(|(i, x)| Cell {
+            value: match x.as_str() {
+                "DATE" => Value::Date(d[..10].parse().unwrap()),
+                "FIRM" => Value::text(&firm),
+                "AMOUNT" => Value::Num(amt),
+                "NOTE" => Value::Null,
+                _ => Value::text(&no),
+            },
+            at: format!("SITE {h}!{}{n}", char::from(b'A' + i as u8)),
+            formula: false,
+        });
+        lists[h - 1].rows.push(Record {
+            cells: cells.collect(),
+        });
+    }
+    assert_eq!(heads, ["DATE", "PAPER", "FIRM", "AMOUNT", "NOTE"]);
+    let g = prove::join::groups(&lists);
+    assert_eq!(
+        (g.len(), g[0].of.as_slice(), g[0].sheets),
+        (1, [0, 1, 2, 3].as_slice(), true)
+    );
+    let parts: Vec<&Region> = lists.iter().collect();
+    w.region = prove::join::together(&parts, true);
+    again(&mut w);
+    w.report.sheets = true;
+    assert_eq!(w.region.fields.len(), 6);
+    assert_eq!(w.region.fields[2].also, ["BUYER"]);
+    // without the sheet in the key the sites are mixed up
+    let toml = TOML
+        .replace("NOTE = \"typed\"", "NOTE = \"typed\"\nSheet = \"sql\"")
+        .replace("key = [", "key = [\"Sheet\", ");
+    let p = run(&w, &toml, &q).unwrap();
+    assert!(p.done, "{}", p.text);
+    let f = prove::join::apart(&p.finding, &parts, Some(&p.sheets));
+    assert_eq!(f.len(), 4);
+    let sql = f[2].sql.as_ref().unwrap();
+    assert!(!sql.key.iter().any(|k| k == "Sheet") && sql.columns.iter().any(|c| c.0 == "BUYER"));
+    let text = sql
+        .text
+        .replace(":from", "'2020-01-01'")
+        .replace(":to", "'2030-01-01'");
+    let n: i64 = c
+        .query_row(&format!("SELECT count(*) FROM ({text})"), [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n as usize, lists[2].rows.len());
+}
+/// The list is filed by the day a paper was written down; its own date is another one.
+#[test]
+fn filed_by_another_date() {
+    let mut w = world("filed");
+    // a sheet for each month; papers of the last days of a month come in with the next
+    change(&w, "ALTER TABLE paper ADD COLUMN came DATE; UPDATE paper SET came = date(dt, '+' || (CAST(substr(no, 3) AS INTEGER) * 7 % 5) || ' days')");
+    for r in &mut w.region.rows {
+        let i = paper(r);
+        let came = day(i / 3 + (1000 + i) * 7 % 5);
+        r.cells[4].value = Value::Date(came);
+        let m = came.format("%m").to_string();
+        r.cells
+            .iter_mut()
+            .filter(|c| !c.at.is_empty())
+            .for_each(|c| c.at = c.at.replacen("Sheet", &format!("M{m} "), 1));
+    }
+    w.region.fields[4].heading = "CAME".into();
+    let (d, _) = split(&mut find::reg::Reg::new(&w.region));
+    assert_eq!(d.as_deref(), Some("CAME"));
+    let toml = TOML.replace("NOTE = \"typed\"", "CAME = \"sql\"");
+    let q = RIGHT.replace("amt \"", "came \"CAME\", amt \"");
+    let p = run(&w, &toml, &q).unwrap();
+    assert!(
+        !p.rows.ok && p.text.contains("day = \"CAME\""),
+        "{}",
+        p.text
+    );
+    again(&mut w);
+    let toml = toml.replace("day = \"DATE\"", "day = \"CAME\"");
+    let p = run(
+        &w,
+        &toml,
+        &q.replace("date(dt) BETWEEN", "date(came) BETWEEN"),
+    )
+    .unwrap();
+    assert!(p.rows.ok, "{}", p.text);
+}
+/// A column that is one value nearly everywhere passes when the SELECT gives the others too; when nothing
+/// ever changes there is a question to ask. And words that change on the dates kept aside.
+#[test]
+fn one_value_nearly_everywhere() {
+    let mut w = world("mostly");
+    change(&w, "ALTER TABLE paper ADD COLUMN kind TEXT; ALTER TABLE paper ADD COLUMN zone TEXT; UPDATE paper SET kind = CASE WHEN no IN ('P-1010', 'P-1050', 'P-1100', 'P-1200') THEN 'B7' ELSE 'A1' END, zone = substr('NFA', (CAST(substr(no, 3) AS INTEGER) * 7 % 11) % 3 + 1, 1)");
+    for r in &mut w.region.rows {
+        let i = paper(r);
+        r.cells[4].value = Value::text(match [10, 50, 100, 200].contains(&i) {
+            true => "B7",
+            false => "A1",
+        });
+    }
+    let toml = TOML.replace("NOTE = \"typed\"", "NOTE = \"sql\"");
+    let q = RIGHT.replace("amt \"", "kind \"NOTE\", amt \"");
+    let p = run(&w, &toml, &q).unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::Accepted, "{}", p.text);
+    // the SELECT leaves the others out
+    let p = run(&w, &toml, &q.replace("kind \"", "'A1' \"")).unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::NotSure, "{}", p.text);
+    // nothing to see but one value
+    w.region
+        .rows
+        .iter_mut()
+        .for_each(|r| r.cells[4].value = Value::text("A1"));
+    let one = q.replace("kind \"", "'A1' \"");
+    let p = run(&w, &toml, &one).unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::NotSure);
+    assert!(
+        p.text.contains("cannot tell a rule from a constant"),
+        "{}",
+        p.text
+    );
+    let asked = toml.replace(
+        "NOTE = \"sql\"",
+        "NOTE = { is = \"sql\", ask = \"always?\" }",
+    );
+    let p = run(&w, &asked, &one).unwrap();
+    assert_eq!(say(&p, "NOTE"), Say::Accepted, "{}", p.text);
+    // codes up to the cut, words from there on
+    let zone = q.replace("kind \"", "zone \"");
+    for mixed in [false, true] {
+        for r in &mut w.region.rows {
+            let i = paper(r);
+            let k = ((1000 + i) * 7 % 11 % 3) as usize;
+            let k = if mixed && i % 4 == 0 { (k + 1) % 3 } else { k };
+            let words = if i / 3 >= 60 {
+                ["NEAR", "FAR", "AWAY"]
+            } else {
+                ["N", "F", "A"]
+            };
+            r.cells[4].value = Value::text(
+                words[if i / 3 >= 60 {
+                    k
+                } else {
+                    ((1000 + i) * 7 % 11 % 3) as usize
+                }],
+            );
+        }
+        let p = run(&w, &toml, &zone).unwrap();
+        let want = if mixed { Say::NotSure } else { Say::Accepted };
+        assert_eq!(say(&p, "NOTE"), want, "{}", p.text);
+        assert!(!p.text.contains("FAR"), "{}", p.text);
     }
 }

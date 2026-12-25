@@ -4,9 +4,10 @@ use crate::alarm;
 use crate::ask::{log, mask_of, problem, save_mask, short};
 use crate::cover::{Count, Cover};
 use crate::def::{load, same_name, Def, Verdict};
+use crate::filed;
 use crate::habits::{habit, on, At};
 use crate::hint;
-use crate::join::{apart, together};
+use crate::join::{apart, SHEET};
 use crate::look::{look, zeros, Look, Seen};
 use crate::mask::{amounts, Mask};
 use crate::span::span_of;
@@ -90,6 +91,8 @@ pub struct Proof {
     /// For the analyst; masked, and never about the dates kept aside.
     pub text: String,
     pub done: bool,
+    /// How the SELECT names each sheet, where the report is a list per sheet.
+    pub sheets: BTreeMap<String, String>,
 }
 
 pub fn prove(a: &[String]) -> Res<()> {
@@ -119,7 +122,12 @@ pub fn prove(a: &[String]) -> Res<()> {
     let brief = which.len() > 1;
     for r in &which {
         let parts = r.parts(&regions)?;
-        let raw = &together(&parts);
+        let raw = &r.whole(&regions)?;
+        if across(raw) {
+            println!("== {}: {ACROSS}\n", r.name);
+            short_list.push(format!("{}: {ACROSS}", r.name));
+            continue;
+        }
         // only what is proved now counts
         parts.iter().for_each(|p| {
             findings.remove(&p.id);
@@ -182,7 +190,19 @@ pub fn prove(a: &[String]) -> Res<()> {
                     if p.done { "" } else { "  <-- open" }
                 ));
                 open += !p.done as usize;
-                for f in apart(&p.finding, &parts) {
+                for mut f in apart(&p.finding, &parts, r.sheets.then_some(&p.sheets)) {
+                    // the statement of one sheet is another one: it must run too
+                    if let Some(q) = f.sql.as_ref().filter(|_| r.sheets) {
+                        let day = r.cut.unwrap_or_default();
+                        if let Err(e) = run(s.as_mut(), &q.text, day, day) {
+                            println!(
+                                "{}: its own rows cannot be taken out of the SELECT: {}",
+                                f.region,
+                                problem(&e, &mut m, &d.shown)
+                            );
+                            f.sql = None;
+                        }
+                    }
                     findings.insert(f.region.clone(), f);
                 }
             }
@@ -219,6 +239,20 @@ pub fn prove(a: &[String]) -> Res<()> {
     }
     Ok(())
 }
+pub const ACROSS: &str = "laid out across, a day per heading: not provable as a list";
+/// A sheet whose headings are days, that the reader took for a list.
+pub fn across(raw: &Region) -> bool {
+    let own: Vec<&str> = (raw.fields.iter())
+        .filter(|f| !f.derived)
+        .map(|f| f.heading.as_str())
+        .collect();
+    let day = |h: &&&str| {
+        let mut p = h.split(" / ");
+        p.any(|p| text_date(p, false).or(text_date(p, true)).is_some())
+    };
+    let n = own.iter().filter(day).count();
+    n >= 10 && n * 2 >= own.len()
+}
 fn seal(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -231,6 +265,8 @@ struct Made {
     names: Vec<String>,
     rows: Vec<Vec<Value>>,
     seconds: f64,
+    /// Columns where the SELECT itself writes ditto marks.
+    marks: Vec<usize>,
 }
 /// Longest a SELECT may take; for a longer period than a month, longest per month.
 pub const SECONDS: u32 = 60;
@@ -282,11 +318,13 @@ fn run(
             "the SELECT gives over a million rows; is a join doubling them?".into(),
         ));
     }
+    let mut rows: Vec<Vec<Value>> = (0..r.table.rows)
+        .map(|i| r.table.columns.iter().map(|c| clean(&c.cells[i])).collect())
+        .collect();
     Ok(Made {
+        marks: crate::ditto::fill_rows(&mut rows),
         names: r.table.columns.iter().map(|c| c.name.clone()).collect(),
-        rows: (0..r.table.rows)
-            .map(|i| r.table.columns.iter().map(|c| clean(&c.cells[i])).collect())
-            .collect(),
+        rows,
         seconds: r.seconds,
     })
 }
@@ -377,6 +415,7 @@ pub fn check(
         names: vec![],
         rows: vec![],
         seconds: 0.0,
+        marks: vec![],
     };
     if d.sql.is_empty() && verdicts.contains(&Some(Verdict::Open)) {
         return Err(format!(
@@ -515,7 +554,67 @@ pub fn check(
     rows.kept_extra = forgotten.iter().filter(|x| late(**x)).count();
     rows.open_extra = forgotten.len() - rows.kept_extra;
     let mut tied = None;
-    if selects && !d.rows_by_people && forgotten.len() > 1 {
+    // the sheets, or the ends of the period, may show that the book goes by another date
+    if selects && !monthly && !reg.day.is_some_and(|f| reg.f[f].derived) {
+        let by_book = d.day.as_deref().is_none_or(|h| field(h).is_some());
+        let own: Vec<Option<NaiveDate>> = match by_book {
+            true => reg.d.clone(),
+            false => (0..n).map(|l| *row_day.get(&l)?).collect(),
+        };
+        if let Some(b) = filed::by_sheets(&reg, &own) {
+            tied = Some(format!(
+                "the sheets go by {0}: {1}% of the lines have it in the month of their sheet, but only {2}% have {3} there. Make {0} the report date: day = \"{0}\", and filter by it",
+                heads[b.field], b.inside.0 * 100 / b.of, b.inside.1 * 100 / b.of, day_name.clone().unwrap_or_default()
+            ));
+        }
+        let edge = |d: NaiveDate| {
+            cover
+                .ends()
+                .is_some_and(|(a, z)| (d - a).num_days() <= 7 || (z - d).num_days() <= 7)
+        };
+        let at_edge = |x: &usize| made_day[*x].is_some_and(edge);
+        // with the days that are only partly written
+        let part = |x: &&usize| made_day[**x].is_some_and(|d| counts[&d].both > 0);
+        let bad: Vec<usize> = (forgotten.iter())
+            .chain(beyond_book.iter().filter(part))
+            .copied()
+            .filter(|x| at_edge(x))
+            .collect();
+        if tied.is_none() && !d.rows_by_people && bad.len() >= 3 && forgotten.len() * 2 >= bad.len()
+        {
+            let good: Vec<usize> = pairs.iter().map(|p| p.1).filter(|x| at_edge(x)).collect();
+            let items = of_rows(&made, &made_day, &at, &keys, &bad, &good, (from, to));
+            let more = sides(s, values.get(), &items);
+            if let Some(name) = filed::other_date(&items, &more) {
+                tied = Some(format!(
+                    "rows the workbook lacks stand at the ends of its period, and by {name} they lie before or after every line it has: the book goes by {name}, not by {}. Make it the report date and filter by it",
+                    day_name.clone().unwrap_or_default()
+                ));
+            }
+        }
+        // no such date in sight, but what is wrong still stands at the ends
+        if let (None, false, Some((a, z))) = (&tied, d.rows_by_people, cover.ends()) {
+            let close = |d: NaiveDate| (d - a).num_days() < 3 || (z - d).num_days() < 3;
+            let lost = lines.iter().filter(|l| !paired.contains(l) && !odd(**l));
+            let wrong: Vec<NaiveDate> = (lost.filter_map(|l| reg.d[*l]))
+                .chain(forgotten.iter().filter_map(|x| made_day[*x]))
+                .collect();
+            let right: Vec<NaiveDate> = pairs.iter().filter_map(|p| made_day[p.1]).collect();
+            let of = |v: &[NaiveDate]| v.iter().filter(|d| close(**d)).count();
+            match filed::at_ends(of(&wrong), wrong.len(), of(&right), right.len()) {
+                filed::Ends::Sure => tied = Some(format!(
+                    "the lines that are missing or too many gather at the first and last days of the period: the book is filed by another date than {}. Look for a second date of the line, of its document or of its entry, and make it the report date",
+                    day_name.clone().unwrap_or_default()
+                )),
+                filed::Ends::Likely => alarms.push((alarm::Kind::Note, format!(
+                    "many of the lines that are missing or too many stand at the first and last days of the period: check whether the book is filed by another date than {}",
+                    day_name.clone().unwrap_or_default()
+                ))),
+                filed::Ends::No => {}
+            }
+        }
+    }
+    if selects && !d.rows_by_people && forgotten.len() > 1 && tied.is_none() {
         let part = |v: &[usize], kept: bool| -> Vec<usize> {
             v.iter().copied().filter(|x| late(*x) == kept).collect()
         };
@@ -650,7 +749,12 @@ pub fn check(
             let one = run(s, &d.sql, a, z).map_err(|e| problem(&e, m, &d.shown))?;
             let sum = |rows: &mut dyn Iterator<Item = &Vec<Value>>| {
                 let mut k: Vec<Vec<Key>> = rows
-                    .map(|r| cols.iter().map(|c| key(&r[at[*c].unwrap()])).collect())
+                    // one day alone starts with the value, the whole goes on with a mark
+                    .map(|r| {
+                        let c = cols.iter().map(|c| at[*c].unwrap());
+                        let c = c.filter(|c| !made.marks.contains(c));
+                        c.map(|c| key(&r[c])).collect()
+                    })
                     .collect();
                 k.sort();
                 k
@@ -733,6 +837,13 @@ pub fn check(
     let mut unfilled: Vec<HashSet<usize>> = vec![HashSet::new(); reg.f.len()];
     let mut above: Vec<HashMap<usize, usize>> = vec![HashMap::new(); reg.f.len()];
     let mut habits: Vec<String> = vec![];
+    if !made.marks.is_empty() {
+        let c: Vec<&str> = made.marks.iter().map(|c| made.names[*c].as_str()).collect();
+        habits.push(format!(
+            "the SELECT itself writes ditto marks in {}; they count as the value above. Give the value on every line",
+            c.join(" | ")
+        ));
+    }
     let sheets = |v: &[String]| match v.len() {
         1 => format!("on sheet {}", v[0]),
         n => format!("on {n} sheets ({}, ...)", v[0]),
@@ -836,6 +947,12 @@ pub fn check(
                 let how = look(f, &seen, &tied);
                 judge(&mut c, v == &Verdict::First, single, how);
                 let asked = d.ask.iter().find(|a| field(&a.0) == Some(i));
+                if c.say == Say::NotSure && !single && v == &Verdict::Sql && c.open.holds(0.95) {
+                    if let Some(k) = other_words(f, &seen) {
+                        c.say = Say::Accepted;
+                        c.why = format!("on the dates kept aside the workbook writes other words for the same values, one for each ({k} values): the rule is right; ask the client which words to write from now on");
+                    }
+                }
                 if c.say == Say::NotSure && how.count && !single && c.beyond >= 0.8 {
                     let near = c.open.rate() >= 0.9 && c.kept.rate() >= 0.85;
                     match asked.filter(|_| near && v == &Verdict::Sql) {
@@ -863,6 +980,28 @@ pub fn check(
                             c.beyond = 1.0;
                             c.why = "the month of the report date; the workbook has only one month, but the SELECT gives others for the months beside it".into();
                         }
+                    }
+                }
+                if c.say == Say::NotSure && c.why.starts_with("nearly always the same") {
+                    match changes(f, &seen) {
+                        Changes::Told(k) => {
+                            c.say = Say::Accepted;
+                            c.beyond = 1.0;
+                            c.why = format!("nearly always the same value, but the SELECT gives each of the {k} others too");
+                        }
+                        Changes::Other => {}
+                        Changes::Never => match asked.filter(|_| v == &Verdict::Sql) {
+                            Some(a) => {
+                                c.say = Say::Accepted;
+                                c.why = format!(
+                                    "always the same value so far; ask the client: {}",
+                                    a.1
+                                );
+                            }
+                            None => {
+                                c.why = "always the same value so far, in the workbook and in the SELECT: these lines cannot tell a rule from a constant. Say constant, or ask the client when it changes: { is = \"sql\", ask = \"the question\" }".into();
+                            }
+                        },
                     }
                 }
                 if c.say == Say::NotSure {
@@ -1288,7 +1427,19 @@ pub fn check(
     if done {
         out += "This report is settled.\n";
     }
+    let mut sheets = BTreeMap::new();
+    if let Some((f, x)) = field(SHEET)
+        .and_then(|f| Some((f, at[f]?)))
+        .filter(|_| r.sheets)
+    {
+        for (l, q) in &pairs {
+            sheets
+                .entry(show(&reg.f[f].y[*l]))
+                .or_insert_with(|| show(&made.rows[*q][x]));
+        }
+    }
     Ok(Proof {
+        sheets,
         differences: all_differences,
         rows,
         columns,
@@ -1507,6 +1658,71 @@ fn accept_plain(c: &mut ColumnResult, no: &str) {
     } else {
         c.why = no.into();
     }
+}
+
+/// A column that is nearly always one value: what of the other values?
+enum Changes {
+    /// The SELECT gives every one of them, this many.
+    Told(usize),
+    /// The SELECT never leaves the one value either, and the few others are slips.
+    Never,
+    Other,
+}
+fn changes(f: &Fld, seen: &[Seen]) -> Changes {
+    let mut n: HashMap<Key, usize> = HashMap::new();
+    seen.iter()
+        .for_each(|s| *n.entry(key(s.book)).or_default() += 1);
+    let Some((usual, _)) = n.into_iter().max_by_key(|x| x.1) else {
+        return Changes::Other;
+    };
+    let is = |v: &Value| {
+        key(v) == usual
+            || f.dec > 0 && number(v).map(|x| key(&Value::Num(round(x, f.dec)))) == Some(usual)
+    };
+    let others = seen.iter().filter(|s| !is(s.book)).count();
+    let told = seen.iter().filter(|s| !is(s.book) && s.ok).count();
+    let away = seen.iter().filter(|s| !is(s.made) && !s.ok).count();
+    let gives = seen.iter().filter(|s| !is(s.made)).count();
+    if others >= 2 && told == others && away * 4 <= told {
+        Changes::Told(told)
+    } else if gives == 0 && others * 20 <= seen.len() {
+        Changes::Never
+    } else {
+        Changes::Other
+    }
+}
+/// On the dates kept aside the workbook has another word for each value of the SELECT (`NEAR` for `N`), always
+/// the same one: how many such values. Values that stand once show nothing.
+fn other_words(f: &Fld, seen: &[Seen]) -> Option<usize> {
+    if f.is != Is::Text {
+        return None;
+    }
+    let kept: Vec<&Seen> = seen.iter().filter(|s| s.kept).collect();
+    let mut by: HashMap<Key, HashMap<Key, usize>> = HashMap::new();
+    for s in kept
+        .iter()
+        .filter(|s| !s.ok && !s.book.is_blank() && !s.made.is_blank())
+    {
+        *by.entry(key(s.made))
+            .or_default()
+            .entry(key(s.book))
+            .or_default() += 1;
+    }
+    let (mut told, mut words, mut more) = (0, HashSet::new(), 0);
+    for v in by.values() {
+        let (word, n) = v.iter().max_by_key(|x| x.1)?;
+        if *n >= 2 {
+            // two values under one word are no other writing
+            if !words.insert(*word) || by.contains_key(word) {
+                return None;
+            }
+            told += n;
+            more += n - 1;
+        }
+    }
+    let right = kept.iter().filter(|s| s.ok).count();
+    (words.len() >= 2 && more >= 4 && (right + told) * 100 >= kept.len() * 95)
+        .then_some(words.len())
 }
 
 /// Agreement beyond that of shuffled lines, worked out exactly from how often each value occurs.
