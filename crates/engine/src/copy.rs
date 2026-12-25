@@ -168,7 +168,8 @@ pub fn copy(a: &[String]) -> Res<()> {
         ),
     })?;
     let text = keep::told(&held);
-    std::fs::write(keep::beside(Path::new(&out), ".txt"), &text).map_err(|e| e.to_string())?;
+    source::lite::write(&keep::beside(Path::new(&out), ".txt"), &text)
+        .map_err(|e| e.to_string())?;
     println!("{text}\nWritten to {out}, and this text to {out}.txt. The file holds the client's data: keep it on this computer, and delete it when the work is done.");
     Ok(())
 }

@@ -6,7 +6,7 @@ Everything here was run on Linux against made-up companies, except what is marke
 | When | What | Your time |
 |---|---|---|
 | Days before | Send the list in part 1 | 10 min |
-| First hour | Check the login and the files, make the work folder | 25 min |
+| First hour | Check the login and the files, copy the tables, make the work folder | 25 min |
 | Middle of the day | The AI writes one SELECT per report | 10 min, to look in |
 | Afternoon | Ask the client its questions, final check | 30 min |
 | Afternoon | Install, load, approve with the person who fills the file | 35 min |
@@ -34,7 +34,7 @@ Everything here was run on Linux against made-up companies, except what is marke
 3. **One person who fills the files**, for 30 minutes in the afternoon.
 4. **A written yes**, if an AI may see their data. An email is enough:
 
-   > You may let an AI service (name it) read our table names, the lines of the Excel files we gave you, and the results of read-only questions to our database, to set up our reports. Names of people are / are not to be masked.
+   > You may let an AI service (name it) read our table names, the lines of the Excel files we gave you, and the results of read-only questions to our database, to set up our reports. For this the developer may keep a copy of the needed tables, without passwords, on their own PC until (date), and then delete it. Names of people are / are not to be masked.
 
    Without that yes, do not start the AI, masked or not. Masked data is still theirs. Read "What masking does not hide" in `ANALYST.md` before you promise anything.
 5. **The hours in which the server is busy**, so that you and the app stay out of them.
@@ -49,18 +49,31 @@ You need Rust, Node and Claude Code. In the repository:
 
 This makes `target/release/engine` and `target/release/report-engine-app`. Put `engine` on the PATH. `engine setup` prints the short form of what follows.
 
-## 3. Make the work folder (at the client, or over their VPN)
-Your PC must reach the database. Copy the Excel files into a folder of their own, outside the work folder. Keep the address out of the command, because it holds the password:
+## 3. Copy the tables, make the work folder (at the client, or over their VPN)
+The AI works on a copy, never on the client's server. Your PC must reach the database for the copy only. Copy the Excel files into a folder of their own, outside the work folder. Keep the address out of the command, because it holds the password:
 
     read -rs CLIENT_DB && export CLIENT_DB
     # type: mssql://report_reader:PASSWORD@SERVER:1433/TheDatabase
-    engine open --db env:CLIENT_DB --books old-files --work client --mask
+    engine copy --db env:CLIENT_DB
 
 - MySQL is `mysql://...:3306/...`, PostgreSQL `postgres://...:5432/...`. Signs such as `@`, `/` or `#` in the password are written `%40`, `%2F`, `%23`.
 - If it says that nobody vouches for the server's certificate, and the server is in the client's own network, add `?trust=yes` to the address.
-- If it says that the server only knows old encryption: SQL Server 2012 and older without updates. The normal build cannot talk to it. `cargo build --release -p engine -p app --features source/odbc` with the "ODBC Driver 17 for SQL Server" is meant for it **[untested here]**.
-- Leave `--mask` out only if the written yes covers names.
-- Do this outside the busy hours. It reads the tables that the files point to.
+- A line `NOTE:` says when the connection is not encrypted or uses old encryption. Tell the client's IT.
+- "Only old encryption": see "Old servers" below.
+
+This first command reads names and row counts only, no row. Choose the tables with the client's IT, then copy them outside the busy hours:
+
+    engine copy --db env:CLIENT_DB --out copy.db --tables LIST.txt --books old-files --not 09:00-13:00
+    unset CLIENT_DB
+
+`LIST.txt` has one table in a line; `--all` takes every table. It asks one question at a time and rests after each. Small tables are read whole, big ones from where the old Excel files begin, with the older rows they point to. The limits (rows, GB, seconds) are in `engine copy`'s own help. If it stops, the same command goes on where it was; with more names it adds tables. Password columns are never read. `copy.db.txt` says what was left out, and why: read it. A definition that needs a table or a column that was left out cannot be written.
+
+    engine open --db copy.db --books old-files --work client --mask
+
+Leave `--mask` out only if the written yes covers names.
+
+### Old servers
+SQL Server 2008 to 2014 without its last updates knows only TLS 1.0. The Windows builds of `engine` and the app then go through the "ODBC Driver 17 for SQL Server" (free, from Microsoft; install it on the PC), in the same read-only way, and say on the screen that the encryption is old. On Linux build with `--features source/odbc`. If the driver is refused too, Windows itself has TLS 1.0 switched off. The right answer is always the same: their IT installs the SQL Server updates that bring TLS 1.2. Tested on Linux with drivers 17 and 18 against a server that was set to TLS 1.0 only; **[untested]** on Windows and on a real SQL Server that old.
 
 Then read what it prints. **Check each list** against the file: number of lines, first and last date. With `--mask` it names the text columns that stay readable. Look through them, and run it again into a new folder with `--hide TABLE.COLUMN` for each one that names a person.
 
@@ -69,7 +82,7 @@ Then read what it prints. **Check each list** against the file: number of lines,
     claude
     /setup-company
 
-It runs on your PC. It sees what is in the work folder (headings, table and column names, the lines of the old files without the dates kept aside) and the answers to its questions to the database, 40 rows each unless it asks for more, never over 5,000. What it reads goes to the AI service. It cannot change the database: one SELECT at a time, with limits, through `engine ask` and `engine prove`. The address and the password are kept outside the work folder. This is an agreement, not a lock: do not give it other permissions, and do not leave the old files beside it.
+It runs on your PC. It sees what is in the work folder (headings, table and column names, the lines of the old files without the dates kept aside) and the answers to its questions to the copy, 40 rows each unless it asks for more, never over 5,000. What it reads goes to the AI service. It does not reach the client's server: do not type the address in the terminal it runs in, and close the VPN. This is an agreement, not a lock: do not give it other permissions, and do not leave the old files beside it.
 
 How long it takes was not measured on a real client. Look in once an hour. It ends with a list of what is settled and **questions for the client**.
 
@@ -83,17 +96,17 @@ Then, in your own terminal, from the folder above:
 This is the real check, on dates the AI never saw. Read it line by line. Do not argue with NOT ACCEPTED. `proven.json` holds real values of the client: never give it to an AI, never mail it, never put it in git.
 
 ## 6. Install the app on the client's PC
-Build the Windows program on Linux (compiles; needs `gcc-mingw-w64-x86-64` and `rustup target add x86_64-pc-windows-gnu`):
+Build the Windows program on Linux (compiles, with ODBC in it; needs `gcc-mingw-w64-x86-64` and `rustup target add x86_64-pc-windows-gnu`):
 
     cargo build --release -p app --target x86_64-pc-windows-gnu
 
-**[Untested on Windows.]** Under Wine the program started, read a file database and a PostgreSQL server, kept the password, made the workbooks and started again. Under Wine it could **not** connect to SQL Server or MySQL, which use encryption; whether that is Wine or the program is not known. So before the first visit, try it on a Windows PC of your own against a SQL Server. There is no installer, no signature and no automatic start.
+**[Untested on Windows.]** Under Wine the program started, read a file database and a PostgreSQL server, kept the password, made the workbooks and started again. Under Wine encrypted connections to SQL Server and MySQL stop after the first long answer. That is a fault of Wine 9: it asks for five bytes too many, and a program of 20 lines without our code stops at the same place. On real Windows this should not happen, but nobody has seen it. So before the first visit, try it on a Windows PC of your own against a SQL Server. There is no installer, no signature and no automatic start.
 
 1. Make `C:\ReportEngine` and put `report-engine-app.exe` in it. Windows may warn about an unknown publisher.
 2. Make a shortcut on the desktop to `C:\ReportEngine\report-engine-app.exe --open`. A black window stays open; closing it stops the app. For a start with Windows, put the shortcut in the folder that `shell:startup` opens.
 3. Start it. The browser shows `http://127.0.0.1:4870`. The page opens on this PC only, not from other PCs.
 4. The first page asks for the company, your name and a password of at least 10 characters. That makes you the administrator.
-5. **Set up**, part 1: kind of database, server, name, password, then Connect. The password goes to Windows' own store, for the Windows user who is signed in: always start the app as that user.
+5. **Set up**, part 1: kind of database, server, name, password, then Connect. If it cannot connect, it says within half a minute what to check. A yellow box says when the connection is not encrypted or uses old encryption. The password goes to Windows' own store, for the Windows user who is signed in: always start the app as that user.
 6. Open "Hours to leave the server alone" and fill in the busy hours.
 7. **Set up**, part 2: add the same Excel files that you gave to `engine open`. Part 3: Load definitions, and choose `proven.json`. The app tests every rule again here.
 
@@ -108,9 +121,9 @@ On **Proof**, report by report:
 
 Under "People and settings" add the people who will use it, as users, and set how many days later a blank can still be filled. Only administrators can correct a saved value, with a reason.
 
-Then **Daily work**: choose yesterday, type the open cells, Save, **Generate workbook**. Open the file next to the one staff made for the same day and compare every column. That is the first Generated workbook. Let them keep both ways for a week.
+Then **Daily work**: choose yesterday, type the open cells, Save, **Generate workbook**. If a window says "Look at this in the workbook", do that first. Open the file next to the one staff made for the same day and compare every column. That is the first Generated workbook. Let them keep both ways for a week.
 
-If the definitions were written for the client's own kind of server, as in part 3, the app asks the server for each day. If they were written in SQLite, the app reads a copy of the needed tables: the screen says when it was read, and no workbook is made from a copy older than the date. Each day it reads small tables whole and the last five weeks of the big ones; once a week it reads everything. If somebody changes an older row of a big table, it can take up to a week to be seen; "Read everything again" on Set up brings it at once.
+Definitions written on the copy of part 3 are SQLite. The app then keeps a copy of its own on the client's PC, with the needed tables only: the screen says when it was read, and no workbook is made from a copy older than the date. (Definitions written in the server's own language ask the server for each day.) Each day it reads small tables whole and the last five weeks of the big ones; once a week it reads everything. If somebody changes an older row of a big table, it can take up to a week to be seen; "Read everything again" on Set up brings it at once.
 
 ## 8. When a report or a column stays open
 - **One column is NOT SURE.** Load the report anyway. The app shows the column as "waiting" and people type it, as they do now. Tell the client which one it is.
@@ -124,8 +137,8 @@ To change a rule later: change the `.sql` in the work folder, `engine prove`, lo
 ## 9. Before you leave
 - Everything typed is copied each night to `C:\ReportEngine\data\backups` (30 copies), which is on **the same disk**. Agree who copies that folder elsewhere.
 - The `data` folder holds the client's figures. It belongs to them and stays there.
-- On your PC, delete the work folder, `proven.json`, the old files and the folder in `~/.report-engine` whose name is in `client/engine.id`, unless you agreed in writing to keep them for changes. Keep the `.sql` and `.toml` files only: they hold rules, but table names are the client's too.
+- On your PC, delete `copy.db` and the files beside it, the work folder, `proven.json`, the old files and the folder in `~/.report-engine` whose name is in `client/engine.id`, unless you agreed in writing to keep them for changes. Keep the `.sql` and `.toml` files only: they hold rules, but table names are the client's too.
 - Leave a page with your phone number, the names of the administrators, and which columns are typed.
 
 ## Not tested yet
-A real Windows PC, encrypted connections from Windows, "Sign in as the Windows user", SQL Server before 2017 (2017 was tested at compatibility level 110), servers that only know old encryption, tables of many millions of rows through the daily copy, and the time a real client takes.
+A real Windows PC, encrypted connections from Windows, "Sign in as the Windows user", SQL Server before 2017 (2017 was tested at compatibility level 110 and with TLS 1.0 only), the ODBC way on Windows, tables of more than 1.5 million rows with `engine copy` and of many millions through the daily copy, and the time a real client takes.

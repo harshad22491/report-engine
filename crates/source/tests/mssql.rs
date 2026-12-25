@@ -1,5 +1,8 @@
 //! Against a real SQL Server. Set `SOURCE_TEST_MSSQL=mssql://sa:password@127.0.0.1:14332/master?trust=yes`
 //! (a throwaway server: the test makes a database `source_test` and a login). Skipped when unset.
+//! With the feature `odbc` and `SOURCE_TEST_DRIVER=ODBC Driver 17 for SQL Server` all again through that driver.
+//! For a server that only knows TLS 1.0 (`network.tlsprotocols = 1.0`) add `&encrypt=no` to the address: the
+//! driver then has to find the old encryption, and say so.
 #![cfg(feature = "mssql")]
 mod made;
 use chrono::NaiveDate;
@@ -20,6 +23,9 @@ async fn con(a: &Address, db: &str) -> Con {
     c.port(a.port.unwrap_or(1433));
     c.database(db);
     c.trust_cert();
+    if a.options.get("encrypt").is_some_and(|v| v == "no") {
+        c.encryption(tiberius::EncryptionLevel::NotSupported);
+    }
     c.authentication(tiberius::AuthMethod::sql_server(&a.user, &a.password));
     let t = tokio::net::TcpStream::connect(c.get_addr()).await.unwrap();
     tiberius::Client::connect(c, t.compat_write())
@@ -93,7 +99,17 @@ fn suite(
     let odbc = driver.is_some();
     addr.options
         .extend(driver.map(|d| ("driver".to_string(), d)));
+    let plain = match odbc {
+        true => addr.options.remove("encrypt").is_some(),
+        false => addr.options.get("encrypt").is_some_and(|v| v == "no"),
+    };
     let mut s = source::open_address(&addr).unwrap();
+    let said = s.notice().unwrap_or_default();
+    match (plain, odbc) {
+        (true, true) => assert!(said.contains("old encryption"), "{said}"),
+        (true, false) => assert!(said.contains("not encrypted"), "{said}"),
+        _ => assert_eq!(said, ""),
+    }
     assert!(
         s.describe().starts_with("SQL Server 20"),
         "{}",
@@ -104,7 +120,7 @@ fn suite(
     // the certificate is the server's own
     let mut strict = addr.clone();
     strict.options.clear();
-    if !odbc {
+    if !odbc && !plain {
         assert!(matches!(
             source::open_address(&strict).err(),
             Some(Error::Certificate(_))

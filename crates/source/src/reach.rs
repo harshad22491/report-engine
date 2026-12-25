@@ -38,6 +38,8 @@ fn attempt_for<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     match within(seconds, f) {
+        #[cfg(feature = "odbc")]
+        Some(Err(Error::Open(m))) if m == crate::odbc::NO_DRIVER => Err(Error::Open(m)),
         Some(Err(Error::Open(m))) => Err(Error::Open(why(a, &m))),
         Some(Err(Error::Timeout(m))) => Err(Error::Open(why(a, &m))),
         Some(r) => r,
@@ -94,12 +96,11 @@ fn why(a: &Address, m: &str) -> String {
     }
     if refused {
         let more = match a.scheme.as_str() {
-            "mssql" => ", or TCP/IP is switched off in the SQL Server Configuration Manager",
-            _ => "",
+            "mssql" => ", the database is not running, or TCP/IP is switched off in the SQL Server Configuration Manager",
+            _ => ", or the database is not running",
         };
         return format!(
-            "the computer {host} is there, but nothing answers on port {port}. The port is another one, the \
-             database is not running{more}"
+            "the computer {host} is there, but nothing answers on port {port}. The port is another one{more}"
         );
     }
     format!(

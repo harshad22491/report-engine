@@ -36,6 +36,8 @@ const DRIVERS: [&str; 6] = [
     "SQL Server",
 ];
 
+pub(crate) const NO_DRIVER: &str = "no ODBC driver for SQL Server on this PC";
+
 /// `driver=auto` (or none) takes the best one installed.
 pub(crate) fn open(a: &Address) -> Result<Reader<Odbc>> {
     let env = odbc_api::environment().map_err(said)?;
@@ -46,7 +48,7 @@ pub(crate) fn open(a: &Address) -> Result<Reader<Odbc>> {
             DRIVERS
                 .iter()
                 .find(|d| have.iter().any(|h| h.description.eq_ignore_ascii_case(d)))
-                .ok_or_else(|| Error::Open("no ODBC driver for SQL Server on this PC".into()))?
+                .ok_or_else(|| Error::Open(NO_DRIVER.into()))?
                 .to_string()
         }
     };

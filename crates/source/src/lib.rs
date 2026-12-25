@@ -51,7 +51,7 @@ pub enum Error {
     /// The server shows a certificate nobody vouches for (its own, as most office servers do).
     /// Ask the person whether to trust it, then add `trust=yes`.
     Certificate(String),
-    /// The server only knows encryption from before 2016 (TLS 1.0): the ODBC driver is needed.
+    /// The server only knows encryption from before 2016 (TLS 1.0): the ODBC driver is needed. What to do.
     OldEncryption(String),
     /// Signing in failed.
     Login(String),
@@ -77,13 +77,7 @@ impl std::fmt::Display for Error {
             Error::OldEncryption(s) => write!(
                 f,
                 "the encrypted connection failed; the server probably knows only old encryption, from before 2016. \
-                 {} Better: ask IT to install the SQL Server updates that bring TLS 1.2 ({s})",
-                match cfg!(feature = "odbc") {
-                    true => "It can be reached with the \"ODBC Driver 17 for SQL Server\" (free, from Microsoft) \
-                             on this PC, if Windows here still allows TLS 1.0: install it and connect again.",
-                    false => "This build of the program cannot use that; the Windows build can, with the \
-                              \"ODBC Driver 17 for SQL Server\" on the PC.",
-                }
+                 Best: ask IT to install the SQL Server updates that bring TLS 1.2. Until then {s}"
             ),
             Error::Login(s) => write!(f, "could not sign in: {s}"),
             Error::Refused(s) => write!(f, "refused, only reading is allowed: {s}"),
@@ -326,9 +320,22 @@ pub fn open_address(a: &Address) -> Result<Box<dyn Source>> {
                     s.wire.old();
                     Ok(Box::new(s))
                 }
-                Err(Error::Open(why)) => Err(Error::OldEncryption(format!("{m}; {why}"))),
+                Err(Error::Open(why)) if why == odbc::NO_DRIVER => Err(Error::OldEncryption(format!(
+                    "the \"ODBC Driver 17 for SQL Server\" on this PC can reach it (free, from Microsoft): \
+                     install it and connect again ({m})"
+                ))),
+                // the server is there, so it is the encryption again
+                Err(Error::Open(why) | Error::OldEncryption(why)) => Err(Error::OldEncryption(format!(
+                    "it cannot be reached from this PC: the ODBC driver was refused too, most likely because \
+                     Windows here has TLS 1.0 switched off ({m}; {why})"
+                ))),
                 Err(e) => Err(e),
             },
+            #[cfg(not(feature = "odbc"))]
+            Err(Error::OldEncryption(m)) => Err(Error::OldEncryption(format!(
+                "the Windows build of this program can reach it, with the \"ODBC Driver 17 for SQL Server\" on \
+                 the PC; this build cannot ({m})"
+            ))),
             r => Ok(Box::new(r?)),
         },
         #[cfg(feature = "postgres")]
@@ -352,7 +359,10 @@ pub fn open(place: &str) -> Result<Box<dyn Source>> {
     let place = place.trim();
     #[cfg(feature = "odbc")]
     if let Some(s) = place.strip_prefix("odbc:") {
-        return Ok(Box::new(odbc::open_string(s)?));
+        let s = s.to_string();
+        let late = || Err(Error::Open("the server does not answer".into()));
+        let r = reach::within(reach::PATIENCE + 5, move || odbc::open_string(&s));
+        return Ok(Box::new(r.unwrap_or_else(late)?));
     }
     if place.contains("://") {
         return open_address(&Address::parse(place)?);

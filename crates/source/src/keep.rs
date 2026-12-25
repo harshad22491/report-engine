@@ -407,8 +407,8 @@ pub fn keep(
     k.c.execute_batch(&format!("DROP TABLE {STATE}; ANALYZE; VACUUM"))
         .map_err(lost)?;
     k.c.close().map_err(|e| lost(e.1))?;
-    std::fs::write(
-        beside(out, ".json"),
+    lite::write(
+        &beside(out, ".json"),
         serde_json::to_vec_pretty(&h).map_err(odd)?,
     )
     .map_err(odd)?;

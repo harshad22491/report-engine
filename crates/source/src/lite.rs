@@ -25,12 +25,23 @@ pub fn quote(n: &str) -> String {
 /// A new file that only this user of the computer can read.
 pub fn create(path: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(path)?;
+    private(path);
+    Ok(c)
+}
+fn private(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    Ok(c)
+    #[cfg(not(unix))]
+    let _ = path;
+}
+/// The same for a text beside it.
+pub fn write(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    std::fs::write(path, "")?;
+    private(path);
+    std::fs::write(path, text)
 }
 /// Dates are texts in SQLite: `2026-07-01`, and with a time where the server keeps one. Servers take `A1` and
 /// `A1  ` for the same code and SQLite does not, so spaces at the end go unless the SELECTs count on them.
