@@ -32,6 +32,8 @@ pub struct Shape<'a, 'd> {
     pub missing_row: Vec<u32>,
     /// Records no row stands for, or whose row the rule leaves out.
     pub strange: Vec<usize>,
+    /// The fields a grouped line is told by, in the order of `rule.group_by`.
+    pub by: Vec<usize>,
     pub group: bool,
     pub sure: bool,
 }
@@ -151,6 +153,7 @@ pub fn single<'a, 'd>(db: &'a Db<'d>, reg: &'a Reg<'a>, a: &Anchor) -> Option<Sh
         missing: vec![],
         missing_row: vec![],
         strange: vec![],
+        by: vec![],
         group: false,
         sure: false,
     };
@@ -1166,6 +1169,7 @@ pub fn grouped<'a, 'd>(
         missing_row: vec![],
         sure: found * 100 >= reg.n() * 93 && extra * 100 <= found * 6,
         strange,
+        by: p.by.iter().map(|x| x.0).collect(),
         group: true,
     })
 }

@@ -155,7 +155,7 @@ fn jobs(regions: &[Region]) -> Vec<Job> {
     let mut out = vec![];
     for (of, _) in by {
         let n: usize = of.iter().map(|i| regions[*i].rows.len()).sum();
-        if of.len() < 3 || n / of.len() > 400 {
+        if of.len() < 2 || of.len() == 2 && n > 800 || n > 60_000 {
             out.extend(of.into_iter().map(|i| Job::one(regions, i)));
             continue;
         }
@@ -405,7 +405,14 @@ pub fn region(db: &Db, raw: &Region, opts: &Opts) -> Finding {
                 explain::pred(&s.rule.filter, &s.rule.joins)
             );
             // the right rows say more than one more column that happens to agree
-            shapes.push((*q as f64 * (0.1 + 0.9 * f1.powi(3)), s));
+            // and rows that are right to the last one say it loudest: a posting made for every open day has the
+            // day as a column of its own, and misses the days nobody posted
+            let exact = if f1 >= 0.998 && reg.n() >= 60 {
+                12.0
+            } else {
+                0.0
+            };
+            shapes.push(((*q as f64 + exact) * (0.1 + 0.9 * f1.powi(3)), s));
         }
         clock.lap("shape");
     }
@@ -913,6 +920,21 @@ fn finish(
         out.score.rows = n;
         return out;
     };
+    let own = a.shape.by.clone();
+    let mut chosen: Vec<Mistake> = vec![];
+    for (k, f) in own.iter().enumerate() {
+        let Some((p, m)) = picked(reg, a.whole.as_ref().unwrap_or(&a.shape), k, *f) else {
+            continue;
+        };
+        for s in [Some(&mut a.shape), a.whole.as_mut()].into_iter().flatten() {
+            let listed: std::collections::HashSet<Key> = reg.f[*f].keys.iter().copied().collect();
+            s.missing.retain(|x| listed.contains(&key(&x.0[*f])));
+            s.extra = s.missing.len();
+            s.sure = s.found * 100 >= n * 93 && s.extra * 100 <= s.found * 6;
+            s.rule.filter = and(vec![s.rule.filter.clone(), p.clone()]);
+        }
+        chosen.push(m);
+    }
     // which rows a report has comes first: figures beside the wrong rows prove nothing
     let f1 = 2.0 * a.shape.found as f64 / (a.shape.found + a.shape.extra + n) as f64;
     // rows picked by hand from a table that has them all are known too, though no rule picks them
@@ -1074,6 +1096,14 @@ fn finish(
                 s => (s, 0.0, String::new()),
             }
         };
+        let (source, confidence, text) = match (source, seldom(reg, &a.shape.lab, i, &c.expr, &x)) {
+            (Source::Rule(e), Some(why)) => {
+                let best = Some(e);
+                let w = why.clone();
+                (Source::Unsure { best, why }, confidence * 0.5, w)
+            }
+            (s, _) => (s, confidence, text),
+        };
         say!(
             opts,
             "  => {:<20} {:<12} all {:.3} held {:.3} k {:.2} d {} w {:.0} | {}",
@@ -1172,7 +1202,100 @@ fn finish(
     }
     wrong_rows(reg, &whole, &done, &mut out);
     crate::sift::sift(reg, shown.len(), &mut out.mistakes);
+    out.mistakes.extend(chosen);
     out
+}
+/// The word a rule gives where it finds nothing else.
+fn fallback(e: &Expr) -> Option<&Value> {
+    let last = match e {
+        Expr::Case { otherwise, .. } => otherwise,
+        Expr::Map { otherwise, .. } => otherwise.as_ref()?,
+        Expr::Call {
+            f: Func::Coalesce,
+            args,
+        } => args.last()?,
+        Expr::Call { f, args } if matches!(f, Func::Trim | Func::Upper | Func::Lower) => {
+            return fallback(args.first()?)
+        }
+        _ => return None,
+    };
+    match last {
+        Expr::Const(v @ Value::Text(t)) if !t.trim().is_empty() => Some(v),
+        e => fallback(e),
+    }
+}
+/// A word for all other cases that the latest dates hardly show, or show beside blanks, may have fallen out of
+/// use: it is not said as if it were sure.
+fn seldom(reg: &Reg, lab: &Lab, f: usize, e: &Expr, x: &[Value]) -> Option<String> {
+    let word = key(fallback(e)?);
+    let given: Vec<usize> = (0..x.len()).filter(|i| key(&x[*i]) == word).collect();
+    let right = |v: &[usize]| {
+        v.iter()
+            .filter(|i| reg.f[f].keys[lab.line[**i]] == word)
+            .count()
+    };
+    let late: Vec<usize> = given.iter().copied().filter(|i| lab.held[*i]).collect();
+    // a rule that never needs it stands on its other cases
+    let kept = lab.held.iter().filter(|h| **h).count();
+    if given.is_empty() || kept < 5 {
+        return None;
+    }
+    let bad = right(&given) * 10 < given.len() * 9 || right(&late) * 10 < late.len() * 9;
+    if late.len() >= 3 && !bad {
+        return None;
+    }
+    let word = show(fallback(e)?);
+    Some(if bad {
+        format!("Where nothing else is found the rule says {word}, but the workbook often has something else there, or nothing.")
+    } else {
+        format!("Where nothing else is found the rule says {word}, which the latest dates hardly show: ask whether it is still written.")
+    })
+}
+/// People, places or things the database has rows for and the workbook never names, though it goes on naming
+/// the same others: they were picked by somebody. The rows then keep to those named, and the rest is asked.
+fn picked(reg: &Reg, s: &Shape, k: usize, f: usize) -> Option<(Pred, Mistake)> {
+    let mut named: std::collections::BTreeMap<Key, (usize, usize)> = Default::default();
+    for r in (0..reg.n()).filter(|r| reg.f[f].keys[*r] != BLANK) {
+        named.entry(reg.f[f].keys[r]).or_insert((0, r)).0 += 1;
+    }
+    let mut others: std::collections::BTreeMap<Key, (usize, &Value)> = Default::default();
+    for (v, _) in &s.missing {
+        let key = key(&v[f]);
+        if key != BLANK && !named.contains_key(&key) {
+            others.entry(key).or_insert((0, &v[f])).0 += 1;
+        }
+    }
+    // one that comes once may be a line somebody deleted
+    let often = others.values().any(|x| x.0 >= 3);
+    let mut times: Vec<usize> = named.values().map(|x| x.0).collect();
+    times.sort_unstable();
+    let steady = times.get(times.len() / 4).is_some_and(|t| *t >= 3);
+    if !often || !steady || named.len() > 200 {
+        return None;
+    }
+    let mut most: Vec<(usize, &Value)> = others.into_values().collect();
+    most.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let some: Vec<String> = most.iter().take(4).map(|x| show(x.1)).collect();
+    let heading = reg.f[f].heading.clone();
+    let m = Mistake {
+        at: reg.sheet(0).to_string(),
+        heading: heading.clone(),
+        in_book: Value::Null,
+        expected: Value::Null,
+        kind: MistakeKind::Other,
+        explain: format!(
+            "The database has rows for {} more under {heading} that this list never names ({}{}). Are they left \
+             out on purpose? Until that is answered only the {} it names are filled in.",
+            most.len(),
+            some.join(", "),
+            if most.len() > 4 { ", ..." } else { "" },
+            named.len()
+        ),
+        confidence: 0.7,
+    };
+    let values = named.values().map(|x| reg.f[f].y[x.1].clone()).collect();
+    let of = Box::new(s.rule.group_by.get(k)?.clone());
+    Some((Pred::In { of, values }, m))
 }
 /// A column of the row or of a lookup, at most written another way: what people correct by hand.
 fn plain(e: &Expr) -> bool {

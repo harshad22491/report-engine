@@ -1261,3 +1261,140 @@ fn open_on_one_day_for_two_kinds_of_buyer() {
     assert_eq!((f.score.rows_found, f.score.rows_extra), (r.rows.len(), 0));
     replay(&db, &f, &open(195), Some(vec![day(195)]), &[1]);
 }
+
+/// A total per person and day of people somebody chose. Others are at work too, a few at first, many later:
+/// they are asked about, and never filled in by themselves.
+#[test]
+fn people_the_list_never_names() {
+    use Kind::*;
+    let mut d = Dice(31);
+    let who = |k: usize| word(2000 + k).to_uppercase();
+    // person, day, amount
+    let mut work: Vec<(usize, usize, usize)> = vec![];
+    for x in 0..150 {
+        let people = if x < 110 { 14 } else { 26 };
+        for p in 0..people {
+            let there = if p < 12 {
+                d.next(10) < 8
+            } else if x < 110 {
+                d.next(12) == 0
+            } else {
+                true
+            };
+            for _ in 0..if there { 1 + d.next(4) } else { 0 } {
+                work.push((p, x, 100 + d.next(9000)));
+            }
+        }
+    }
+    let db = Database {
+        tables: vec![
+            table(
+                "Person",
+                &[("Code", Text), ("Name", Text)],
+                (0..40)
+                    .map(|k| vec![t(who(k)), t(format!("{} {}", word(k), word(k + 300)))])
+                    .collect(),
+            ),
+            table(
+                "Work",
+                &[
+                    ("Id", Int),
+                    ("Person", Text),
+                    ("DoneOn", Date),
+                    ("Loss", Num),
+                ],
+                work.iter()
+                    .enumerate()
+                    .map(|(k, w)| {
+                        vec![
+                            i(k + 1),
+                            t(who(w.0)),
+                            Value::Date(day(w.1)),
+                            n(w.2 as f64 / 1000.0),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ],
+        declared_links: vec![],
+    };
+    let lines = |from: usize, to: usize| -> Vec<Vec<Value>> {
+        let mut by: std::collections::BTreeMap<(usize, usize), usize> = Default::default();
+        for w in work
+            .iter()
+            .filter(|w| w.0 < 12 && (from..to).contains(&w.1))
+        {
+            *by.entry((w.1, w.0)).or_default() += w.2;
+        }
+        by.into_iter()
+            .map(|((x, p), g)| vec![Value::Date(day(x)), t(who(p)), n(g as f64 / 1000.0)])
+            .collect()
+    };
+    let r = region("R", &["ON", "WHO", "LOSS"], "S", &lines(10, 100));
+    let f = search(&db, std::slice::from_ref(&r), None).remove(0);
+    ruled(&f, &[]);
+    assert_eq!((f.score.rows_found, f.score.rows_extra), (r.rows.len(), 0));
+    assert!(f.mistakes.iter().any(find::question));
+    assert!(f.mistakes.iter().all(find::question));
+    let later = (120..140).map(day).collect();
+    replay(&db, &f, &lines(120, 140), Some(later), &[0, 1]);
+}
+
+/// A word for all other cases that the workbook stopped writing: the latest lines are blank there.
+#[test]
+fn a_word_that_fell_out_of_use() {
+    use Kind::*;
+    let mut d = Dice(12);
+    let how = ["ROAD", "RAIL", "SHIP"];
+    let sent: Vec<(usize, usize, usize)> =
+        (0..900).map(|k| (k / 9, d.next(5), d.next(500))).collect();
+    let db = Database {
+        tables: vec![
+            table(
+                "Way",
+                &[("Code", Int), ("Word", Text)],
+                (0..3).map(|k| vec![i(k + 1), t(how[k])]).collect(),
+            ),
+            table(
+                "Sent",
+                &[("No", Int), ("SentOn", Date), ("Way", Int), ("Boxes", Int)],
+                sent.iter()
+                    .enumerate()
+                    .map(|(k, s)| {
+                        // two in five go some other way that no list explains
+                        let way = if s.1 < 3 { i(s.1 + 1) } else { Value::Null };
+                        vec![i(80_001 + k), Value::Date(day(s.0)), way, i(s.2 + 1)]
+                    })
+                    .collect(),
+            ),
+        ],
+        declared_links: vec![],
+    };
+    let list = |stop: usize| -> Vec<Vec<Value>> {
+        sent.iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let way = match s.1 {
+                    w if w < 3 => t(how[w]),
+                    _ if s.0 < stop => t("BY HAND"),
+                    _ => Value::Null,
+                };
+                vec![Value::Date(day(s.0)), i(80_001 + k), way, i(s.2 + 1)]
+            })
+            .collect()
+    };
+    let heads = ["ON", "NO", "SENT BY", "BOXES"];
+    let find = |stop| {
+        let r = region("R", &heads, "S", &list(stop));
+        search(&db, std::slice::from_ref(&r), None).remove(0)
+    };
+    ruled(&find(1000), &[]);
+    for stop in [97, 93, 88] {
+        let f = find(stop);
+        ruled(&f, &["SENT BY"]);
+        assert!(
+            !matches!(f.fields[2].source, Source::Rule(_)),
+            "stopped at {stop}"
+        );
+    }
+}

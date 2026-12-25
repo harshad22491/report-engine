@@ -1,4 +1,5 @@
 //! engine inspect --db X
+//! engine copy  --db X [--out FILE --all | --table T]: a server's tables, or a copy of it (see copy.rs)
 //! engine find  --db X --books DIR --out result.json [--rows N] [--minutes N] [-v]
 //!              --rows: read at most N rows of each table; every table cut short is named in a warning
 //! engine run   --result result.json --db X --report R --from 2026-10-01 --to 2026-10-31
@@ -9,6 +10,7 @@
 //! engine score COMPANY_DIR [-v] [--report WORDS] [--result FILE]
 //!              --result: mark these findings (`prove --out FILE`) instead of finding them
 //! engine setup|open|ask|where|prove: set up with an analyst, see crates/prove
+mod copy;
 mod run;
 mod score;
 mod written;
@@ -124,7 +126,12 @@ fn arg(a: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 fn need(a: &[String], name: &str) -> Res<String> {
-    arg(a, name).ok_or(format!("{name} is missing"))
+    let v = arg(a, name).ok_or(format!("{name} is missing"))?;
+    match v.strip_prefix("env:").filter(|_| name == "--db") {
+        // the address holds a password, which a command line would show to everybody
+        Some(n) => std::env::var(n).map_err(|_| format!("there is no environment variable {n}")),
+        None => Ok(v),
+    }
 }
 fn day(s: &str) -> Res<NaiveDate> {
     s.parse()
@@ -194,6 +201,7 @@ fn go(a: &[String]) -> Res<()> {
                 );
             }
         }
+        Some("copy") => copy::copy(a)?,
         Some("find") => {
             let most = arg(a, "--rows").map(|n| n.parse().map_err(|_| format!("{n} is no number")));
             let db = load_store(&need(a, "--db")?, most.transpose()?)?;
@@ -279,8 +287,16 @@ fn go(a: &[String]) -> Res<()> {
             };
             score::score(Path::new(dir), &opts, arg(a, "--report"), given, &quiet)?;
         }
-        None | Some("help" | "--help" | "-h") => println!("{HELP}\n\n{}", prove::HELP),
-        Some(x) => return Err(format!("no command {x}\n\n{HELP}\n\n{}", prove::HELP)),
+        None | Some("help" | "--help" | "-h") => {
+            println!("{HELP}\n{}\n\n{}", copy::HELP, prove::HELP)
+        }
+        Some(x) => {
+            return Err(format!(
+                "no command {x}\n\n{HELP}\n{}\n\n{}",
+                copy::HELP,
+                prove::HELP
+            ))
+        }
     }
     Ok(())
 }
