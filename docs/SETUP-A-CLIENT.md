@@ -114,6 +114,7 @@ A second company on one PC: a second folder, started with `--data C:\ReportEngin
 
 ## 7. Approve, with the person beside you
 On **Proof**, report by report:
+- **Which one is right?** comes first, if it is there. For a few codes the old file goes another way than the database since some day. Ask the person who fills the file. "The database is right": filled from it. "The workbook is right": a person types those cells, or adds those rows by hand, and the rest comes from the database. "Ask later": workbooks can be made, and each one repeats the question. Until somebody answers, the rows are marked in Daily work and no workbook is made without a clear yes.
 - **Which rows are in this report** first. Open "Rows that do not fit" and ask about three of them.
 - **Proved**: in use already. Click one or two and compare the examples with the file.
 - **Check this**: not used until an administrator says so. Look at "Where it does not agree". Accept it if the differences are slips in the old file, and write why. Else "Reject: people type it".
@@ -179,12 +180,12 @@ Put this into the work folder's notes:
 
 ## 8. When a report or a column stays open
 - **One column is NOT SURE.** Load the report anyway. The app shows the column as "waiting" and people type it, as they do now. Tell the client which one it is.
-- **The rows are NOT ACCEPTED.** The report gives no rows in the app, however right its columns are. Leave that file as it was. The usual cause is a condition nobody wrote down: a branch, a type, a status, another date. Show the person five missing and five extra rows and ask what they have in common.
+- **The rows are NOT ACCEPTED.** Load it anyway. Nothing of it is used: Proof shows which rows are missing or too many. If the person beside you says that these are the right rows, an administrator says yes there, with the reason. If not, leave it: people add the rows by hand. The usual cause is a condition nobody wrote down: a branch, a type, a status, another date. Show the person five missing and five extra rows and ask what they have in common.
 - **Too few old dates.** Ask for older files, or come back in a month.
 - **Nothing in the database fits.** Then people type it. Say so; that is a right answer.
 - Never list exceptions in the SELECT, never lower the bar, never accept a rule on Proof to get finished.
 
-To change a rule later: change the `.sql` in the work folder, `engine prove`, load the new `proven.json`. What people typed stays.
+To change a rule later: change the `.sql` in the work folder, `engine prove`, load the new `proven.json`. What people typed stays. So does an answer to a question, as long as the SELECT and the question are the same or the question got smaller; else it is asked again.
 
 ## 9. Before you leave
 - Everything typed is copied each night to `C:\ReportEngine\data\backups` (30 copies), which is on **the same disk**. Agree who copies that folder elsewhere.

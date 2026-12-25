@@ -103,7 +103,7 @@ impl<'a, 'd> Bench<'a, 'd> {
                 }
                 let v: Vec<Value> = (0..fr.n).map(|j| fr.value(db, i, c, j).clone()).collect();
                 // two columns with the same content are one
-                if !seen.insert(v.iter().fold(i as u64 * 0, |h, v| mix(h, key(v)))) {
+                if !seen.insert(v.iter().fold(0, |h, v| mix(h, key(v)))) {
                     continue;
                 }
                 let e = col(&node.alias, db.name(node.table, c));
