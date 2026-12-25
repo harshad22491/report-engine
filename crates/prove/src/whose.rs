@@ -190,7 +190,11 @@ pub fn whose(
             .map(|(k, c)| (*k, c.0, c.1))
             .collect();
         // the densest first, each against all that is left
-        left.sort_by(|a, b| (b.1 * a.2).cmp(&(a.1 * b.2)).then(b.1.cmp(&a.1)));
+        left.sort_by(|a, b| {
+            (b.1 * a.2)
+                .cmp(&(a.1 * b.2))
+                .then((b.1, a.0).cmp(&(a.1, b.0)))
+        });
         let mut values = vec![];
         let mut by: HashMap<Key, BTreeMap<NaiveDate, (i64, i64)>> = HashMap::new();
         for i in there.iter().filter(|i| x.of[**i] != BLANK) {
@@ -263,6 +267,7 @@ pub fn whose(
         if values.is_empty() {
             continue;
         }
+        values.sort_by_key(|v| (std::cmp::Reverse(v.wrong), v.from, v.key));
         let covered: usize = values.iter().map(|v| v.wrong).sum();
         let mut long: Vec<i64> = {
             let mut ends: HashMap<Key, (NaiveDate, NaiveDate)> = HashMap::new();
