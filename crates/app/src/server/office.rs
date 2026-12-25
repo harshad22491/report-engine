@@ -3,6 +3,7 @@ use super::logs::{tidy, Log};
 use super::mirror::{self, Note, Quiet};
 use super::sqlite::Sqlite;
 use super::{auth, secret};
+use crate::desk::doubt::{Found, Proven};
 use crate::desk::local::fill_book;
 use crate::desk::store::{Op, Store};
 use crate::desk::*;
@@ -1145,7 +1146,7 @@ impl Office {
     /// Take over the file that `engine prove --out` wrote.
     pub fn load_definitions(self: &Arc<Self>, who: &Actor, bytes: &[u8]) -> Answer<Json> {
         admin(who)?;
-        let findings: Vec<Finding> = serde_json::from_slice(bytes).map_err(|e| {
+        let findings: Vec<Proven> = serde_json::from_slice(bytes).map_err(|e| {
             Refusal::wrong(format!(
                 "This is not a file made by `engine prove --out`: {e}"
             ))
@@ -1164,11 +1165,12 @@ impl Office {
             "Reading the Excel files",
             "Running the SELECTs over the old dates and setting them beside the files",
         ];
+        let findings = findings.into_iter().map(Found::from).collect();
         self.work(who, "definitions", &labels, move |o, who| {
             o.take_over(who, findings)
         })
     }
-    fn take_over(&self, who: &Actor, findings: Vec<Finding>) -> Result<(), String> {
+    fn take_over(&self, who: &Actor, findings: Vec<Found>) -> Result<(), String> {
         let mut tool = {
             let side = held(&self.side);
             DataSide {
@@ -1185,7 +1187,7 @@ impl Office {
         let n: usize = lists.len();
         held(&self.job).next(Some(text::count(n, "list")));
         // One copy for all of them.
-        let sqls = findings.iter().filter_map(|f| f.sql.as_ref());
+        let sqls = findings.iter().filter_map(|f| f.finding.sql.as_ref());
         let sqls: Vec<WrittenSql> = sqls.filter(|s| tool.needs_copy(s)).cloned().collect();
         let tally = tool.tally();
         if !sqls.is_empty() {
@@ -1198,7 +1200,7 @@ impl Office {
             tool.mirror(&sqls, Clock::now().date_naive(), true, &mut say)?;
         }
         // The tables themselves are only needed for rules of the finder.
-        let db = match findings.iter().all(|f| f.rowset.is_none()) {
+        let db = match findings.iter().all(|f| f.finding.rowset.is_none()) {
             true => Arc::default(),
             false => tool.database()?,
         };

@@ -36,6 +36,8 @@ source = { path = "../source", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["macros"] }
 rust_xlsxwriter = "0.107"
+# only for the file it writes and the app reads
+prove = { path = "../prove" }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]

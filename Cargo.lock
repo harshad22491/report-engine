@@ -51,6 +51,7 @@ dependencies = [
  "getrandom 0.4.4",
  "keyring",
  "model",
+ "prove",
  "rusqlite",
  "rust_xlsxwriter",
  "serde",

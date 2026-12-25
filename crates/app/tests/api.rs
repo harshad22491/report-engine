@@ -463,7 +463,7 @@ const BILLS: &str =
     FROM bills b JOIN parties p ON p.code = b.party
     WHERE b.status <> 'X' AND b.made_on >= :from AND b.made_on <= :to";
 impl Client {
-    async fn definitions(&mut self, f: &[model::Finding]) -> (u16, Json) {
+    async fn definitions<T: serde::Serialize>(&mut self, f: &[T]) -> (u16, Json) {
         let r = self.request("/api/setup/definitions", serde_json::to_vec(f).unwrap());
         let (s, b) = self.send(r).await;
         let j: Json = serde_json::from_slice(&b).unwrap();
@@ -614,6 +614,445 @@ async fn a_written_select_fills_the_report_and_is_proven_again_here() {
         proof["trouble"].as_str().unwrap().contains("postgres"),
         "{proof}"
     );
+}
+
+/// A company with its workbook and database, before any definition.
+async fn with_books(dir: &Folder) -> (Client, String) {
+    let mut c = Client::start(dir).await;
+    let book = common::old_workbook(&common::region(&common::database()));
+    let id = (book::regions(&[book::read("Bills.xlsx", &book)])[0].id).clone();
+    let r = c.request("/api/setup/upload?name=Bills.xlsx", book);
+    assert_eq!(c.send(r).await.0, 200);
+    let place = dir.0.join("shop.sqlite");
+    make_database(&place);
+    let db = json!({"kind": "sqlite", "place": place});
+    c.ok("/api/setup/database", db).await;
+    (c, id)
+}
+/// The same company when the app is started again.
+async fn again(dir: &Folder) -> Client {
+    let mut c = Client::new(dir);
+    let a = json!({"name": "Boss", "password": "correct horse"});
+    c.ok("/api/login", a).await;
+    c
+}
+fn proven(id: &str, doubts: &[(Option<&str>, &[&str])]) -> app::desk::doubt::Proven {
+    let doubts = doubts.iter().map(|(h, values)| app::desk::doubt::Doubt {
+        heading: h.map(Into::into),
+        by: "PARTY".into(),
+        values: values.iter().map(model::Value::text).collect(),
+        from: Some(common::day("2026-08-01")),
+        text: "ask the client".into(),
+    });
+    let mut finding = written(id, BILLS, false).remove(0);
+    let doubts: Vec<_> = doubts.collect();
+    for d in &doubts {
+        for f in &mut finding.fields {
+            // as `prove` does: below what is used without a yes
+            if d.heading.as_ref() == Some(&f.heading) {
+                f.confidence = 0.85;
+            }
+        }
+    }
+    app::desk::doubt::Proven {
+        finding,
+        doubts,
+        waiting: None,
+    }
+}
+fn wrong(at: &str, heading: &str, kind: model::MistakeKind) -> model::Mistake {
+    model::Mistake {
+        at: at.into(),
+        heading: heading.into(),
+        in_book: model::Value::Null,
+        expected: model::Value::Null,
+        kind,
+        explain: "made up".into(),
+        confidence: 0.8,
+    }
+}
+fn cells(d: &Json, column: usize) -> Vec<Json> {
+    let rows = d["rows"].as_array().unwrap();
+    rows.iter()
+        .map(|r| r["cells"][column]["v"].clone())
+        .collect()
+}
+
+/// `prove` and the app have this file in common, and nothing else.
+#[test]
+fn the_file_of_prove_is_understood() {
+    let of = |m: &str| Some(m.to_string());
+    let f = written("a", BILLS, false).remove(0);
+    let mut bare = f.clone();
+    bare.sql = None;
+    let theirs = prove::prove::Proven {
+        finding: bare,
+        doubts: vec![prove::prove::Doubt {
+            heading: of("AMOUNT"),
+            by: "PARTY".into(),
+            values: vec![model::Value::Int(4), model::Value::text("Esha")],
+            from: Some(common::day("2026-08-01")),
+            text: "a question".into(),
+        }],
+        waiting: Some(Box::new(f)),
+    };
+    let ours: app::desk::doubt::Proven =
+        serde_json::from_slice(&serde_json::to_vec(&theirs).unwrap()).unwrap();
+    assert_eq!(json!(ours), json!(theirs));
+    let ours = app::desk::doubt::Found::from(ours);
+    assert!(ours.waits && ours.finding.sql.is_some());
+    assert_eq!(ours.doubts[0].values.len(), 2);
+}
+
+#[tokio::test]
+async fn a_question_about_the_rows_stays_until_it_is_answered() {
+    let dir = Folder::new("doubt-rows");
+    let (mut c, id) = with_books(&dir).await;
+    let id = id.as_str();
+    // Esha and Farid have bills on 11/08, Gita too
+    let file = [proven(id, &[(None, &["ESHA", "Farid"])])];
+    let (s, p) = c.definitions(&file).await;
+    assert_eq!((s, &p["error"]), (200, &Json::Null), "{p}");
+    let status = c.ok("/api/desk/status", json!({})).await;
+    let q = &status["reports"][0]["questions"][0];
+    assert_eq!(q["state"], "open", "{status}");
+    let say = "For PARTY “ESHA” and “Farid”, the old workbook and the database do not have the same rows since 01/08/2026.";
+    assert_eq!(q["say"], say);
+    let q = c.on(id, "proof", json!({})).await["questions"][0].clone();
+    let on = json!({"day": "2026-08-11"});
+    let d = c.on(id, "day", on.clone()).await;
+    assert_eq!(cells(&d, 2), ["Esha", "Farid", "Gita"], "{d}");
+    let marked = [d["rows"][0]["key"].clone(), d["rows"][1]["key"].clone()];
+    assert_eq!(d["asked"][0]["rows"], json!(marked), "{d}");
+
+    // No workbook without a clear yes, and "go on with blanks" is not one.
+    let mut a = json!({"report": id, "day": "2026-08-11", "anyway": true});
+    let (s, no) = c.ask("/api/desk/generate", a.clone()).await;
+    assert_eq!((s, &no["questions"][0]["say"]), (422, &json!(say)), "{no}");
+    assert_eq!(no["questions"][0]["rows"].as_array().unwrap().len(), 2);
+    // A day without rows of these codes asks as well: one can be missing.
+    let other = json!({"report": id, "day": "2026-08-14", "anyway": true});
+    let d = c.on(id, "day", other.clone()).await;
+    let none = !cells(&d, 2).iter().any(|v| v == "Esha" || v == "Farid");
+    let (s, no) = c.ask("/api/desk/generate", other).await;
+    assert_eq!(s, 422);
+    if none {
+        assert!(no.to_string().contains("Is one missing?"), "{no}");
+    }
+    a["looked"] = json!(true);
+    let r = c.request("/api/desk/generate", a.to_string());
+    assert_eq!(c.send(r).await.0, 200);
+    let kept = c.on(id, "history", json!({})).await["events"][0]["detail"].clone();
+    assert_eq!(kept["questions"][0]["question"], say, "{kept}");
+    assert_eq!(kept["questions"][0]["state"], "open");
+
+    // Only an administrator answers, with a reason; "later" makes the workbook and repeats the question.
+    let answer = |says: Json, note: &str| json!({"report": id, "doubt": q["id"], "says": says, "note": note});
+    let (s, no) = c
+        .ask("/api/desk/settle", answer(json!("database"), " "))
+        .await;
+    assert_eq!(s, 400, "{no}");
+    c.ok("/api/desk/settle", answer(json!("later"), "")).await;
+    drop(c);
+    let mut c = again(&dir).await;
+    let mut a = json!({"report": id, "day": "2026-08-12", "anyway": true});
+    let r = c.request("/api/desk/generate", a.to_string());
+    let (s, _) = c.send(r).await;
+    assert_eq!(s, 200);
+    let kept = c.on(id, "history", json!({})).await["events"][0]["detail"].clone();
+    assert_eq!(kept["questions"][0]["state"], "later", "{kept}");
+
+    // "The workbook is right": these rows are not used, a person adds them, and is reminded when none is there.
+    c.ok("/api/desk/settle", answer(json!("book"), "Ravi, by phone"))
+        .await;
+    drop(c);
+    let mut c = again(&dir).await;
+    let on = json!({"day": "2026-08-13"});
+    let d = c.on(id, "day", on.clone()).await;
+    let theirs: Vec<bool> = (cells(&d, 2).iter())
+        .map(|v| v == "Esha" || v == "Farid")
+        .collect();
+    let aside: Vec<bool> = (d["rows"].as_array().unwrap().iter())
+        .map(|r| r["aside"] == true)
+        .collect();
+    assert!(theirs.contains(&true) && theirs.contains(&false), "{d}");
+    assert_eq!(theirs, aside, "{d}");
+    // a date whose workbook is made stays as it is
+    let made = c.on(id, "day", json!({"day": "2026-08-11"})).await;
+    assert!(
+        made["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["aside"] == false),
+        "{made}"
+    );
+    a["day"] = json!("2026-08-13");
+    let (s, no) = c.ask("/api/desk/generate", a.clone()).await;
+    assert!(
+        s == 422 && no.to_string().contains("none is there yet"),
+        "{no}"
+    );
+    let aside_row = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["aside"] == true)
+        .unwrap();
+    let back = json!({"report": id, "day": "2026-08-13", "row": aside_row["key"], "back": true, "reason": "x"});
+    assert_eq!(c.ask("/api/desk/leave_out", back).await.0, 409);
+    c.on(id, "add_row", json!({"day": "2026-08-13", "reason": "x"}))
+        .await;
+    let v = json!([{"row": "hand-1", "heading": "PARTY", "text": "Esha"}]);
+    c.on(
+        id,
+        "save",
+        json!({"day": "2026-08-13", "reason": "x", "values": v}),
+    )
+    .await;
+    let r = c.request("/api/desk/generate", a.to_string());
+    assert_eq!(c.send(r).await.0, 200);
+
+    // Loaded again with the same question the answer stays; with one more code it is asked anew.
+    c.definitions(&[proven(id, &[(None, &["Farid"])])]).await;
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(p["questions"][0]["state"], "book", "{p}");
+    c.definitions(&[proven(id, &[(None, &["Farid", "Gita"])])])
+        .await;
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(
+        (
+            p["questions"].as_array().unwrap().len(),
+            &p["questions"][0]["state"]
+        ),
+        (1, &json!("open")),
+        "{p}"
+    );
+    // A later file without the question: nothing is asked, marked or held back.
+    c.definitions(&[proven(id, &[])]).await;
+    drop(c);
+    let mut c = again(&dir).await;
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(p["questions"], json!([]));
+    let d = c.on(id, "day", json!({"day": "2026-08-14"})).await;
+    assert_eq!(d["asked"], json!([]), "{d}");
+    a["day"] = json!("2026-08-14");
+    let r = c.request("/api/desk/generate", a.to_string());
+    assert_eq!(c.send(r).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_question_about_a_column_is_answered_for_its_rows_only() {
+    let dir = Folder::new("doubt-column");
+    let (mut c, id) = with_books(&dir).await;
+    let id = id.as_str();
+    let mut file = [proven(id, &[(Some("AMOUNT"), &["Esha"])])];
+    file[0].doubts[0].from = Some(common::day("2026-08-11"));
+    let (_, p) = c.definitions(&file).await;
+    assert_eq!(p["error"], Json::Null, "{p}");
+    let on = json!({"day": "2026-08-11"});
+    let amounts = |d: &Json| {
+        let mut all: Vec<(String, bool, bool)> = vec![];
+        for r in d["rows"].as_array().unwrap() {
+            let c = &r["cells"][3];
+            let who = r["cells"][2]["v"].as_str().unwrap().to_string();
+            all.push((who, c["v"].is_number(), c["open"] == true));
+        }
+        all.sort();
+        all
+    };
+    let x = |a: &str, b, c| (a.to_string(), b, c);
+    // Nobody has answered: people type the column, and the row in question is marked.
+    let d = c.on(id, "day", on.clone()).await;
+    let typed = [
+        x("Esha", false, true),
+        x("Farid", false, true),
+        x("Gita", false, true),
+    ];
+    assert_eq!(amounts(&d), typed, "{d}");
+    assert_eq!(d["asked"][0]["rows"].as_array().unwrap().len(), 1, "{d}");
+    let q = c.on(id, "proof", json!({})).await["questions"][0].clone();
+    let answer = |says: &str| json!({"report": id, "doubt": q["id"], "says": says, "note": "Ravi"});
+    // The workbook is right: the others come from the database, this one is typed beside what it says.
+    let p = c.ok("/api/desk/settle", answer("book")).await;
+    assert_eq!(p["columns"][3]["used"], "db", "{p}");
+    let d = c.on(id, "day", on.clone()).await;
+    let one = [
+        x("Esha", false, true),
+        x("Farid", true, false),
+        x("Gita", true, false),
+    ];
+    assert_eq!(amounts(&d), one, "{d}");
+    let rows = d["rows"].as_array().unwrap();
+    let esha = rows.iter().find(|r| r["cells"][2]["v"] == "Esha").unwrap();
+    assert!(esha["cells"][3]["db"].is_number(), "{esha}");
+    let v = json!([{"row": esha["key"], "heading": "AMOUNT", "text": "12.5"}]);
+    let d = c
+        .on(
+            id,
+            "save",
+            json!({"day": "2026-08-11", "reason": "x", "values": v}),
+        )
+        .await;
+    assert_eq!(d["rows"][0]["cells"][3]["v"], 12.5, "{d}");
+    // Before the day it begins the database is right.
+    let d = c.on(id, "day", json!({"day": "2026-08-10"})).await;
+    assert_eq!(d["asked"], json!([]), "{d}");
+    assert!(
+        cells(&d, 2).contains(&json!("Bharat")) && amounts(&d).iter().all(|x| x.1),
+        "{d}"
+    );
+    drop(c);
+    let mut c = again(&dir).await;
+    let p = c.ok("/api/desk/settle", answer("database")).await;
+    assert_eq!(p["columns"][3]["used"], "db");
+    // Taken back, everything is as before it.
+    let mut undo = answer("later");
+    undo["says"] = Json::Null;
+    let p = c.ok("/api/desk/settle", undo.clone()).await;
+    assert_eq!(
+        (&p["columns"][3]["used"], &p["questions"][0]["state"]),
+        (&json!("waiting"), &json!("open")),
+        "{p}"
+    );
+    assert_eq!(c.ask("/api/desk/settle", undo).await.0, 409);
+    // The yes that came with an answer goes with the question.
+    c.ok("/api/desk/settle", answer("database")).await;
+    c.definitions(&[proven(id, &[])]).await;
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(
+        (
+            &p["columns"][3]["used"],
+            &p["columns"][3]["decision"],
+            &p["questions"]
+        ),
+        (&json!("db"), &Json::Null, &json!([])),
+        "{p}"
+    );
+}
+
+#[tokio::test]
+async fn rows_that_wait_are_used_after_a_yes_with_a_reason() {
+    let dir = Folder::new("rows-wait");
+    let (mut c, id) = with_books(&dir).await;
+    let id = id.as_str();
+    // The SELECT also gives the cancelled bills, which the workbook does not have.
+    let all = BILLS.replace("b.status <> 'X' AND ", "");
+    let mut later = written(id, &all, false).remove(0);
+    let mut f = later.clone();
+    f.sql = None;
+    for x in &mut f.fields {
+        x.source = model::Source::Unsure {
+            best: None,
+            why: "waits".into(),
+        };
+    }
+    later.mistakes = vec![wrong("", "BILL NO", model::MistakeKind::MissingRow)];
+    let file = app::desk::doubt::Proven {
+        finding: f,
+        doubts: proven(id, &[(None, &["Esha"])]).doubts,
+        waiting: Some(Box::new(later)),
+    };
+    let (_, p) = c.definitions(std::slice::from_ref(&file)).await;
+    assert_eq!(p["error"], Json::Null, "{p}");
+    let status = c.ok("/api/desk/status", json!({})).await;
+    let say = status["reports"][0]["rows_wait"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(say.contains("sure yet: 12 rows of the database"), "{say}");
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(p["rowset"]["used"], false);
+    assert_eq!(
+        p["rowset"]["only_in_db"].as_array().unwrap().len(),
+        12,
+        "{p}"
+    );
+    assert!(verdicts(&p).iter().all(|x| x.1 != "db"), "{p}");
+    // Nothing is used, and nothing is asked in the daily work either.
+    let on = json!({"day": "2026-08-11"});
+    let d = c.on(id, "day", on.clone()).await;
+    assert_eq!((&d["rows"], &d["asked"]), (&json!([]), &json!([])), "{d}");
+
+    // A row the database has more is no mistake of the workbook while nobody has said that it belongs there.
+    let m = c.ok("/api/desk/mistakes", json!({})).await;
+    assert_eq!((&m["mistakes"], &m["held"]), (&json!([]), &json!(1)));
+
+    let mut yes = json!({"report": id, "heading": "", "action": "accept"});
+    assert_eq!(
+        c.ask("/api/desk/decide", yes.clone()).await.0,
+        400,
+        "no reason"
+    );
+    yes["note"] = json!("Ravi: cancelled ones belong in it");
+    c.ok("/api/desk/decide", yes).await;
+    drop(c);
+    let mut c = again(&dir).await;
+    let kept = c.on(id, "history", json!({})).await["events"][0].clone();
+    assert_eq!(
+        (&kept["by"], &kept["detail"]["reason"]),
+        (&json!("Boss"), &json!("Ravi: cancelled ones belong in it")),
+        "{kept}"
+    );
+    let p = c.on(id, "proof", json!({})).await;
+    assert_eq!(
+        (&p["rows_wait"], &p["rowset"]["used"]),
+        (&Json::Null, &json!(true))
+    );
+    assert!(verdicts(&p)[..4].iter().all(|x| x.1 == "db"), "{p}");
+    let m = c.ok("/api/desk/mistakes", json!({})).await;
+    assert_eq!(
+        (m["mistakes"].as_array().unwrap().len(), &m["held"]),
+        (1, &json!(0))
+    );
+    let d = c.on(id, "day", on.clone()).await;
+    assert_eq!(d["rows"].as_array().unwrap().len(), 3, "{d}");
+    assert_eq!(d["asked"].as_array().unwrap().len(), 1, "{d}");
+    // Loaded again, the yes stays with the same SELECT and goes with another one.
+    c.definitions(std::slice::from_ref(&file)).await;
+    assert_eq!(
+        c.on(id, "day", on.clone()).await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let mut other = file.clone();
+    let sql = other.waiting.as_mut().unwrap().sql.as_mut().unwrap();
+    sql.text = format!("{} ", sql.text);
+    c.definitions(&[other]).await;
+    assert_eq!(c.on(id, "day", on).await["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn a_cell_in_question_is_no_mistake_until_the_database_is_right() {
+    let dir = Folder::new("doubt-mistake");
+    let (mut c, id) = with_books(&dir).await;
+    let id = id.as_str();
+    let book = common::old_workbook(&common::region(&common::database()));
+    let r = &book::regions(&[book::read("Bills.xlsx", &book)])[0];
+    let of = |who: &str| {
+        let who = model::Value::text(who);
+        let row = r.rows.iter().find(|x| x.cells[2].value == who).unwrap();
+        wrong(&row.cells[3].at, "AMOUNT", model::MistakeKind::Typo)
+    };
+    let mut file = proven(id, &[(Some("AMOUNT"), &["Esha"])]);
+    file.doubts[0].from = None;
+    file.finding.mistakes = vec![of("Esha"), of("Farid")];
+    c.definitions(&[file]).await;
+    let m = c.ok("/api/desk/mistakes", json!({})).await;
+    assert_eq!(
+        (m["mistakes"].as_array().unwrap().len(), &m["held"]),
+        (1, &json!(1)),
+        "{m}"
+    );
+    let q = c.on(id, "proof", json!({})).await["questions"][0]["id"].clone();
+    let mut a = json!({"report": id, "doubt": q, "says": "book", "note": "Ravi"});
+    c.ok("/api/desk/settle", a.clone()).await;
+    assert_eq!(c.ok("/api/desk/mistakes", json!({})).await["held"], 1);
+    a["says"] = json!("database");
+    c.ok("/api/desk/settle", a).await;
+    assert_eq!(c.ok("/api/desk/mistakes", json!({})).await["held"], 0);
 }
 
 /// From some day on staff write other words: nothing is written until an administrator accepts the table.

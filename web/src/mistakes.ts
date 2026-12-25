@@ -8,7 +8,7 @@ import { nothing } from './proof.ts';
 const PAGE = 100;
 export async function mistakesScreen(root: HTMLElement, path: string[]) {
   if (!app.status!.reports.length) return fill(root, nothing());
-  const { mistakes } = await app.back.call<{ mistakes: Mistake[] }>('mistakes');
+  const { mistakes, held } = await app.back.call<{ mistakes: Mistake[]; held: number }>('mistakes');
   const reports = [...new Map(mistakes.map((m) => [m.report, m.title]))];
   const kinds = [...new Set(mistakes.map((m) => m.kind))];
   let report = path[0] && reports.some((r) => r[0] === path[0]) ? path[0] : '';
@@ -35,6 +35,7 @@ export async function mistakesScreen(root: HTMLElement, path: string[]) {
       h('option', { value: '' }, 'All'), all.map(([v, t]) => h('option', { value: v, selected: v === now }, t))));
   fill(root, h('header', { class: 'page-head' }, h('h1', null, 'Mistakes in the old files'),
     h('p', { class: 'faint' }, mistakes.length ? `${plural(mistakes.length, 'cell does', 'cells do')} not agree with what the rules and the database say. Look at each one: the database can be the one that is wrong.` : 'Every cell with a trusted rule agrees with the database.')),
+    held ? h('p', { class: 'warn-box' }, `${plural(held, 'difference is', 'differences are')} not in this list, because nobody has said yet that the database is right there. `, h('a', { href: link('proof') }, 'See the open questions')) : null,
     mistakes.length ? h('div', { class: 'row bar' }, pick('m-report', 'Report', reports as [string, string][], report, (v) => { report = v; }),
       pick('m-kind', 'Kind', kinds.map((k) => [k, kindOfMistake[k] ?? k]), kind, (v) => { kind = v; }),
       button([icon('down', 16), 'Download the list'], (e) => busy(e.currentTarget as HTMLButtonElement, async () => {

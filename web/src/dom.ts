@@ -84,6 +84,31 @@ export function note(text: string, tone: 'good' | 'bad' | 'plain' = 'plain') {
   while (notes.children.length > 3) notes.firstElementChild!.remove();
 }
 
+/** A small sign that says its sentence when it is pointed at, tapped or reached with the keyboard. */
+export function sign(text: string) {
+  const s = h('span', { class: 'sign', tabindex: '0', role: 'img', 'aria-label': text }, icon('ask', 14));
+  let tip: HTMLElement | null = null;
+  const show = () => {
+    if (tip) return;
+    tip = document.body.appendChild(h('div', { class: 'tip', 'aria-hidden': 'true' }, text));
+    place();
+    addEventListener('scroll', place, true);
+  };
+  const place = () => {
+    if (!tip) return;
+    if (!s.isConnected) return hide();
+    const a = s.getBoundingClientRect(), b = tip.getBoundingClientRect();
+    const up = a.bottom + 6 + b.height > innerHeight;
+    tip.style.left = `${Math.max(8, Math.min(a.left, innerWidth - b.width - 8))}px`;
+    tip.style.top = `${up ? Math.max(8, a.top - b.height - 6) : a.bottom + 6}px`;
+  };
+  const hide = () => { tip?.remove(); tip = null; removeEventListener('scroll', place, true); };
+  for (const on of ['mouseenter', 'focus']) s.addEventListener(on, show);
+  for (const off of ['mouseleave', 'blur']) s.addEventListener(off, hide);
+  s.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+  addEventListener('hashchange', hide, { once: true });
+  return s;
+}
 export interface AskField {
   name: string; label: string; value?: string; type?: string; required?: boolean; long?: boolean; hint?: string; list?: string[];
   autocomplete?: string;

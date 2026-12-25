@@ -1,5 +1,6 @@
 //! Daily work: the rows of one date, what people type, locks, late entry, corrections, the workbook.
 use super::decide::{Effective, Use};
+use super::doubt::{Doubt, Says, State};
 use super::store::{MarkKind, RowMark, Saved};
 use super::wire::{from_json, say, to_json, typed};
 use super::*;
@@ -25,6 +26,15 @@ pub struct RowNow {
     pub key: String,
     /// One per field of the report; blank where the database has no say.
     pub cells: Vec<Json>,
+    /// What the database says in the columns by which a question names its rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codes: BTreeMap<String, Json>,
+    /// What it says in columns that a person types on this row, because the old workbook was right.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apart: BTreeMap<String, Json>,
+    /// People add the rows of these codes themselves, so this one is not used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +79,16 @@ struct Sheet {
     /// The workbook is made, and later something of this date changed in the books.
     touched: Option<DateTime<Utc>>,
     trouble: Option<String>,
+    asked: Vec<Asked>,
+}
+/// A question that concerns this date.
+struct Asked {
+    say: String,
+    /// None: which rows there are.
+    heading: Option<String>,
+    state: State,
+    /// The rows it is about, by their place in `rows`.
+    lines: Vec<usize>,
 }
 struct Line {
     key: String,
@@ -79,10 +99,13 @@ struct Line {
     /// What the database (or the fixed value) says, per field.
     base: Vec<Value>,
     saved: HashMap<String, Saved>,
+    codes: BTreeMap<String, Json>,
+    apart: BTreeMap<String, Json>,
+    aside: bool,
 }
 impl Line {
     fn counts(&self) -> bool {
-        self.left_out.is_none() && !self.gone
+        self.left_out.is_none() && !self.gone && !self.aside
     }
 }
 /// How rows added by hand are called.
@@ -132,6 +155,7 @@ impl Sheet {
                     self.rows[i].base[f] = v;
                 }
             }
+            (self.rows[i].codes, self.rows[i].apart) = (hit.codes, hit.apart);
         }
         left
     }
@@ -145,6 +169,9 @@ impl Sheet {
         RowNow {
             key: l.key.clone(),
             cells: (0..l.base.len()).map(cell).collect(),
+            codes: l.codes.clone(),
+            apart: l.apart.clone(),
+            aside: l.aside,
         }
     }
     /// People type what tells a row apart; the rest of the columns follow.
@@ -167,7 +194,8 @@ impl Sheet {
         }
         // Looked up for a row somebody added: typed only while the database has no answer.
         let looked_up = self.use_.by_people() && !line.base[f].is_blank() && !self.is_key(f);
-        u.takes_typing() || (line.by_hand && matches!(u, Use::Db(_)) && !looked_up)
+        let apart = line.apart.contains_key(&self.report.fields[f].heading);
+        apart || u.takes_typing() || (line.by_hand && matches!(u, Use::Db(_)) && !looked_up)
     }
     /// What stands in the cell now.
     fn value(&self, line: &Line, f: usize) -> Value {
@@ -233,6 +261,9 @@ struct RowArgs {
     /// For `generate`: go on although typed values are missing.
     #[serde(default)]
     anyway: bool,
+    /// And although a question about some rows is open: the person has looked at them.
+    #[serde(default)]
+    looked: bool,
 }
 
 impl<S: Store> Desk<S> {
@@ -253,6 +284,31 @@ impl<S: Store> Desk<S> {
             if let Some(x) = u.expr() {
                 at[f] = Some(exprs.len());
                 exprs.push(x.clone());
+            }
+        }
+        // The codes a question is about are asked for even where the column itself is not used.
+        let mut codes: Vec<(String, usize)> = vec![];
+        for d in &r.doubts {
+            let there = basis
+                .written()
+                .is_some_and(|w| w.columns.iter().any(|c| c.0 == d.by));
+            if there && !codes.iter().any(|c| c.0 == d.by) {
+                codes.push((d.by.clone(), exprs.len()));
+                exprs.push(Expr::Col {
+                    alias: WrittenSql::ALIAS.into(),
+                    column: d.by.clone(),
+                });
+            }
+        }
+        let answers = self.settled(&r.id)?;
+        let theirs: Vec<&Doubt> = (answers.iter())
+            .filter(|s| s.says == Says::Book && s.doubt.on(day))
+            .map(|s| &s.doubt)
+            .collect();
+        let mut typed: HashMap<(String, String), Value> = HashMap::new();
+        if !theirs.is_empty() {
+            for s in self.store.saved(&r.id, day)? {
+                typed.insert((s.row, s.heading), s.value);
             }
         }
         let mut when = self.company()?.when(vec![day]);
@@ -276,8 +332,14 @@ impl<S: Store> Desk<S> {
                 if *n > 1 {
                     key += &format!("#{n}");
                 }
-                RowNow {
+                let codes = codes
+                    .iter()
+                    .map(|(h, i)| (h.clone(), to_json(&m.cells[*i])));
+                let mut row = RowNow {
                     key,
+                    codes: codes.collect(),
+                    apart: BTreeMap::new(),
+                    aside: false,
                     cells: at
                         .iter()
                         .enumerate()
@@ -289,7 +351,33 @@ impl<S: Store> Desk<S> {
                             None => Json::Null,
                         })
                         .collect(),
+                };
+                for d in &theirs {
+                    let by = |f: usize| {
+                        let saved = typed.get(&(row.key.clone(), d.by.clone()));
+                        [
+                            row.codes.get(&d.by).and_then(from_json),
+                            saved.cloned(),
+                            from_json(&row.cells[f]).filter(|v| !v.is_blank()),
+                        ]
+                    };
+                    let mine = (r.fields.iter().position(|x| x.heading == d.by))
+                        .is_some_and(|f| by(f).iter().flatten().any(|v| d.has(v, &r.habits[f])));
+                    if !mine {
+                        continue;
+                    }
+                    match &d.heading {
+                        None => row.aside = !by_people,
+                        Some(h) => {
+                            let f = r.fields.iter().position(|x| &x.heading == h);
+                            if let Some(f) = f.filter(|f| e.columns[*f].expr().is_some()) {
+                                let was = std::mem::take(&mut row.cells[f]);
+                                row.apart.insert(h.clone(), was);
+                            }
+                        }
+                    }
                 }
+                row
             })
             .collect())
     }
@@ -354,6 +442,9 @@ impl<S: Store> Desk<S> {
                     by_hand: false,
                     gone: false,
                     base,
+                    codes: r.codes,
+                    apart: r.apart,
+                    aside: r.aside,
                 }
             })
             .collect();
@@ -367,6 +458,9 @@ impl<S: Store> Desk<S> {
                 left_out: None,
                 gone: false,
                 base: vec![Value::Null; n],
+                codes: BTreeMap::new(),
+                apart: BTreeMap::new(),
+                aside: false,
             });
         }
         let mut lost: Vec<_> = saved.into_iter().collect();
@@ -379,6 +473,9 @@ impl<S: Store> Desk<S> {
                 gone: true,
                 base: vec![Value::Null; n],
                 saved: values,
+                codes: BTreeMap::new(),
+                apart: BTreeMap::new(),
+                aside: false,
             });
         }
         let mut sheet = Sheet {
@@ -391,6 +488,7 @@ impl<S: Store> Desk<S> {
             copy,
             touched,
             trouble,
+            asked: vec![],
         };
         (sheet.door, sheet.until) = door(day, now.today, self.company()?.late_days);
         if sheet.report.old_days.contains(&day) {
@@ -410,7 +508,56 @@ impl<S: Store> Desk<S> {
                 sheet.look_up(&live, left);
             }
         }
+        sheet.asked = self.asked(&sheet, day)?;
         Ok((day, sheet))
+    }
+    /// The questions that concern this date, with their rows. A question about which rows there are concerns every
+    /// date: a row that is missing cannot be marked.
+    fn asked(&self, s: &Sheet, day: NaiveDate) -> Answer<Vec<Asked>> {
+        let r = &s.report;
+        let closed = matches!(s.door, Door::Book | Door::Future) || s.use_.basis.is_none();
+        if closed || r.doubts.is_empty() {
+            return Ok(vec![]);
+        }
+        let dates = self.company()?.dates;
+        let (said, answers) = (self.decisions(&r.id)?, self.settled(&r.id)?);
+        let mut out = vec![];
+        for d in r.doubts.iter().filter(|d| d.on(day)) {
+            let state = doubt::state(r, &s.use_, &said, d, &answers);
+            if matches!(state, State::Moot | State::Database) {
+                continue;
+            }
+            let Some(by) = r.fields.iter().position(|f| f.heading == d.by) else {
+                continue;
+            };
+            let mine = |l: &Line| {
+                let now = Some(s.value(l, by)).filter(|v| !v.is_blank());
+                let db = l.codes.get(&d.by).and_then(from_json);
+                now.iter().chain(&db).any(|v| d.has(v, &r.habits[by]))
+            };
+            // What a person writes on a row of their own is not the database's word.
+            let theirs = |l: &Line| l.by_hand && !s.use_.by_people();
+            let about = |l: &Line| match (&d.heading, state) {
+                (None, State::Book) => l.aside,
+                (None, _) => l.counts() && mine(l),
+                (Some(h), State::Book) => l.counts() && l.apart.contains_key(h),
+                (Some(_), _) => l.counts() && !theirs(l) && mine(l),
+            };
+            let lines: Vec<usize> = (0..s.rows.len()).filter(|i| about(&s.rows[*i])).collect();
+            if lines.is_empty() && (d.heading.is_some() || state == State::Book) {
+                continue;
+            }
+            // The rows people were to add for it are there.
+            let added = |l: &Line| l.by_hand && l.counts() && mine(l);
+            let done = state == State::Book && d.heading.is_none() && s.rows.iter().any(added);
+            out.push(Asked {
+                say: d.say(dates),
+                heading: d.heading.clone(),
+                state,
+                lines: if done { vec![] } else { lines },
+            });
+        }
+        Ok(out)
     }
 
     pub(super) fn day(
@@ -456,6 +603,13 @@ impl<S: Store> Desk<S> {
                             if !l.base[f].is_blank() {
                                 j["db"] = to_json(&l.base[f]);
                             }
+                        } else if let (true, Some(db)) =
+                            (l.counts(), l.apart.get(&r.fields[f].heading))
+                        {
+                            j["db"] = db.clone();
+                            if may_type {
+                                j["open"] = json!(true);
+                            }
                         } else if may_type && l.counts() && s.takes_typing(l, f) {
                             j["open"] = json!(true);
                         }
@@ -463,7 +617,7 @@ impl<S: Store> Desk<S> {
                     })
                     .collect();
                 json!({
-                    "key": l.key, "by_hand": l.by_hand, "gone": l.gone,
+                    "key": l.key, "by_hand": l.by_hand, "gone": l.gone, "aside": l.aside,
                     "left_out": l.left_out.as_ref().map(|m| json!({"by": m.by, "at": m.at})),
                     "cells": cells,
                 })
@@ -480,6 +634,10 @@ impl<S: Store> Desk<S> {
             "workbook": r.workbook,
             "copy": s.copy.map(|c| json!({"at": c.at, "whole": c.after(day), "files": c.files, "trouble": s.trouble})),
             "touched": s.touched,
+            "asked": s.asked.iter().map(|q| json!({
+                "say": q.say, "heading": q.heading, "state": q.state,
+                "rows": q.lines.iter().map(|i| &s.rows[*i].key).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -712,6 +870,11 @@ impl<S: Store> Desk<S> {
                 "Say why this row does not belong in the report.",
             ));
         }
+        if line.aside {
+            return Err(Refusal::Conflict(
+                "People add the rows of these codes themselves, so this one is not used. Add a row by hand.".into(),
+            ));
+        }
         let gone = || Op::Unmark {
             report: q.report.clone(),
             day,
@@ -790,7 +953,7 @@ impl<S: Store> Desk<S> {
             .filter(|r| {
                 before
                     .get(r.key.as_str())
-                    .is_none_or(|b| b.cells != r.cells)
+                    .is_none_or(|b| b.cells != r.cells || b.aside != r.aside)
             })
             .count();
         let detail = json!({"rows_before": old.rows.len(), "rows_after": rows.len(),
@@ -862,6 +1025,34 @@ impl<S: Store> Desk<S> {
                 count: missing,
             });
         }
+        let dates = self.company()?.dates;
+        // What a person must have looked at, and what is only repeated on the workbook.
+        let open: Vec<&Asked> = (s.asked.iter())
+            .filter(|q| match q.state {
+                State::Book => q.heading.is_none() && !q.lines.is_empty(),
+                _ => true,
+            })
+            .collect();
+        let names = |q: &Asked| -> Vec<String> {
+            q.lines
+                .iter()
+                .map(|i| name(&s, &s.rows[*i], dates))
+                .collect()
+        };
+        let must: Vec<Json> = open
+            .iter()
+            .filter(|q| q.state != State::Later)
+            .map(|q| json!({"say": q.say, "do": to_do(q), "rows": names(q)}))
+            .collect();
+        if !must.is_empty() && !q.looked {
+            return Err(Refusal::Asked {
+                say: match must.len() {
+                    1 => "One question about this date is still open.".into(),
+                    n => format!("{n} questions about this date are still open."),
+                },
+                questions: must,
+            });
+        }
         let mut days = vec![];
         for name in self.store.docs(&frozen_name(&q.report, None))? {
             let d: Option<NaiveDate> = name.rsplit('/').next().and_then(|d| d.parse().ok());
@@ -890,6 +1081,21 @@ impl<S: Store> Desk<S> {
             ),
             None => {}
         }
+        let mut asked = vec![];
+        for q in &open {
+            let rows = match q.lines.len() {
+                0 => String::new(),
+                _ => format!(" It is about {}.", doubt::listed(&names(q), SHOWN)),
+            };
+            out.notes.push(match q.state {
+                State::Book => format!(
+                    "{} People add these rows by hand, and none was added.{rows}",
+                    q.say
+                ),
+                _ => format!("Still open: {}{rows}", q.say),
+            });
+            asked.push(json!({"question": q.say, "state": q.state, "rows": names(q)}));
+        }
         let taken = s.frozen.as_ref().map(|f| f.taken.unwrap_or(f.at));
         let kept = Frozen {
             taken: taken.or(s.copy.map(|c| c.at)).or(Some(now.at)),
@@ -906,7 +1112,8 @@ impl<S: Store> Desk<S> {
             },
         };
         let detail = json!({"rows": s.rows.iter().filter(|l| l.counts()).count(),
-            "missing": missing, "file": out.name, "days": days.len(), "not_compared": out.unsure});
+            "missing": missing, "file": out.name, "days": days.len(), "not_compared": out.unsure,
+            "questions": asked});
         self.store.write(vec![
             Op::Doc(frozen_name(&q.report, day), json!(kept)),
             log(who, now, "generate", Some(&q.report), Some(day), detail),
@@ -977,6 +1184,17 @@ impl<S: Store> Desk<S> {
             say: "No workbook was made. The finished file was read back before it was given to you, and it was not right. Your old workbook and everything you typed are as they were.".into(),
             faults: say,
         })
+    }
+}
+/// What the person should look at before the yes.
+fn to_do(q: &Asked) -> &'static str {
+    match (&q.heading, q.state, q.lines.is_empty()) {
+        (_, State::Book, _) => "People add these rows by hand, and none is there yet.",
+        (None, _, true) => {
+            "No such row comes from the database on this date. Is one missing? Then add it by hand."
+        }
+        (None, ..) => "Look whether these rows belong in the report, and whether one is missing.",
+        _ => "Look at the marked rows.",
     }
 }
 fn in_book() -> Refusal {

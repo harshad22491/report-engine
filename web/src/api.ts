@@ -7,11 +7,14 @@ export class Refused extends Error {
   missing: number;
   /** Where a finished workbook was wrong, so that nobody got it. */
   faults: string[];
+  /** What a person must look at before the workbook is made. */
+  questions: { say: string; do: string; rows: string[] }[];
   constructor(status: number, body: any) {
     super(body?.error || 'Something went wrong.');
     this.status = status;
     this.cells = Array.isArray(body?.cells) ? body.cells : [];
     this.missing = body?.missing ?? 0;
+    this.questions = Array.isArray(body?.questions) ? body.questions : [];
     this.faults = Array.isArray(body?.faults) ? body.faults : [];
   }
 }

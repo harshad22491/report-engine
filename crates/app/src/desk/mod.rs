@@ -2,6 +2,7 @@
 //! browser both call `Desk::call`. Who asks and what time it is come from outside.
 pub mod day;
 pub mod decide;
+pub mod doubt;
 pub mod local;
 pub mod plain;
 pub mod proof;
@@ -12,6 +13,7 @@ pub mod written;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use decide::Action;
+use doubt::{Doubt, Found};
 use model::*;
 use proof::{Checked, Habit, Shown, Verdict};
 use serde::{Deserialize, Serialize};
@@ -158,6 +160,11 @@ pub enum Refusal {
         say: String,
         faults: Vec<String>,
     },
+    /// Something about these rows is not settled; the person must say yes to go on.
+    Asked {
+        say: String,
+        questions: Vec<Json>,
+    },
     Broken(String),
 }
 impl Refusal {
@@ -173,7 +180,7 @@ impl Refusal {
             Refusal::NotAllowed(_) => 403,
             Refusal::NotFound(_) => 404,
             Refusal::Conflict(_) => 409,
-            Refusal::Missing { .. } => 422,
+            Refusal::Missing { .. } | Refusal::Asked { .. } => 422,
             Refusal::Stopped { .. } | Refusal::Broken(_) => 500,
         }
     }
@@ -182,6 +189,7 @@ impl Refusal {
             Refusal::Wrong { say, cells } => json!({"error": say, "cells": cells}),
             Refusal::Missing { say, count } => json!({"error": say, "missing": count}),
             Refusal::Stopped { say, faults } => json!({"error": say, "faults": faults}),
+            Refusal::Asked { say, questions } => json!({"error": say, "questions": questions}),
             Refusal::NotAllowed(s)
             | Refusal::NotFound(s)
             | Refusal::Conflict(s)
@@ -259,6 +267,15 @@ pub struct Report {
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
     pub rows: usize,
+    /// What the old workbook and the database do not agree on for a few codes.
+    #[serde(default)]
+    pub doubts: Vec<Doubt>,
+    /// The rows are not proven: nothing is used before a person says yes to them.
+    #[serde(default)]
+    pub waits: bool,
+    /// Mistakes that are one only if the database is right in a doubt: their places in the two lists.
+    #[serde(default)]
+    pub doubted: Vec<(usize, usize)>,
 }
 
 /// Where findings come from.
@@ -278,6 +295,12 @@ impl Report {
                 monthly: written::monthly(self.old_days.iter()),
             }),
             None => self.finding.rowset.clone().map(Basis::Rule),
+        }
+    }
+    pub fn rows_verdict(&self) -> Verdict {
+        match self.waits {
+            true => Verdict::Check,
+            false => proof::rows_verdict(&self.finding),
         }
     }
     /// The engine's word on one column. A written SELECT was proven somewhere else: where it does not do
@@ -351,6 +374,7 @@ impl<S: Store> Desk<S> {
             "status" => self.status(who, now)?,
             "proof" => self.proof(&q.report)?,
             "column" => self.column(&q.report, &q.heading)?,
+            "settle" => self.settle(who, now, a)?,
             "decide" => self.decide(engine, who, now, a, true)?,
             "try_rule" => self.decide(engine, who, now, a, false)?,
             "mistakes" => self.mistakes()?,
@@ -449,10 +473,11 @@ impl<S: Store> Desk<S> {
         who: &Actor,
         now: Now,
         db: &Database,
-        mut findings: Vec<Finding>,
+        findings: Vec<impl Into<Found>>,
         from: Come,
         mut progress: impl FnMut(&str),
     ) -> Answer<()> {
+        let mut findings: Vec<Found> = findings.into_iter().map(Into::into).collect();
         let company = self.company()?;
         let mut ops = vec![];
         let before = self.report_ids()?;
@@ -460,32 +485,45 @@ impl<S: Store> Desk<S> {
             Come::Search => vec![],
             Come::Definitions => before.clone(),
         };
-        let mut dropped = 0;
+        let (mut dropped, mut answers_dropped) = (0, 0);
         if from == Come::Search {
-            for f in findings.iter_mut().filter(|f| before.contains(&f.region)) {
-                let old = self.report(&f.region)?.finding;
-                if old.sql.is_some() {
-                    *f = old;
+            for f in findings.iter_mut() {
+                if !before.contains(&f.finding.region) {
+                    continue;
+                }
+                let old = self.report(&f.finding.region)?;
+                if old.finding.sql.is_some() {
+                    *f = Found {
+                        finding: old.finding,
+                        doubts: old.doubts,
+                        waits: old.waits,
+                    };
                 }
             }
         }
-        let new = findings.iter().map(|f| f.region.as_str());
+        let new = findings.iter().map(|f| f.finding.region.as_str());
         let known = before.iter().map(String::as_str);
         let mut regions: Vec<&str> = new.collect();
         let n = regions.len();
         if from == Come::Definitions {
-            regions.extend(known.filter(|k| !findings.iter().any(|f| &f.region == k)));
+            regions.extend(known.filter(|k| !findings.iter().any(|f| &f.finding.region == k)));
         }
         let mut titles = titles(&regions);
         titles.truncate(n);
         for (f, title) in findings.into_iter().zip(titles.clone()) {
             progress(&title);
+            let Found {
+                finding: f,
+                doubts,
+                waits,
+            } = f;
             let region = engine.region(&f.region).map_err(Refusal::Broken)?;
             if region.fields.iter().all(|x| x.derived) || region.rows.is_empty() {
                 continue;
             }
             let (region, f) = distinct(&region, f);
-            let r = build(engine, &region, f, title, db, &company);
+            let mut r = build(engine, &region, f, title, db, &company, doubts);
+            r.waits = waits;
             if from == Come::Definitions {
                 // What people said about the old rule says nothing about this one.
                 let mut said = self.decisions(&r.id)?;
@@ -494,7 +532,15 @@ impl<S: Store> Desk<S> {
                     .contains(&r.id)
                     .then(|| self.report(&r.id))
                     .transpose()?;
-                if old.is_none_or(|o| o.finding.sql != r.finding.sql) {
+                let same = old.is_some_and(|o| o.finding.sql == r.finding.sql);
+                let answers = self.settled(&r.id)?;
+                let (answers, gone) = doubt::kept(answers, &r.doubts, same);
+                for s in &gone {
+                    doubt::taken_back(s, &mut said);
+                }
+                ops.push(Op::Doc(format!("doubts/{}", r.id), json!(answers)));
+                answers_dropped += gone.len();
+                if !same {
                     said.retain(|h, d| !h.is_empty() && d.action == Action::Correct && !d.reads());
                 }
                 if said.len() < n {
@@ -518,7 +564,8 @@ impl<S: Store> Desk<S> {
             Come::Search => ("setup", json!({ "reports": n })),
             Come::Definitions => (
                 "definitions",
-                json!({"reports": titles, "decisions_dropped": dropped}),
+                json!({"reports": titles, "decisions_dropped": dropped,
+                    "answers_dropped": answers_dropped}),
             ),
         };
         ops.push(log(who, now, kind, None, None, detail));
@@ -539,8 +586,9 @@ impl<S: Store> Desk<S> {
             }
             reports.push(json!({
                 "id": r.id, "title": r.title, "workbook": r.workbook, "from": r.from, "to": r.to,
-                "rows": r.rows, "columns": n, "mistakes": r.finding.mistakes.len(),
-                "rows_ready": e.rows_from_db(),
+                "rows": r.rows, "columns": n, "mistakes": self.told(&r, &e)?.0.len(),
+                "rows_ready": e.rows_from_db(), "rows_wait": self.rows_wait(&r)?,
+                "questions": self.questions(&r, &e)?,
             }));
         }
         Ok(json!({
@@ -569,7 +617,7 @@ impl<S: Store> Desk<S> {
             "id": r.id, "title": r.title, "workbook": r.workbook, "layout": layout_words(&r.layout),
             "from": r.from, "to": r.to, "rows": r.rows,
             "rowset": {
-                "verdict": proof::rows_verdict(&r.finding), "explain": rows_said, "exact": exact,
+                "verdict": r.rows_verdict(), "explain": rows_said, "exact": exact,
                 "doubt": proof::doubt(&r.finding),
                 "score": r.finding.score, "used": e.basis.is_some(), "by_people": e.by_people(),
                 "sql": r.finding.sql.as_ref().map(|w| &w.text),
@@ -578,6 +626,7 @@ impl<S: Store> Desk<S> {
                 "decision": decisions.get("").map(|d| d.json()),
             },
             "columns": columns, "trouble": r.trouble,
+            "rows_wait": self.rows_wait(&r)?, "questions": self.questions(&r, &e)?,
         }))
     }
     fn column_json(
@@ -652,10 +701,12 @@ impl<S: Store> Desk<S> {
     }
 
     fn mistakes(&self) -> Answer<Json> {
-        let mut out = vec![];
+        let (mut out, mut held) = (vec![], 0);
         for id in self.report_ids()? {
             let r = self.report(&id)?;
-            for m in &r.finding.mistakes {
+            let (told, kept) = self.told(&r, &self.effective(&r)?)?;
+            held += kept;
+            for m in told {
                 out.push(json!({
                     "report": r.id, "title": r.title, "workbook": r.workbook, "at": m.at,
                     "heading": m.heading, "in_book": wire::to_json(&m.in_book),
@@ -668,7 +719,7 @@ impl<S: Store> Desk<S> {
             let sure = |j: &Json| j["confidence"].as_f64().unwrap_or(0.0);
             sure(b).total_cmp(&sure(a))
         });
-        Ok(json!({ "mistakes": out }))
+        Ok(json!({ "mistakes": out, "held": held }))
     }
     /// The list as a file for Excel. A cell that starts like a formula is written as text.
     fn mistakes_file(&self) -> Answer<Filled> {
@@ -687,7 +738,7 @@ impl<S: Store> Desk<S> {
         );
         for id in self.report_ids()? {
             let r = self.report(&id)?;
-            for m in &r.finding.mistakes {
+            for m in self.told(&r, &self.effective(&r)?)?.0 {
                 let line = [
                     safe(&r.workbook),
                     safe(&m.at),
@@ -889,6 +940,7 @@ fn build(
     title: String,
     db: &Database,
     company: &Company,
+    doubts: Vec<Doubt>,
 ) -> Report {
     let days = proof::record_days(region, Some(&finding));
     let known: Vec<_> = days.iter().flatten().copied().collect();
@@ -911,6 +963,9 @@ fn build(
         from: known.iter().min().copied(),
         to: known.iter().max().copied(),
         rows: region.rows.len(),
+        doubts,
+        waits: false,
+        doubted: vec![],
         finding,
     };
     let Some(basis) = r.basis() else {
@@ -951,6 +1006,7 @@ fn build(
                     ..Shown::default()
                 }
             };
+            r.doubted = doubt::doubted(&r, region, &days, &exprs, &aligned.only_in_db, &made);
             r.only_in_book = aligned
                 .only_in_book
                 .iter()

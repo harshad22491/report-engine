@@ -1,6 +1,6 @@
 // Set up: the database, the Excel files, and the search for the rules, in plain words.
 import type { Http } from './api.ts';
-import { app, day, link, moment, reload } from './app.ts';
+import { app, day, isAdmin, link, moment, reload } from './app.ts';
 import { ask, busy, button, fill, h, icon, note } from './dom.ts';
 import { plural, sizeText } from './format.ts';
 import type { BookFile, Progress, ReportLine } from './types.ts';
@@ -64,6 +64,13 @@ async function watch(draw: (p: Progress) => void) {
     watching = false;
   }
 }
+/** What only the company can answer, before anybody trusts the report. */
+function openQuestions(r: ReportLine) {
+  const all = [r.rows_wait, ...r.questions.filter((q) => q.state === 'open' || q.state === 'later').map((q) => q.say)].filter((x): x is string => !!x);
+  if (!all.length) return null;
+  return h('div', { class: 'warn-box open-questions' }, h('b', null, plural(all.length, 'open question')), h('ul', { class: 'plain-list' }, all.map((t) => h('li', null, t))),
+    h('a', { href: link('proof', r.id) }, isAdmin() ? 'Answer' : 'See the proof'));
+}
 function results(reports: ReportLine[]) {
   if (!reports.length) return null;
   return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Reports found')),
@@ -72,7 +79,7 @@ function results(reports: ReportLine[]) {
       const db = (c.db ?? 0) + (c.db_typed ?? 0);
       return h('li', null, h('a', { href: link('proof', r.id) }, r.title), h('div', { class: 'faint' },
         [`${plural(r.rows, 'row')}${r.from ? `, ${day(r.from)} to ${day(r.to)}` : ''}`, db ? `${plural(db, 'column')} from the database` : '',
-          c.waiting ? `${c.waiting} to check` : '', c.typed ? `${c.typed} typed` : '', r.mistakes ? plural(r.mistakes, 'likely mistake') : ''].filter(Boolean).join(' · ')));
+          c.waiting ? `${c.waiting} to check` : '', c.typed ? `${c.typed} typed` : '', r.mistakes ? plural(r.mistakes, 'likely mistake') : ''].filter(Boolean).join(' · ')), openQuestions(r));
     })));
 }
 

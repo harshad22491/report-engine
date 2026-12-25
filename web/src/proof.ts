@@ -2,7 +2,7 @@
 import { app, day, go, isAdmin, link, moment, reload, reportFrom, show } from './app.ts';
 import { ask, busy, button, fill, h, icon, note } from './dom.ts';
 import { plural, share } from './format.ts';
-import type { Checked, ColumnDetail, Decision, Proof, ProofColumn, Shown, Verdict } from './types.ts';
+import type { Checked, ColumnDetail, Decision, Proof, ProofColumn, Question, Shown, Verdict } from './types.ts';
 
 const verdicts: Record<Verdict, [string, string, string]> = {
   proved: ['good', 'check', 'Proved'],
@@ -51,7 +51,7 @@ export async function proofScreen(root: HTMLElement, path: string[]) {
   if (!line) return fill(root, nothing());
   const p = await app.back.call<Proof>('proof', { report: line.id });
   const open = path[1] !== undefined ? p.columns.find((c) => c.heading === path[1]) : undefined;
-  const list = h('div', { class: 'main-col' }, picker(line.id), head(p), rowsCard(p), columnsCard(p, open?.heading));
+  const list = h('div', { class: 'main-col' }, picker(line.id), head(p), questionsCard(p), rowsCard(p), columnsCard(p, open?.heading));
   const side = h('aside', { class: 'side', hidden: !open, 'aria-label': 'Column' });
   fill(root, h('div', { class: open ? 'split open' : 'split' }, list, side));
   if (open) await detail(side, p, open.heading);
@@ -82,6 +82,47 @@ function head(p: Proof) {
     h('p', { class: 'faint' }, [p.workbook, p.layout, `${plural(p.rows, 'row')}`, p.from ? `${day(p.from)} to ${day(p.to)}` : ''].filter(Boolean).join(' · ')),
     h('ul', { class: 'counts' }, parts.filter((x) => x[0]).map(([k, t, tone]) => h('li', { class: tone }, h('b', null, k), ' ', t))));
 }
+/** What the old workbook and the database do not agree on. Only the company knows which one is right. */
+function questionsCard(p: Proof) {
+  const all = p.questions.filter((q) => q.state !== 'moot');
+  if (!all.length) return null;
+  const n = all.filter((q) => q.state === 'open').length, later = all.filter((q) => q.state === 'later').length;
+  return h('section', { class: 'card', id: 'questions' }, h('div', { class: 'card-head' }, h('h2', null, 'Which one is right?'), n ? chip('warn', 'ask', plural(n, 'open question')) : later ? chip('warn', 'ask', `${later} to ask later`) : chip('person', 'check', 'Answered')),
+    h('p', { class: 'faint' }, 'Here the old workbook and the database go different ways. Ask the person who fills the workbook.'),
+    h('ul', { class: 'questions' }, all.map((q) => question(p, q))));
+}
+function question(p: Proof, q: Question) {
+  const chips: Record<string, HTMLElement> = {
+    open: chip('warn', 'ask', 'Open'), later: chip('warn', 'ask', 'Ask later'),
+    database: chip('person', 'check', 'The database is right'), book: chip('hand', 'pen', 'The workbook is right: a person types these'),
+  };
+  const meaning = q.heading
+    ? { open: `Until this is answered these rows are marked in the daily work, and nobody makes a workbook without a clear yes.`,
+      later: `The rows stay marked. The workbook can be made, and says each time that this is open.`,
+      database: `${q.heading} comes from the database on these rows too.`,
+      book: `A person types ${q.heading} on these rows; on the others it comes from the database.` }
+    : { open: `Until this is answered nobody makes a workbook without a clear yes.`,
+      later: `The workbook can be made, and says each time that this is open.`,
+      database: 'The rows are taken as the database has them.',
+      book: 'The rows of the database for these are not used; people add them by hand.' };
+  const answer = (says: Question['state'] | null, title: string, text: string, ok: string, need = true) => async () => {
+    const v = await ask({ title, text: [h('p', null, q.say), h('p', null, text)], ok,
+      fields: [{ name: 'note', label: need ? 'Who said so, or why' : 'Note (optional)', required: need, hint: 'It stays in the history, with your name.' }],
+      act: async (v) => { await app.back.call('settle', { report: p.id, doubt: q.id, says, note: v.note }); } });
+    if (v) { await reload(); app.redraw(); }
+  };
+  const col = p.columns.find((c) => c.heading === q.heading);
+  const others = col && col.used === 'waiting' ? ` The other rows get ${q.heading} from the database too${col.score?.held_cells ? `: on the dates kept aside it was right on ${col.score.held_matched} of ${col.score.held_cells} cells` : ''}.` : '';
+  const kept = ' Dates whose workbook is already made keep their figures.';
+  return h('li', null, h('p', { class: 'lead' }, q.say), h('p', { class: 'row tight' }, chips[q.state]!, h('span', { class: 'faint' }, meaning[q.state as 'open'])),
+    q.answer ? h('p', { class: 'faint small' }, `Answered by ${q.answer.by}, ${moment(q.answer.at)}${q.answer.note ? `: ${q.answer.note}` : ''}`) : null,
+    q.text ? h('details', null, h('summary', null, 'In the words of the check'), h('p', { class: 'faint' }, q.text)) : null,
+    !isAdmin() ? (q.answer ? null : h('p', { class: 'faint' }, 'An administrator can answer this.')) : h('div', { class: 'row' },
+      q.state === 'database' ? null : button('The database is right', answer('database', 'The database is right?', (q.heading ? `${q.heading} is then filled from the database on these rows.${others}` : 'The rows are then taken as the database has them.') + kept, 'Yes, the database')),
+      q.state === 'book' ? null : button('The workbook is right', answer('book', 'The workbook is right?', (q.heading ? `A person then types ${q.heading} on these rows.${others}` : 'The rows of the database for these are then not used, and people add them by hand.') + kept, 'Yes, a person types these')),
+      q.state === 'later' ? null : button('Ask later', answer('later', 'Ask later?', 'Workbooks can be made in the meantime. Each one, and the history, says that this is still open.', 'Ask later', false)),
+      q.answer ? button('Take the answer back', () => busy(null, async () => { await app.back.call('settle', { report: p.id, doubt: q.id, says: null }); await reload(); app.redraw(); }), { class: 'quiet' }) : null));
+}
 function rowsCard(p: Proof) {
   const r = p.rowset;
   const s = r.score;
@@ -90,6 +131,7 @@ function rowsCard(p: Proof) {
   };
   const state = r.decision && !(r.by_people && r.decision.action === 'accept')
     ? r.decision.action === 'reject' ? chip('hand', 'pen', 'People choose the rows') : chip('person', 'check', r.decision.action === 'accept' ? 'Accepted' : 'Corrected')
+    : r.verdict === 'proved' && p.questions.some((q) => !q.heading && (q.state === 'open' || q.state === 'later')) ? chip('warn', 'ask', 'Proved, but a question is open')
     : chips[r.verdict] ?? chips.check!;
   const body = h('section', { class: 'card rows-card' }, h('div', { class: 'card-head' }, h('h2', null, 'Which rows are in this report'), state),
     h('p', null, r.explain ?? 'The engine found no rule for this. People decide which rows are there and add them by hand.'));
@@ -102,12 +144,16 @@ function rowsCard(p: Proof) {
   if (r.decision?.action === 'correct' && r.decision.cells != null)
     body.append(h('p', { class: 'fact' }, `As corrected: ${r.decision.matched} of ${r.decision.cells} rows found.`));
   if (r.doubt && !r.decision) body.append(h('p', { class: 'warn-box' }, r.doubt));
-  if (!r.used && r.explain && !r.decision)
+  if (p.rows_wait) body.append(h('p', { class: 'warn-box' }, p.rows_wait));
+  else if (!r.used && r.explain && !r.decision)
     body.append(h('p', { class: 'warn-box' }, 'Until somebody accepts this rule, no row and no column is filled from the database.'));
   if (r.only_in_book.length || r.only_in_db.length) {
-    body.append(h('details', null, h('summary', null, 'Rows that do not fit'),
-      r.only_in_book.length ? [h('h3', null, 'In the workbook, not from the rule'), h('ul', { class: 'plain-list' }, r.only_in_book.slice(0, 12).map((x) => h('li', null, h('code', null, x.at), ' ', x.day ? day(x.day) + ' · ' : '', x.row)))] : null,
-      r.only_in_db.length ? [h('h3', null, 'From the rule, not in the workbook'), h('ul', { class: 'plain-list' }, r.only_in_db.slice(0, 12).map((x) => h('li', null, x)))] : null));
+    const list = (title: string, items: HTMLElement[], all: number) => items.length ? [h('h3', null, title), h('ul', { class: 'plain-list' }, items),
+      all > items.length ? h('p', { class: 'faint small' }, `The newest ${items.length} of ${all.toLocaleString('en')} are shown.`) : null] : null;
+    const most = p.rows_wait ? 50 : 12;
+    body.append(h('details', { open: !!p.rows_wait }, h('summary', null, 'Rows that do not fit'), h('div', { class: r.only_in_book.length && r.only_in_db.length ? 'two' : '' },
+      h('div', null, list('In the workbook, not in the database', r.only_in_book.slice(0, most).map((x) => h('li', null, h('code', null, x.at), ' ', x.day ? day(x.day) + ' · ' : '', x.row)), s.rows - s.rows_found)),
+      h('div', null, list('In the database, not in the workbook', r.only_in_db.slice(0, most).map((x) => h('li', null, x)), s.rows_extra)))));
   }
   if (p.trouble) body.append(h('p', { class: 'warn-box' }, `The rules could not be set beside the old file: ${p.trouble}`));
   if (r.decision) body.append(who(r.decision));
@@ -119,9 +165,17 @@ function rowsCard(p: Proof) {
         app.redraw();
       });
     };
+    const yesToRows = async () => {
+      const v = await ask({ title: 'Are these the right rows?', ok: 'Yes, use them', danger: true,
+        text: [h('p', null, `${s.rows_found.toLocaleString('en')} of ${s.rows.toLocaleString('en')} rows of the workbook are in the database, and ${s.rows_extra.toLocaleString('en')} more would come that are not in the workbook. The check did not accept this by itself.`), h('p', null, 'After your yes the daily work takes the rows and the proved columns from the database.')],
+        fields: [{ name: 'note', label: 'Why they are right', required: true, hint: 'It stays in the history, with your name.' }],
+        act: async (v) => { await app.back.call('decide', { report: p.id, heading: '', action: 'accept', note: v.note }); } });
+      if (v) { await reload(); app.redraw(); }
+    };
+    if (p.rows_wait) body.append(h('p', { class: 'faint' }, 'Look at these rows with the person who fills the workbook. If you are not sure, leave it as it is: people go on adding the rows by hand.'));
     body.append(h('div', { class: 'row' },
       r.decision ? button('Take the decision back', act('undo')) : [
-        r.verdict === 'check' ? button('Accept', act('accept'), { class: 'main' }) : null,
+        r.verdict !== 'check' ? null : p.rows_wait ? button('These are the right rows', yesToRows, { class: 'main' }) : button('Accept', act('accept'), { class: 'main' }),
         button(r.sql && r.verdict === 'typed' ? 'Do not use the SELECT' : 'Reject: people choose the rows', act('reject'))],
       r.sql ? null : button('Correct the condition', () => correctRows(p))));
   }
@@ -149,16 +203,25 @@ function columnsCard(p: Proof, open?: string) {
     return h('tr', { class: c.heading === open ? 'on' : '', onclick: (e: Event) => { if (!(e.target as Element).closest('a')) location.hash = target; } },
       h('th', { scope: 'row' }, h('a', { href: target, 'aria-expanded': String(c.heading === open) }, c.heading || `Column ${c.letter}`),
         c.derived ? h('span', { class: 'faint small' }, ' from the layout') : null),
-      h('td', { class: 'explain' }, explain(c)),
+      h('td', { class: 'explain' }, explain(c, p)),
       h('td', { class: 'tested' }, tested(c)),
-      h('td', { class: 'state' }, badge(c.verdict, c.decision)));
+      h('td', { class: 'state' }, waits(c, p) ? chip('warn', 'ask', waits(c, p)!) : badge(c.verdict, c.decision)));
   });
   return h('section', { class: 'card flush' }, h('table', { class: 'proof-table' },
     h('thead', null, h('tr', null, h('th', null, 'Column'), h('th', { class: 'explain' }, 'Where it comes from'), h('th', null, 'Right on dates kept aside'), h('th', null, 'So'))),
     h('tbody', null, rows)),
     h('p', { class: 'foot faint small' }, 'The latest dates are kept aside: the rule is found without them and then tested on them.'));
 }
-function explain(c: ProofColumn) {
+const asked = (c: ProofColumn, p: Proof) => p.questions.some((q) => q.heading === c.heading && (q.state === 'open' || q.state === 'later'));
+/** Nothing says "Proved" while nobody has said yes to what it stands on. */
+function waits(c: ProofColumn, p: Proof) {
+  if (c.used !== 'waiting' || c.decision) return null;
+  return asked(c, p) ? 'Waits for an answer' : p.rows_wait ? 'Waits for the rows' : null;
+}
+function explain(c: ProofColumn, p: Proof) {
+  if (c.used === 'waiting' && !c.decision && asked(c, p)) return 'There is a rule for it, but for some rows the workbook and the database say different things. See the question above. Until it is answered, people type this.';
+  const said = p.questions.filter((q) => q.heading === c.heading && (q.state === 'book' || q.state === 'database')).map((q) => q.state);
+  if (said.length && (c.used === 'db' || c.used === 'db_typed')) return said.includes('book') ? 'From the database, except on the rows of the question above, which a person types.' : 'From the database, on the rows of the question above too.';
   const d = c.decision;
   if (d?.source === 'typed') return 'A person types this.';
   if (d?.action === 'correct') return d.source === 'rule' || d.source === 'rule_then_typed' ? 'By the rule a person wrote.' : 'Set by a person.';
@@ -189,8 +252,8 @@ async function detail(side: HTMLElement, p: Proof, heading: string) {
     h('div', { class: 'side-head' }, h('div', null, h('p', { class: 'faint small' }, `Column ${c.letter || '–'} · ${p.title}`), h('h2', { tabindex: '-1' }, heading)),
       button(icon('close'), close, { class: 'quiet', 'aria-label': 'Close' })),
     h('div', { class: 'side-body' },
-      h('p', null, badge(c.verdict, c.decision)),
-      h('p', { class: 'lead' }, explain(c)),
+      h('p', null, waits(c, p) ? chip('warn', 'ask', waits(c, p)!) : badge(c.verdict, c.decision)),
+      h('p', { class: 'lead' }, explain(c, p)),
       c.why ? h('p', { class: 'faint' }, c.why) : null,
       c.decision ? who(c.decision) : null,
       c.mistakes ? h('p', null, h('a', { href: link('mistakes', p.id) }, plural(c.mistakes, 'cell looks', 'cells look') + ' wrong in the old file')) : null,

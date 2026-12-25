@@ -1,5 +1,6 @@
 //! Where the rows of a report come from: a rule the finder made, or one SELECT somebody wrote and
 //! `prove` checked against the old workbooks. Both are asked through `rows`, and only here.
+use super::doubt::Found;
 use super::proof::Habit;
 use super::{Engine, Made, When};
 use chrono::{Datelike, Days, Months, NaiveDate};
@@ -344,12 +345,13 @@ pub fn explain(sql: &WrittenSql) -> String {
 /// The definitions as they fit the lists that are read here now. A heading may have a newer name; a list that is
 /// gone or a rule without its column means that they were proven with other files or another version.
 pub fn to_lists(
-    found: Vec<Finding>,
+    found: Vec<Found>,
     lists: &BTreeMap<String, Arc<Region>>,
-) -> Result<Vec<Finding>, String> {
+) -> Result<Vec<Found>, String> {
     let again = "Were they proven with other files, or with another version of the engine? Then run `engine prove` again and load its new file.";
     let mut out = vec![];
-    for mut f in found {
+    for mut all in found {
+        let f = &mut all.finding;
         let Some(list) = lists.get(&f.region) else {
             // Nothing was found for it, so nothing is lost.
             if f.sql.is_none() && f.rowset.is_none() {
@@ -369,6 +371,11 @@ pub fn to_lists(
                 Some(y) if !taken.contains(&y.heading.as_str()) => {
                     taken.push(&y.heading);
                     if y.heading != x.heading {
+                        for d in &mut all.doubts {
+                            let own = d.heading.iter_mut().chain([&mut d.by]);
+                            own.filter(|h| **h == x.heading)
+                                .for_each(|h| h.clone_from(&y.heading));
+                        }
                         if let Some(s) = &mut f.sql {
                             let columns = s.columns.iter_mut().map(|c| &mut c.0);
                             for h in columns.chain(&mut s.key).filter(|h| **h == x.heading) {
@@ -393,7 +400,7 @@ pub fn to_lists(
                 _ => {}
             }
         }
-        out.push(f);
+        out.push(all);
     }
     if out.is_empty() {
         return Err(format!(

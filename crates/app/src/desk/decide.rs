@@ -34,6 +34,34 @@ pub enum Action {
     Undo,
 }
 impl Decision {
+    pub fn new(action: Action, who: &Actor, now: Now, note: &str) -> Self {
+        Decision {
+            action,
+            source: None,
+            lookups: vec![],
+            rows: None,
+            checked: None,
+            by: who.name.clone(),
+            at: now.at,
+            note: note.trim().chars().take(500).collect(),
+        }
+    }
+    /// Use the rule that was found for this column.
+    pub fn accept(&mut self, r: &Report, heading: &str) -> Answer<()> {
+        let ff = r.finding.fields.iter().find(|x| x.heading == heading);
+        let ff = ff.ok_or_else(|| Refusal::wrong("There is no rule to accept."))?;
+        self.source = Some(match &ff.source {
+            Source::Unsure { best: Some(e), .. } => Source::Rule(e.clone()),
+            s => s.clone(),
+        });
+        if let (Some(e), Some(rows)) = (
+            self.source.as_ref().and_then(expr_of),
+            r.finding.rowset.as_ref(),
+        ) {
+            self.lookups = needed(e, &rows.joins);
+        }
+        Ok(())
+    }
     /// Does it take values from the database?
     pub fn reads(&self) -> bool {
         self.rows.is_some() || self.source.as_ref().and_then(expr_of).is_some()
@@ -257,7 +285,7 @@ impl<S: Store> Desk<S> {
     /// only when it is proved.
     pub fn effective(&self, r: &Report) -> Answer<Effective> {
         let decisions = self.decisions(&r.id)?;
-        let ready = match proof::rows_verdict(&r.finding) {
+        let ready = match r.rows_verdict() {
             Verdict::Proved => true,
             // Nothing to prove about rows that people choose.
             Verdict::Typed => r.finding.sql.is_some() && r.trouble.is_none(),
@@ -320,36 +348,18 @@ impl<S: Store> Desk<S> {
         let r = self.report(&q.report)?;
         let mut all = self.decisions(&q.report)?;
         let before = all.get(&q.heading).map(Decision::json);
-        let mut d = Decision {
-            action: q.action,
-            source: None,
-            lookups: vec![],
-            rows: None,
-            checked: None,
-            by: who.name.clone(),
-            at: now.at,
-            note: q.note.trim().chars().take(500).collect(),
-        };
+        let mut d = Decision::new(q.action, who, now, &q.note);
         let mut said = String::new();
         if q.heading.is_empty() {
+            // Nobody has proven these rows: the yes has a name and a reason.
+            if r.waits && q.action == Action::Accept && d.note.is_empty() {
+                return Err(Refusal::wrong("Say why these are the right rows."));
+            }
             self.decide_rows(engine, &r, &q, &mut d)?;
         } else {
             let i = r.field(&q.heading)?;
-            let ff = r.finding.fields.iter().find(|x| x.heading == q.heading);
             match q.action {
-                Action::Accept => {
-                    let ff = ff.ok_or_else(|| Refusal::wrong("There is no rule to accept."))?;
-                    d.source = Some(match &ff.source {
-                        Source::Unsure { best: Some(e), .. } => Source::Rule(e.clone()),
-                        s => s.clone(),
-                    });
-                    if let (Some(e), Some(rows)) = (
-                        d.source.as_ref().and_then(expr_of),
-                        r.finding.rowset.as_ref(),
-                    ) {
-                        d.lookups = needed(e, &rows.joins);
-                    }
-                }
+                Action::Accept => d.accept(&r, &q.heading)?,
                 Action::Reject | Action::Undo => {}
                 Action::Correct => {
                     said = self.correction(engine, &r, i, &q, &mut d)?;

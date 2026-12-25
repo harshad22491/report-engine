@@ -9,6 +9,14 @@ export interface Company { name: string; dates: DateStyle; late_days: number; da
 export interface ReportLine {
   id: string; title: string; workbook: string; from: string | null; to: string | null;
   rows: number; columns: Partial<Record<Use, number>>; mistakes: number; rows_ready: boolean;
+  /** Why nothing comes from the database, when the rows wait for a yes. */
+  rows_wait: string | null; questions: Question[];
+}
+/** Where the old workbook and the database do not agree for a few codes. */
+export interface Question {
+  id: string; heading: string | null; by: string; from: string | null; say: string; text: string;
+  state: 'open' | 'later' | 'database' | 'book' | 'moot';
+  answer: { says: 'database' | 'book' | 'later'; by: string; at: string; note: string } | null;
 }
 export interface Status {
   company: Company; user: { name: string; admin: boolean }; today: string; reports: ReportLine[];
@@ -38,7 +46,7 @@ export interface Proof {
     verdict: Verdict; explain: string | null; score: Score; used: boolean; by_people: boolean; sql: string | null; exact: string | null; doubt: string | null; filter: string | null;
     only_in_book: Shown[]; only_in_db: string[]; decision: Decision | null;
   };
-  columns: ProofColumn[]; trouble: string | null;
+  columns: ProofColumn[]; trouble: string | null; rows_wait: string | null; questions: Question[];
 }
 export interface Mistake {
   report: string; title: string; workbook: string; at: string; heading: string; in_book: Json; expected: Json;
@@ -50,13 +58,14 @@ export interface DayColumn {
 }
 export interface DayCell { v: Json; open?: boolean; by?: string; at?: string; db?: Json }
 export interface DayRow {
-  key: string; by_hand: boolean; gone: boolean; left_out: { by: string; at: string } | null; cells: DayCell[];
+  key: string; by_hand: boolean; gone: boolean; aside: boolean; left_out: { by: string; at: string } | null; cells: DayCell[];
 }
 export interface Day {
   report: string; title: string; day: string; door: 'open' | 'late' | 'closed' | 'book' | 'future'; until: string;
   may_type: boolean; may_correct: boolean; needs_reason: boolean; columns: DayColumn[]; rows: DayRow[];
   missing: number; rows_from_db: boolean; generated: { by: string; at: string; times: number } | null;
   workbook: string; rows_rule: boolean; copy?: { at: string; whole: boolean; files?: boolean; trouble?: string | null } | null; touched?: string | null; looked_up_by: string[] | null; saved?: number;
+  asked: { say: string; heading: string | null; state: 'open' | 'later' | 'book'; rows: string[] }[];
 }
 export interface HistoryEvent {
   id: number; at: string; by: string; kind: string; report?: string; day?: string; detail: Record<string, any>;

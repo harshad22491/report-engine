@@ -189,6 +189,12 @@ details summary { cursor: pointer; font-weight: 550; }
 details[open] > summary { margin-bottom: .5rem; }
 .rows-card p { max-width: 80ch; }
 
+.questions { list-style: none; padding: 0; display: grid; gap: 1.1rem; }
+.questions li { display: grid; gap: .5rem; }
+.questions li + li { border-top: 1px solid var(--line); padding-top: 1.1rem; }
+.open-questions { display: grid; gap: .3rem; justify-items: start; }
+.found .open-questions { margin-top: .4rem; }
+
 /* mistakes */
 .mistakes .was { background: var(--doubt-soft); padding: .05rem .35rem; border-radius: 4px; }
 .mistakes .why { max-width: 46ch; }
@@ -220,6 +226,14 @@ button.saved:hover { background: var(--raised); border-color: var(--line); }
 .saved .icon { color: var(--faint); }
 .grid tr.out td:not(.tools) { text-decoration: line-through; color: var(--faint); }
 .grid tr.gone td { color: var(--faint); background: var(--raised); }
+.sign { display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: .35rem; border-radius: 50%; color: var(--warn); background: var(--warn-soft); cursor: help; vertical-align: middle; }
+.grid td.typing:has(> .sign) { position: relative; }
+.grid td.typing > .sign { position: absolute; right: .7rem; top: 50%; transform: translateY(-50%); margin: 0; z-index: 1; }
+.grid td.typing.num > .sign { right: auto; left: .7rem; }
+.grid td.typing.num > .sign ~ .cell { padding-left: 2rem; }
+.grid td.typing > .sign ~ .cell { padding-right: 2rem; }
+.grid td.typing.num > .sign ~ .cell { padding-right: .5rem; }
+.tip { position: fixed; z-index: 70; max-width: min(320px, calc(100vw - 16px)); padding: .5rem .7rem; font-size: .88rem; color: var(--ground); background: var(--ink); border-radius: 6px; pointer-events: none; }
 .savebar { position: sticky; bottom: 1rem; z-index: 10; display: flex; align-items: center; gap: .7rem; padding: .6rem .8rem .6rem 1.1rem; background: var(--panel); border: 1px solid var(--hand); border-radius: var(--r); box-shadow: 0 8px 24px #0003; }
 .savebar-text { flex: 1; font-weight: 550; }
 .events { list-style: none; padding: 0; display: grid; }
@@ -284,6 +298,7 @@ button.clock { min-height: 28px; padding: .1rem .6rem; font-size: .84rem; white-
   .stack td.tools::before { content: none; }
   .stack td.typing, .mistakes .why, .stack td.tools { grid-column: 1 / -1; }
   .grid td.typing { padding: 0; }
+  .grid td.typing > .sign { top: auto; bottom: 11px; transform: none; }
   .stack td.typing::before { color: var(--hand); font-weight: 600; }
   .grid td:empty { display: none; }
   .grid .num .cell, .grid .cell { width: 100%; text-align: left; min-height: 42px; }

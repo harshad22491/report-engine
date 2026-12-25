@@ -102,7 +102,12 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
     case 'rowLeftOut': return `Left out a row${where ? `: ${where}` : ''}`;
     case 'rowPutBack': return `Put a row back${where ? `: ${where}` : ''}`;
     case 'generate':
-      return `Generated the workbook, ${plural(d.rows ?? 0, 'row')}` + (d.missing ? `, with ${plural(d.missing, 'value')} still blank` : '');
+      return `Generated the workbook, ${plural(d.rows ?? 0, 'row')}` + (d.missing ? `, with ${plural(d.missing, 'value')} still blank` : '')
+        + (d.questions ?? []).map((q: any) => `. ${q.state === 'later' ? 'Still open' : q.state === 'book' ? 'Rows people add by hand, none added' : 'Made with a yes although this is open'}: ${q.question}${q.rows?.length ? ` Rows: ${q.rows.join(' | ')}` : ''}`).join('');
+    case 'question': {
+      const did: Record<string, string> = { database: 'the database is right', book: 'the workbook is right, a person types these', later: 'ask later' };
+      return `${d.question} ${d.after ? `Answer: ${did[d.after]}` : 'The answer was taken back'}${d.before && d.after ? `, in place of: ${did[d.before]}` : ''}`;
+    }
     case 'generateStopped': {
       const at = (d.at ?? []).map((a: any) => [a.sheet, a.cell].filter(Boolean).join(' ')).filter(Boolean);
       return `Stopped a workbook that was not right when read back, ${plural(d.faults ?? 0, 'fault')}` + (at.length ? `, first at ${at[0]}` : '');
@@ -113,7 +118,7 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
       const did: Record<string, string> = { accept: 'rule accepted', reject: 'rule rejected', correct: 'corrected', undo: 'decision taken back' };
       return `${what}: ${did[d.action] ?? d.action}`;
     }
-    case 'definitions': return `Proven definitions loaded for ${(d.reports ?? []).join(', ')}${d.decisions_dropped ? `; ${plural(d.decisions_dropped, 'decision')} about the rules before ${d.decisions_dropped === 1 ? 'is' : 'are'} no longer used` : ''}`;
+    case 'definitions': return `Proven definitions loaded for ${(d.reports ?? []).join(', ')}${d.decisions_dropped ? `; ${plural(d.decisions_dropped, 'decision')} about the rules before ${d.decisions_dropped === 1 ? 'is' : 'are'} no longer used` : ''}${d.answers_dropped ? `; ${plural(d.answers_dropped, 'answer')} to earlier questions no longer needed` : ''}`;
     case 'setup': return `Rules searched, ${plural(d.reports ?? 0, 'report')} found`;
     case 'settings': return 'Settings changed';
     case 'person': return `${d.who ?? ''}: ${d.did ?? ''}`;

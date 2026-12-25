@@ -1,7 +1,7 @@
 // Daily work: one report, one date. The database fills its columns, people type theirs.
 import { app, day, go, isAdmin, link, moment, reportFrom, show, style } from './app.ts';
 import { Refused } from './api.ts';
-import { ask, busy, button, fill, h, icon, note, save } from './dom.ts';
+import { ask, busy, button, fill, h, icon, note, save, sign } from './dom.ts';
 import { addDays, dateFrom, dateText, isNumber, plural, weekday } from './format.ts';
 import { history } from './history.ts';
 import { nothing, picker } from './proof.ts';
@@ -45,7 +45,7 @@ class DayView {
       onchange: () => { const iso = dateFrom(box.value, style()); if (iso) location.hash = to(iso); else { note(`“${box.value}” is not a date. Write it like ${dateText('2026-07-31', style())}.`, 'bad'); box.value = day(d.day); } },
       onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter') box.blur(); } });
     const native = h('input', { type: 'date', class: 'ghost', tabindex: '-1', 'aria-hidden': 'true', value: d.day, max: today, onchange: () => { if (native.value) location.hash = to(native.value); } });
-    const counting = d.door === 'book' ? 0 : d.rows.filter((r) => !r.left_out && !r.gone).length;
+    const counting = d.door === 'book' ? 0 : d.rows.filter((r) => !r.left_out && !r.gone && !r.aside).length;
     fill(this.root,
       h('header', { class: 'page-head' }, h('h1', null, 'Daily work')),
       h('div', { class: 'row bar' }, picker(d.report, (id) => link('daily', id, d.day)) ?? h('b', { class: 'only' }, d.title),
@@ -56,7 +56,7 @@ class DayView {
         d.day !== today ? h('a', { class: 'btn', href: to(today) }, 'Today') : null,
         h('span', { class: 'grow' }),
         counting ? button([icon('file', 16), 'Generate workbook'], (e) => this.generate(e.currentTarget as HTMLButtonElement), { class: 'main' }) : null),
-      this.state(d.rows.filter((r) => !r.left_out && !r.gone).length),
+      this.state(d.rows.filter((r) => !r.left_out && !r.gone && !r.aside).length),
       d.rows.length ? this.table() : this.none(),
       this.bar,
       h('div', { class: 'row' }, d.may_type ? button([icon('plus', 16), 'Add a row by hand'], (e) => this.addRow(e.currentTarget as HTMLButtonElement)) : null,
@@ -82,8 +82,27 @@ class DayView {
     ].filter(Boolean).join(' · ');
     return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null, this.copied(),
       d.touched ? h('p', { class: 'warn-box' }, `Vouchers of this date were entered, altered or deleted after its figures were taken (seen ${moment(d.touched)}). The workbook keeps the figures as they were.`, isAdmin() ? ' “Take the figures from the database again” below brings the new ones.' : ' An administrator can take the new ones.') : null,
+      this.asked(),
       d.looked_up_by ? h('p', { class: 'faint' }, `People choose the rows of this report. Add a row, type ${d.looked_up_by.join(' and ')} and save: the database then fills in the other columns it knows.`)
         : !d.rows_from_db ? h('p', { class: 'warn-box' }, d.rows_rule ? 'The rule for the rows of this report is not in use, so nothing comes from the database. ' : 'The engine found no rule for which rows belong in this report, so people add them and type the values. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
+  }
+  /** Questions nobody has answered yet, and rows people add themselves. */
+  asked() {
+    const { d } = this;
+    if (!d.asked.length) return null;
+    const open = d.asked.filter((q) => q.state !== 'book');
+    const own = d.asked.filter((q) => q.state === 'book' && !q.heading && q.rows.length);
+    return [
+      open.length ? h('div', { class: 'warn-box open-questions' }, h('b', null, plural(open.length, 'open question')),
+        h('ul', { class: 'plain-list' }, open.map((q) => h('li', null, q.say, ' ', q.rows.length ? `${plural(q.rows.length, 'row is', 'rows are')} marked below.` : 'No such row comes from the database on this date; look whether one is missing.'))),
+        h('a', { href: link('proof', d.report) }, isAdmin() ? 'Answer' : 'See the proof')) : null,
+      own.map((q) => h('p', { class: 'warn-box' }, `${q.say} People add these rows by hand: ${plural(q.rows.length, 'row')} of the database ${q.rows.length === 1 ? 'is' : 'are'} not used, and none was added yet.`)),
+    ];
+  }
+  /** A quiet sign on a row or a cell that a question is about. */
+  mark(r: DayRow, c: DayColumn, first: boolean) {
+    const about = this.d.asked.filter((q) => q.state !== 'book' && q.rows.includes(r.key) && (q.heading === null ? first : q.heading === c.heading));
+    return about.length ? sign(about.map((q) => q.say).join(' ')) : null;
   }
   /** Rows of a database server can come from a copy of it; then people see how old it is. */
   copied() {
@@ -119,10 +138,11 @@ class DayView {
     const { d } = this;
     const name = cols.map(([c, i]) => (c.kind === 'Text' && !c.derived ? show(r.cells[i]!.v) : '')).find(Boolean) || keyWords(r) || `row ${n + 1}`;
     const tools = r.gone ? h('span', { class: 'faint small' }, 'No longer in the database')
+      : r.aside ? h('span', { class: 'faint small' }, 'People add these by hand')
       : r.left_out ? (d.may_type ? button('Put back', (e) => this.leaveOut(r, name, true, e.currentTarget as HTMLButtonElement), { class: 'quiet small' }) : 'left out')
       : d.may_type ? button(icon('close', 14), (e) => this.leaveOut(r, name, false, e.currentTarget as HTMLButtonElement), { class: 'quiet', title: r.by_hand ? 'Remove this row' : 'Leave this row out', 'aria-label': `${r.by_hand ? 'Remove' : 'Leave out'} ${name}` }) : null;
-    return h('tr', { class: [r.left_out ? 'out' : '', r.gone ? 'gone' : '', r.by_hand ? 'hand-row' : ''].join(' ') },
-      cols.map(([c, i]) => h('td', { 'data-label': c.heading, class: [isNumber(c.kind) ? 'num' : '', r.cells[i]!.open ? 'typing' : ''].join(' ') }, this.cell(r, c, r.cells[i]!, name))),
+    return h('tr', { class: [r.left_out || r.aside ? 'out' : '', r.gone ? 'gone' : '', r.by_hand ? 'hand-row' : ''].join(' ') },
+      cols.map(([c, i], k) => h('td', { 'data-label': c.heading, class: [isNumber(c.kind) ? 'num' : '', r.cells[i]!.open ? 'typing' : ''].join(' ') }, this.mark(r, c, k === 0), this.cell(r, c, r.cells[i]!, name))),
       h('td', { class: 'tools' }, tools));
   }
   cell(r: DayRow, c: DayColumn, v: DayCell, name: string) {
@@ -136,7 +156,7 @@ class DayView {
         'aria-label': `${c.heading}, ${name}`, autocomplete: 'off', inputmode: isNumber(c.kind) ? 'decimal' : 'text',
         list: c.usual.length && !isNumber(c.kind) ? `list-${this.d.columns.indexOf(c)}` : null,
         placeholder: c.kind === 'Date' ? style() : '',
-        title: c.use === 'db_typed' && text ? 'From the database. You can change it.' : null,
+        title: v.db !== undefined ? `A person types this one, as in the old workbook. The database says ${show(v.db, look) || 'nothing'}.` : c.use === 'db_typed' && text ? 'From the database. You can change it.' : null,
         oninput: () => {
           if (box.value.trim() === text) this.drafts.delete(id); else this.drafts.set(id, box.value);
           box.classList.toggle('changed', this.drafts.has(id));
@@ -267,14 +287,26 @@ class DayView {
   async generate(b: HTMLButtonElement) {
     if (!(await this.safe())) return;
     const { d } = this;
-    const run = async (anyway: boolean) => {
-      const f = await app.back.file('generate', { report: d.report, day: d.day, anyway });
+    const yes = { anyway: false, looked: false };
+    const run = async () => {
+      const f = await app.back.file('generate', { report: d.report, day: d.day, ...yes });
       save(f.blob, f.name);
       this.d = await app.back.call<Day>('day', { report: d.report, day: d.day });
       this.draw();
       note(`${f.name} is ready in your downloads.`, 'good');
       // These need a person, so they stay until somebody has read them.
       if (f.notes.length) await ask({ title: 'Look at this in the workbook', text: h('ul', null, f.notes.map((n) => h('li', null, n))), ok: 'I have read it', only: true });
+    };
+    const blanks = async (e: Refused) => {
+      yes.anyway = true;
+      return ask({ title: 'Make the workbook with blanks?', text: `${e.message} ${d.door === 'closed' ? "They can still be added, with a reason, and the workbook made again." : `You can fill them until ${day(d.until)} and make it again.`}`, ok: 'Make it anyway' });
+    };
+    const questions = async (e: Refused) => {
+      yes.looked = true;
+      return ask({ title: 'Have you looked at this?', ok: 'I have looked, make it',
+        text: [h('p', null, e.message), h('ul', { class: 'plain-list' }, e.questions.map((q) => h('li', null, q.say, ' ', q.do,
+          q.rows.length ? h('div', { class: 'faint small' }, q.rows.slice(0, 12).join(' | ') + (q.rows.length > 12 ? ` and ${q.rows.length - 12} more` : '')) : null))),
+          h('p', { class: 'faint' }, isAdmin() ? 'Your yes is for this workbook and stays in the history. To answer the question for good, open Proof.' : 'Your yes is for this workbook and stays in the history. An administrator can answer the question for good.')] });
     };
     // A new draw replaces the button, so the wait is shown on the one that was pressed.
     await busy(b, async () => {
@@ -283,12 +315,13 @@ class DayView {
         if (!(e instanceof Refused) || !e.faults.length) throw e;
         await ask({ title: 'No workbook was made', text: h('div', null, h('p', null, e.message.replace(/^No workbook was made\. /, '')), h('ul', null, e.faults.map((f) => h('li', null, f))), h('p', null, 'Give this list to whoever looks after the app. It is a fault in the app, not in what you typed.')), ok: 'I have read it', only: true });
       };
-      try {
-        await run(false);
-      } catch (e) {
-        if (!(e instanceof Refused) || !e.missing) return stopped(e);
-        const yes = await ask({ title: 'Make the workbook with blanks?', text: `${e.message} ${d.door === 'closed' ? "They can still be added, with a reason, and the workbook made again." : `You can fill them until ${day(d.until)} and make it again.`}`, ok: 'Make it anyway' });
-        if (yes) await run(true).catch(stopped);
+      for (;;) {
+        try {
+          return await run();
+        } catch (e) {
+          if (!(e instanceof Refused) || !(e.missing || e.questions.length)) return stopped(e);
+          if (!(e.missing ? await blanks(e) : await questions(e))) return;
+        }
       }
     });
   }
