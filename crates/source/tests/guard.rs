@@ -405,3 +405,32 @@ fn honest_queries_pass() {
         );
     }
 }
+
+/// `call` is a good name for a part of a WITH; as a statement it stays refused.
+#[test]
+fn parts_named_like_a_statement() {
+    for d in ALL {
+        yes(
+            d,
+            "WITH call AS (SELECT a, b FROM t) SELECT call.a FROM call JOIN u ON u.a = call.a",
+        );
+        yes(
+            d,
+            "WITH x AS (SELECT a FROM t), start (a) AS (SELECT a FROM x) SELECT s.a FROM start s",
+        );
+    }
+    for q in [
+        "SELECT a FROM call",
+        "WITH x AS (SELECT a FROM t) SELECT call.a FROM x call",
+        "WITH call AS (SELECT a FROM t) SELECT a FROM call call p()",
+        "WITH call AS (SELECT a FROM t) SELECT a FROM call; CALL p()",
+        "WITH call AS (SELECT a FROM t) SELECT call(a) FROM call",
+        "WITH exec AS (SELECT a FROM t) SELECT a FROM exec",
+        "WITH delete AS (SELECT a FROM t) SELECT a FROM delete",
+        "WITH do AS (DELETE FROM t) SELECT a FROM do",
+        "WITH call AS (SELECT a FROM t) SELECT a INTO x FROM call",
+        "WITH call AS (SELECT a FROM t) SELECT a FROM call FOR UPDATE",
+    ] {
+        no(&ALL, q);
+    }
+}

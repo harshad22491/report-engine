@@ -59,6 +59,12 @@ impl Tok<'_> {
 const LONGEST: usize = 400_000;
 const DEEPEST: usize = 60;
 
+/// Of `NEVER`: words people give to the parts of a WITH, that begin no statement in SQL Server, the one
+/// database that takes two statements without a `;` between them. The name of a part may be one of them.
+const NAMES: &[&str] = &[
+    "CALL", "DO", "START", "SHOW", "COPY", "LOCK", "REFRESH", "CLUSTER", "NOTIFY", "LISTEN",
+];
+
 /// Words that begin another statement, write, lock, or reach outside. Refused wherever they stand bare.
 #[rustfmt::skip]
 const NEVER: &[&str] = &[
@@ -183,6 +189,7 @@ pub(crate) fn check_as(
     // where a query may start, and names that carry a column list
     let mut starts = vec![false; t.len()];
     let mut listed = vec![false; t.len()];
+    let mut parts = vec![];
     for i in 0..t.len() {
         if i > 0 && !t[i - 1].is("(") {
             continue;
@@ -190,7 +197,8 @@ pub(crate) fn check_as(
         if t[i].is("SELECT") {
             starts[i] = true;
         } else if t[i].is("WITH") {
-            with_list(t, i, &partner, &mut starts, &mut listed).map_err(Error::Refused)?;
+            with_list(t, i, &partner, &mut starts, &mut listed, &mut parts)
+                .map_err(Error::Refused)?;
         }
     }
 
@@ -219,7 +227,13 @@ pub(crate) fn check_as(
         if x.k == K::Word {
             let up = x.s.to_ascii_uppercase();
             let mysql_call = dialect == Dialect::MySql && calls && (up == "IF" || up == "TRUNCATE");
-            if NEVER.contains(&up.as_str()) && !mysql_call {
+            // the name of a part of the WITH, where it is given, read from, or in front of a column
+            let part = NAMES.contains(&up.as_str())
+                && parts.iter().any(|p: &usize| t[*p].is(&up))
+                && (parts.contains(&i)
+                    || prev.is_some_and(|p| p.any(&["FROM", "JOIN"]))
+                    || next.is_some_and(|n| n.is(".")) && !prev.is_some_and(|p| p.is(".")));
+            if NEVER.contains(&up.as_str()) && !mysql_call && !part {
                 return no(format!("the word {up} (put it in quotes if it is a name)"));
             }
             if [
@@ -365,6 +379,7 @@ fn with_list(
     partner: &[usize],
     starts: &mut [bool],
     listed: &mut [bool],
+    parts: &mut Vec<usize>,
 ) -> std::result::Result<(), String> {
     let mut i = at + 1;
     if t.get(i).is_some_and(|x| x.is("RECURSIVE")) {
@@ -375,6 +390,7 @@ fn with_list(
         if !t.get(i).is_some_and(|x| x.name()) {
             return Err(bad());
         }
+        parts.push(i);
         if t.get(i + 1).is_some_and(|x| x.is("(")) {
             if !plain_list(&t[i + 2..partner[i + 1]]) {
                 return Err(bad());
