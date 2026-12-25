@@ -113,6 +113,7 @@ export function eventText(e: HistoryEvent, style: DateStyle): string {
     case 'setup': return `Rules searched, ${plural(d.reports ?? 0, 'report')} found`;
     case 'settings': return 'Settings changed';
     case 'person': return `${d.who ?? ''}: ${d.did ?? ''}`;
+    case 'quiet': return d.after ? `Hours to leave the server alone set to ${d.after.from} to ${d.after.to}` : 'Hours to leave the server alone taken away';
     case 'database': return `Database set to ${d.to ?? ''}`;
     case 'books': return `Excel files: ${d.did ?? 'changed'}`;
     default: return e.kind;

@@ -56,7 +56,7 @@ export interface Day {
   report: string; title: string; day: string; door: 'open' | 'late' | 'closed' | 'book' | 'future'; until: string;
   may_type: boolean; may_correct: boolean; needs_reason: boolean; columns: DayColumn[]; rows: DayRow[];
   missing: number; rows_from_db: boolean; generated: { by: string; at: string; times: number } | null;
-  workbook: string; rows_rule: boolean; looked_up_by: string[] | null; saved?: number;
+  workbook: string; rows_rule: boolean; copy?: { at: string; whole: boolean } | null; looked_up_by: string[] | null; saved?: number;
 }
 export interface HistoryEvent {
   id: number; at: string; by: string; kind: string; report?: string; day?: string; detail: Record<string, any>;

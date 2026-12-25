@@ -71,6 +71,9 @@ main.waiting { opacity: .55; }
 .card.flush { padding: 0; gap: 0; overflow: clip; }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.row.hours { align-items: flex-end; }
+.row.hours .field { width: 6.5rem; margin: 0; }
+.quiet-hours { margin-top: .9rem; }
 .row.end { justify-content: flex-end; }
 .row.tight { gap: .35rem; }
 .bar { align-items: flex-end; }

@@ -80,9 +80,25 @@ class DayView {
       d.door === 'book' ? 'from the database, to compare' : d.missing ? `${plural(d.missing, 'value')} still to type` : rows ? 'nothing left to type' : '',
       d.generated ? `workbook made ${moment(d.generated.at)} by ${d.generated.by}` : '',
     ].filter(Boolean).join(' · ');
-    return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null,
+    return h('div', { class: 'state-line' }, h('p', null, parts), more ? h('p', { class: 'faint' }, more) : null, this.copied(),
       d.looked_up_by ? h('p', { class: 'faint' }, `People choose the rows of this report. Add a row, type ${d.looked_up_by.join(' and ')} and save: the database then fills in the other columns it knows.`)
         : !d.rows_from_db ? h('p', { class: 'warn-box' }, d.rows_rule ? 'The rule for the rows of this report is not in use, so nothing comes from the database. ' : 'The engine found no rule for which rows belong in this report, so people add them and type the values. ', h('a', { href: link('proof', d.report) }, 'See the proof')) : null);
+  }
+  /** Rows of a database server can come from a copy of it; then people see how old it is. */
+  copied() {
+    const { copy } = this.d;
+    if (!copy) return null;
+    const over = this.d.day < app.status!.today;
+    const said = copy.whole ? `The database was read ${moment(copy.at)}.`
+      : over ? `The database was read ${moment(copy.at)}, before this date was over. Rows can be missing, so no workbook is made from it.`
+        : `The database was read ${moment(copy.at)}. What came in later is not here yet.`;
+    return h('div', { class: copy.whole || !over ? 'row faint' : 'row warn-box' }, h('span', null, said),
+      button('Read it again', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
+        if (!(await this.safe())) return;
+        this.d = await app.back.call<Day>('renew', { report: this.d.report, day: this.d.day });
+        this.draw();
+        note('The figures are up to date.', 'good');
+      }), { class: 'quiet' }));
   }
   none() {
     const { d } = this;

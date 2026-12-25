@@ -129,6 +129,10 @@ pub struct Habit {
     /// Codes of digits, all this long, that can begin with zeros: `0042`.
     #[serde(default)]
     pub code: Option<usize>,
+    /// How often a row stands above one with a higher value on the same date; 0 when the list is not kept in
+    /// this order.
+    #[serde(default)]
+    pub rising: usize,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Checked {
@@ -204,9 +208,30 @@ pub fn habits(region: &Region) -> Vec<Habit> {
                 usual: usual.into_iter().take(40).map(|w| w.0.into()).collect(),
                 samples,
                 code,
+                rising: rising(region, c, &days),
             }
         })
         .collect()
+}
+fn rising(region: &Region, c: usize, days: &[Option<NaiveDate>]) -> usize {
+    let cell = |i: usize| {
+        let v = &region.rows[i].cells.get(c)?.value;
+        (!v.is_blank()).then_some(v)
+    };
+    let (mut up, mut down) = (0, 0);
+    for i in 1..region.rows.len() {
+        if let (true, Some(a), Some(b)) = (days[i] == days[i - 1], cell(i - 1), cell(i)) {
+            match find::cell::cmp(a, b) {
+                std::cmp::Ordering::Less => up += 1,
+                std::cmp::Ordering::Greater => down += 1,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+    }
+    match up >= 20 && up >= 19 * down {
+        true => up,
+        false => 0,
+    }
 }
 fn code_width(words: &HashMap<&str, usize>, filled: usize) -> Option<usize> {
     let mut widths: HashMap<usize, (usize, bool)> = HashMap::new();

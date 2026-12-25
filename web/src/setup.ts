@@ -1,6 +1,6 @@
 // Set up: the database, the Excel files, and the search for the rules, in plain words.
 import type { Http } from './api.ts';
-import { app, day, link, reload } from './app.ts';
+import { app, day, link, moment, reload } from './app.ts';
 import { ask, busy, button, fill, h, icon, note } from './dom.ts';
 import { plural, sizeText } from './format.ts';
 import type { BookFile, Progress, ReportLine } from './types.ts';
@@ -140,7 +140,8 @@ function dropZone(id: string, accept: string, take: (f: Iterable<File>) => void)
 
 // ------------------------------------------------------------ the local app
 interface Source { kind: string; place: string; server: string; port: string; database: string; user: string; has_password: boolean; trust: boolean; windows: boolean; about: string | null; warning: string | null; ready: boolean }
-interface SetupInfo { source: Source; books: BookFile[] }
+interface Copied { at: string; tables: string[]; rows: number; seconds: number }
+interface SetupInfo { source: Source; books: BookFile[]; quiet: { from: string; to: string } | null; copy: Copied | null }
 const kinds: [string, string][] = [['mssql', 'SQL Server'], ['mysql', 'MySQL or MariaDB'], ['postgres', 'PostgreSQL'], ['sqlite', 'SQLite file'], ['folder', 'Folder of CSV or Excel exports']];
 async function appStart(root: HTMLElement, http: Http) {
   if (!app.status!.user.admin) return fill(root, h('div', { class: 'empty' }, h('h2', null, 'Set up'), h('p', null, 'Only an administrator can change the set-up.')));
@@ -164,9 +165,19 @@ async function appStart(root: HTMLElement, http: Http) {
   const windows = tick('windows', 'Sign in as the Windows user', 'No name or password here: the database knows the person who runs this app.', s.windows);
   const trust = tick('trust', 'Accept the server’s own certificate', 'Tick only when connecting fails because of the certificate, and the server is in your own network.', s.trust);
   const net = h('div', { class: 'fields' }, server.field, port.field, database.field, windows.field, user.field, password.field, trust.field);
+  const hour = (id: string, label: string, t?: string) => input(id, label, (t ?? '').slice(0, 5), { placeholder: 'hh:mm', size: 6, class: 'short' });
+  const from = hour('quiet-from', 'From', info.quiet?.from), until = hour('quiet-to', 'Until', info.quiet?.to);
+  const quiet = h('details', { class: 'quiet-hours', open: !!info.quiet }, h('summary', null, 'Hours to leave the server alone'),
+    h('p', { class: 'faint' }, 'In these hours no table is copied from the server and no search starts. Leave both empty for none.'),
+    h('div', { class: 'row hours' }, from.field, until.field, button('Save hours', (e) => busy(e.currentTarget as HTMLButtonElement, async () => {
+      info.quiet = (await http.post<SetupInfo>('setup/quiet', { from: from.box.value, to: until.box.value })).quiet;
+      note(info.quiet ? 'The hours are saved.' : 'No hours are set now.', 'good');
+    }))),
+    info.copy ? h('p', { class: 'faint' }, `Last copy: ${moment(info.copy.at)}, ${plural(info.copy.tables.length, 'table')}, ${plural(info.copy.rows, 'row')}, ${Math.max(1, Math.round(info.copy.seconds))} s.`) : null);
   const isNet = () => ['mssql', 'mysql', 'postgres'].includes(kind.value);
   const sync = () => {
     net.hidden = !isNet();
+    quiet.hidden = !isNet();
     place.field.hidden = isNet();
     windows.field.hidden = kind.value !== 'mssql';
     user.field.hidden = password.field.hidden = kind.value === 'mssql' && windows.box.checked;
@@ -213,7 +224,7 @@ async function appStart(root: HTMLElement, http: Http) {
   fill(root, h('header', { class: 'page-head' }, h('h1', null, 'Set up'), h('p', { class: 'faint' }, 'Everything stays on this computer. The database is only read, never changed.')),
     results(app.status!.reports),
     h('div', { class: 'two' },
-      h('section', { class: 'card' }, h('h2', null, '1. The database'), h('div', { class: 'field' }, h('label', { for: 'db-kind' }, 'Kind'), kind), net, place.field, h('div', { class: 'row' }, connect), said),
+      h('section', { class: 'card' }, h('h2', null, '1. The database'), h('div', { class: 'field' }, h('label', { for: 'db-kind' }, 'Kind'), kind), net, place.field, h('div', { class: 'row' }, connect), said, quiet),
       h('section', { class: 'card' }, h('h2', null, '2. The Excel files'), h('p', { class: 'faint' }, 'The files staff fill in by hand, with some months of old entries. The app keeps a copy; your own files are never touched.'), h('div', { class: 'drop-wrap' }, dropZone('books', '.xlsx,.xlsm,.xls,.xlsb', take)), books)),
     h('section', { class: 'card' }, h('h2', null, '3. The rules'),
       h('div', { class: 'two bare' },

@@ -251,7 +251,10 @@ impl<S: Store> Desk<S> {
         }
         let mut when = self.company()?.when(vec![day]);
         when.known = r.old_days.last().copied().or(r.to);
-        let made = written::rows(engine, basis, &exprs, &when).map_err(Refusal::Broken)?;
+        let mut made = written::rows(engine, basis, &exprs, &when).map_err(Refusal::Broken)?;
+        if let Some(sql) = basis.written() {
+            written::in_order(&mut made, sql, &r.habits, &at, r.key.len());
+        }
         let by_people = basis.by_people();
         let mut seen: HashMap<String, usize> = HashMap::new();
         Ok(made
@@ -817,7 +820,7 @@ impl<S: Store> Desk<S> {
             .filter(|c| !c.after(day) && (c.day < day || day < now.today))
         {
             return Err(Refusal::Conflict(format!(
-                "The copy of the database was made on {}, before this date was over, so rows can be missing. Renew the copy first.",
+                "The copy of the database was made on {}, before this date was over, so rows can be missing. Press “Read it again” first.",
                 wire::say(&Value::Date(c.day), self.company()?.dates)
             )));
         }
@@ -958,7 +961,14 @@ fn known_lines(s: &mut Sheet, region: &Region, measures: &[String]) {
         .filter(|f| !measures.contains(&r.fields[*f].heading))
         .collect();
     let mut known: HashMap<(String, usize), Value> = HashMap::new();
-    for x in &region.rows {
+    // Of the newest sheet: a line that is not on it any more has lost its number.
+    let day = |x: &&Record| r.day_field.and_then(|d| x.cells[d].value.as_date());
+    let sheet = |x: &Record| {
+        let at = x.cells.iter().find(|c| !c.at.is_empty())?;
+        Some(at.at.rsplit_once('!')?.0.to_string())
+    };
+    let newest = region.rows.iter().max_by_key(day).and_then(sheet);
+    for x in region.rows.iter().filter(|x| sheet(x) == newest) {
         let v = |f: &usize| written::fit(x.cells[*f].value.clone(), &r.habits[*f]);
         let Some(k) = written::row_key(&key.iter().map(v).collect::<Vec<_>>()) else {
             continue;

@@ -168,6 +168,43 @@ pub fn fit(v: Value, habit: &Habit) -> Value {
         _ => v,
     }
 }
+/// Has the SELECT an order of its own? One inside brackets orders something else.
+fn ordered(sql: &str) -> bool {
+    let (mut depth, mut quote, mut plain) = (0, None, String::new());
+    for c in sql.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, _) if depth == 0 => plain.push(c.to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    words.windows(2).any(|w| w == ["order", "by"])
+}
+/// A SELECT without an order gives its rows as the database happens to find them. Then they follow the column by
+/// which staff kept the old list, and what tells rows apart after it. `at`: the cell of each field.
+pub fn in_order(
+    made: &mut [Made],
+    sql: &WrittenSql,
+    habits: &[Habit],
+    at: &[Option<usize>],
+    keys: usize,
+) {
+    if ordered(&sql.text) {
+        return;
+    }
+    let by = (0..habits.len()).filter(|f| at[*f].is_some() && habits[*f].rising > 0);
+    let by = by.max_by_key(|f| habits[*f].rising).and_then(|f| at[f]);
+    let order: Vec<usize> = by.into_iter().chain(0..keys).collect();
+    made.sort_by(|a, b| {
+        let one = |i: &usize| find::cell::cmp(&a.cells[*i], &b.cells[*i]);
+        (order.iter().map(one)).fold(std::cmp::Ordering::Equal, |x, y| x.then(y))
+    });
+}
 /// What tells a row apart, written so that `12`, `12.0` and `"12"` are the same. None while a part is blank.
 pub fn row_key(cells: &[Value]) -> Option<String> {
     let cells: Vec<Value> = cells.iter().map(clean).collect();
@@ -273,6 +310,31 @@ mod tests {
     }
     fn texts(all: &[&str]) -> Habit {
         column(&all.iter().map(Value::text).collect::<Vec<_>>())
+    }
+    #[test]
+    fn rows_without_an_order_stand_as_in_the_old_list() {
+        let old: Vec<Value> = (0..30).map(Value::Int).collect();
+        let habits = [column(&[Value::Int(5)]), column(&old)];
+        let row = |a: i64, b: i64| Made {
+            day: None,
+            cells: vec![Value::Int(a), Value::Int(a), Value::Int(b)],
+        };
+        let sql = |text: &str| WrittenSql {
+            text: text.into(),
+            ..WrittenSql::default()
+        };
+        let sorted = |text: &str| {
+            let mut m = vec![row(1, 30), row(2, 9), row(3, 100)];
+            in_order(&mut m, &sql(text), &habits, &[Some(1), Some(2)], 1);
+            m.iter()
+                .map(|m| m.cells[2].as_f64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted("SELECT (SELECT x FROM t ORDER BY 1)"),
+            [9.0, 30.0, 100.0]
+        );
+        assert_eq!(sorted("SELECT a FROM t\nORDER  BY a"), [30.0, 9.0, 100.0]);
     }
     #[test]
     fn codes_keep_their_zeros() {
