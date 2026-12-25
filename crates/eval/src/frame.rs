@@ -1,14 +1,14 @@
 //! Column-wise evaluation: a frame is a set of rows (one row id per table in reach), an expression
 //! becomes a whole column at once, a condition becomes bits.
-use crate::index::{sort_rows, Index};
+use crate::index::sort_rows;
+use crate::pairs::Ask;
 use crate::semantics::*;
-use crate::typed::{Node, TExpr, TJoin, TOver, TPred};
+use crate::typed::{Node, TExpr, TJoin, TPred};
 use crate::Ctx;
 use chrono::Datelike;
 use model::{AggFunc, Column, Func, Op, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 pub const NO_ROW: u32 = u32::MAX;
 
@@ -135,17 +135,24 @@ impl<'a> Vector<'a> {
     }
     /// Blanks first, then by the meaning of the type.
     pub fn cmp_at(&self, i: usize, j: usize) -> Ordering {
-        match (self.blank_at(i), self.blank_at(j)) {
+        self.cmp_with(i, self, j)
+    }
+    /// As `cmp_at`, with a value of another column of the same type.
+    pub fn cmp_with(&self, i: usize, o: &Vector, j: usize) -> Ordering {
+        match (self.blank_at(i), o.blank_at(j)) {
             (true, true) => return Ordering::Equal,
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
         }
-        match self {
-            Vector::Num(v) => num_key(v[i]).partial_cmp(&num_key(v[j])).unwrap(),
-            Vector::Text(v) => fold(v[i].as_deref().unwrap()).cmp(&fold(v[j].as_deref().unwrap())),
-            Vector::Day(v) => v[i].cmp(&v[j]),
-            Vector::Time(v) => v[i].cmp(&v[j]),
+        match (self, o) {
+            (Vector::Num(a), Vector::Num(b)) => num_key(a[i]).partial_cmp(&num_key(b[j])).unwrap(),
+            (Vector::Text(a), Vector::Text(b)) => {
+                fold(a[i].as_deref().unwrap()).cmp(&fold(b[j].as_deref().unwrap()))
+            }
+            (Vector::Day(a), Vector::Day(b)) => a[i].cmp(&b[j]),
+            (Vector::Time(a), Vector::Time(b)) => a[i].cmp(&b[j]),
+            _ => unreachable!("sides of one type"),
         }
     }
     pub fn gather(&self, at: &[u32]) -> Vector<'a> {
@@ -175,7 +182,7 @@ impl<'a> Vector<'a> {
     pub fn values(&self, ty: Ty) -> Vec<Value> {
         (0..self.len()).map(|i| self.value_at(i, ty)).collect()
     }
-    fn blanks(ty: Ty, n: usize) -> Self {
+    pub(crate) fn blanks(ty: Ty, n: usize) -> Self {
         match ty {
             Ty::Bool | Ty::Int | Ty::Num => Vector::Num(vec![f64::NAN; n]),
             Ty::Text | Ty::Null => Vector::Text(vec![None; n]),
@@ -214,7 +221,7 @@ impl<'a> Vector<'a> {
             v => v,
         }
     }
-    fn copy(&mut self, to: usize, from: &Vector<'a>, at: usize) {
+    pub(crate) fn copy(&mut self, to: usize, from: &Vector<'a>, at: usize) {
         match (self, from) {
             (Vector::Num(a), Vector::Num(b)) => a[to] = b[at],
             (Vector::Text(a), Vector::Text(b)) => a[to] = b[at].clone(),
@@ -314,7 +321,7 @@ fn hash_text(s: &str) -> u128 {
     }
     (a as u128) << 64 | b as u128
 }
-fn join_keys(a: u128, b: u128) -> u128 {
+pub(crate) fn join_keys(a: u128, b: u128) -> u128 {
     let (ah, al, bh, bl) = ((a >> 64) as u64, a as u64, (b >> 64) as u64, b as u64);
     (mix(mix(ah, bh), al) as u128) << 64 | mix(mix(al.rotate_left(17), bl), bh) as u128
 }
@@ -371,7 +378,10 @@ impl<'f, 'a> Frame<'f, 'a> {
             Node::ReportDate => Vector::Day(self.dates.map_or(vec![NO_DAY; n], |d| d.to_vec())),
             Node::Outer(x) => {
                 let (p, at) = self.parent.as_ref().expect("a frame around the fold");
-                p.expr(x).gather(at)
+                match (&x.node, &p.groups) {
+                    (Node::Key(i), Some(g)) => g.keys[*i].gather(at),
+                    _ => p.expr(x).gather(at),
+                }
             }
             Node::Key(i) => self.groups.as_ref().expect("a group").keys[*i].clone(),
             Node::Cast(x) => cast_vector(self.expr(x), e.ty),
@@ -403,22 +413,13 @@ impl<'f, 'a> Frame<'f, 'a> {
                 filter,
                 over,
             } => {
-                let child = self.expand(over);
-                let keep = child.pred(filter);
-                let of_v = child.expr(of);
-                let mut at: Vec<u32> = keep.ones().map(|i| i as u32).collect();
-                let ordered = matches!(f, AggFunc::First | AggFunc::Last | AggFunc::JoinText)
-                    && !over.order_by.is_empty();
-                if ordered {
-                    let keys: Vec<(Vector, bool)> = over
-                        .order_by
-                        .iter()
-                        .map(|(e, d)| (child.expr(e), *d))
-                        .collect();
-                    at.sort_by(|&a, &b| cmp_keys(&keys, a, b));
-                }
-                let parents = &child.parent.as_ref().unwrap().1;
-                fold_rows(*f, &of_v, &at, |i| parents[i as usize], n, e.ty, ordered).trimmed()
+                let ask = Ask {
+                    f: *f,
+                    of: Some(of),
+                    ty: e.ty,
+                    pick: &[],
+                };
+                self.ask(&ask, filter, over).trimmed()
             }
             Node::Case { when, otherwise } => {
                 let mut out = self.expr(otherwise);
@@ -525,56 +526,18 @@ impl<'f, 'a> Frame<'f, 'a> {
                 }
             }
             TPred::Exists { over, filter } => {
-                let child = self.expand(over);
-                let parents = &child.parent.as_ref().unwrap().1;
-                let mut b = Bits::all(n, false);
-                for i in child.pred(filter).ones() {
-                    b.set(parents[i] as usize);
-                }
-                b
+                let ask = Ask {
+                    f: AggFunc::Count,
+                    of: None,
+                    ty: Ty::Int,
+                    pick: &[],
+                };
+                let Vector::Num(rows) = self.ask(&ask, filter, over) else {
+                    unreachable!("a count")
+                };
+                Bits::from_fn(n, |i| rows[i] > 0.0)
             }
         }
-    }
-    /// The rows of the other table that belong to each row here, with their own lookups made.
-    fn expand<'s>(&'s self, o: &TOver) -> Frame<'s, 'a> {
-        let (parents, rows) = self.pairs(o.table, &o.on);
-        let mut child = Frame {
-            ctx: self.ctx,
-            n: rows.len(),
-            slots: vec![(o.table, Cow::Owned(rows))],
-            dates: None,
-            parent: Some((self, parents)),
-            groups: None,
-        };
-        for j in &o.joins {
-            child.add_join(j);
-        }
-        child
-    }
-    fn pairs(&self, table: usize, on: &[(usize, Ty, TExpr)]) -> (Vec<u32>, Vec<u32>) {
-        let (mut parents, mut rows) = (vec![], vec![]);
-        if on.is_empty() {
-            let m = self.ctx.rows_of(table) as u32;
-            for p in 0..self.n as u32 {
-                parents.extend(std::iter::repeat_n(p, m as usize));
-                rows.extend(0..m);
-            }
-            return (parents, rows);
-        }
-        let index = self.index(table, on);
-        let keys: Vec<Vector> = on.iter().map(|(_, _, e)| self.expr(e)).collect();
-        for (p, k) in row_keys(&keys, self.n).into_iter().enumerate() {
-            if let Some(k) = k {
-                let hit = index.get(k);
-                parents.extend(std::iter::repeat_n(p as u32, hit.len()));
-                rows.extend_from_slice(hit);
-            }
-        }
-        (parents, rows)
-    }
-    fn index(&self, table: usize, on: &[(usize, Ty, TExpr)]) -> Arc<Index> {
-        let cols: Vec<(usize, Ty)> = on.iter().map(|(c, m, _)| (*c, *m)).collect();
-        self.ctx.index_of(table, &cols)
     }
     /// Find the one row of a joined table for every row; drop rows without one when it is required.
     pub fn add_join(&mut self, j: &TJoin) {
@@ -591,44 +554,7 @@ impl<'f, 'a> Frame<'f, 'a> {
                 })
                 .collect()
         } else {
-            let (at, rows) = self.pairs(j.table, &j.on);
-            let mut found = vec![NO_ROW; self.n];
-            let mut slots: Vec<(usize, Cow<[u32]>)> = self
-                .slots
-                .iter()
-                .map(|(t, r)| {
-                    (
-                        *t,
-                        Cow::Owned(at.iter().map(|&i| r[i as usize]).collect::<Vec<u32>>()),
-                    )
-                })
-                .collect();
-            slots.push((j.table, Cow::Borrowed(&rows)));
-            let dates: Option<Vec<i32>> = self
-                .dates
-                .map(|d| at.iter().map(|&i| d[i as usize]).collect());
-            let pairs = Frame {
-                ctx: self.ctx,
-                n: rows.len(),
-                slots,
-                dates: dates.as_deref(),
-                parent: self
-                    .parent
-                    .as_ref()
-                    .map(|(p, up)| (*p, at.iter().map(|&i| up[i as usize]).collect())),
-                groups: None,
-            };
-            let keep = pairs.pred(&j.filter);
-            let table = &self.ctx.db.tables[j.table];
-            for i in keep.ones() {
-                let best = &mut found[at[i] as usize];
-                if *best == NO_ROW
-                    || crate::index::by_pick(table, &j.pick, rows[i], *best) == Ordering::Less
-                {
-                    *best = rows[i];
-                }
-            }
-            found
+            self.first_of(j)
         };
         self.slots.push((j.table, Cow::Owned(found)));
         if j.required {
@@ -642,7 +568,7 @@ impl<'f, 'a> Frame<'f, 'a> {
         }
     }
     /// Only for frames that hold no borrowed dates.
-    fn keep(&mut self, at: &[u32]) {
+    pub(crate) fn keep(&mut self, at: &[u32]) {
         for (_, r) in &mut self.slots {
             *r = Cow::Owned(at.iter().map(|&i| r[i as usize]).collect());
         }
@@ -674,18 +600,43 @@ fn compare_columns(a: &Vector, op: Op, b: &Vector) -> Bits {
     Bits::from_fn(n, |i| match (a.blank_at(i), b.blank_at(i)) {
         (true, true) => op == Op::Eq,
         (true, false) | (false, true) => op == Op::Ne,
-        _ => ok(match (a, b) {
-            (Vector::Num(a), Vector::Num(b)) => num_key(a[i]).partial_cmp(&num_key(b[i])).unwrap(),
-            (Vector::Text(a), Vector::Text(b)) => {
-                fold(a[i].as_deref().unwrap()).cmp(&fold(b[i].as_deref().unwrap()))
-            }
-            (Vector::Day(a), Vector::Day(b)) => a[i].cmp(&b[i]),
-            (Vector::Time(a), Vector::Time(b)) => a[i].cmp(&b[i]),
-            _ => unreachable!("sides of one type"),
-        }),
+        _ => ok(a.cmp_with(i, b, i)),
     })
 }
-fn fold_rows<'a>(
+/// A sum with what rounding lost kept beside it, so that the order of the rows and running sums taken from
+/// each other give the same number.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Total(f64, f64);
+impl Total {
+    pub fn add(&mut self, x: f64) {
+        *self = self.plus(Total(x, 0.0));
+    }
+    fn plus(self, o: Total) -> Total {
+        let s = self.0 + o.0;
+        if !s.is_finite() {
+            return Total(s, 0.0);
+        }
+        let b = s - self.0;
+        let lost = (self.0 - (s - b)) + (o.0 - b) + self.1 + o.1;
+        let hi = s + lost;
+        Total(hi, lost - (hi - s))
+    }
+    pub fn less(self, o: Total) -> Total {
+        self.plus(Total(-o.0, -o.1))
+    }
+    pub fn finite(self) -> bool {
+        self.0.is_finite()
+    }
+    /// The sum or the average of `count` values; blank for none.
+    pub fn fold(self, count: u32, f: AggFunc) -> f64 {
+        match (count, f) {
+            (0, _) => f64::NAN,
+            (_, AggFunc::Sum) => self.0,
+            (c, _) => self.0 / c as f64,
+        }
+    }
+}
+pub(crate) fn fold_rows<'a>(
     f: AggFunc,
     of: &Vector<'a>,
     at: &[u32],
@@ -717,24 +668,17 @@ fn fold_rows<'a>(
             let Vector::Num(x) = of else {
                 unreachable!("sums are over numbers")
             };
-            let mut s = vec![0f64; n];
+            let mut s = vec![Total::default(); n];
             let mut c = vec![0u32; n];
             for &i in at {
                 let v = x[i as usize];
                 if !v.is_nan() {
                     let g = group(i) as usize;
-                    s[g] += v;
+                    s[g].add(v);
                     c[g] += 1;
                 }
             }
-            for g in 0..n {
-                s[g] = match (c[g], f) {
-                    (0, _) => f64::NAN,
-                    (_, AggFunc::Sum) => s[g],
-                    (c, _) => s[g] / c as f64,
-                };
-            }
-            Vector::Num(s)
+            Vector::Num((0..n).map(|g| s[g].fold(c[g], f)).collect())
         }
         AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => {
             let mut best = vec![NO_ROW; n];

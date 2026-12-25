@@ -245,6 +245,8 @@ struct Gen<'d> {
     db: &'d Database,
     dialect: Dialect,
     joins_made: usize,
+    /// More rows matched by conditions alone.
+    held: bool,
 }
 #[derive(Clone)]
 struct Scope {
@@ -528,10 +530,10 @@ impl Gen<'_> {
             Some(l) if !self.r.one_in(4) => Some((**l).clone()),
             _ => None,
         };
-        let (scope, over) = match group {
-            Some(l) => (l, None),
+        let (scope, over, held) = match group {
+            Some(l) => (l, None, Pred::True),
             None => {
-                let (mut over, inner) = self.over(s);
+                let (mut over, inner, held) = self.over(s);
                 let ordered = matches!(f, AggFunc::First | AggFunc::Last)
                     || f == AggFunc::JoinText && self.dialect != Dialect::MySql57;
                 if ordered && self.r.one_in(2) {
@@ -541,7 +543,7 @@ impl Gen<'_> {
                         over.order_by.push((by, self.r.one_in(2)));
                     }
                 }
-                (inner, Some(Box::new(over)))
+                (inner, Some(Box::new(over)), held)
             }
         };
         let of = if f == AggFunc::Count && self.r.one_in(2) {
@@ -553,6 +555,10 @@ impl Gen<'_> {
             self.pred(&scope, 1)
         } else {
             Pred::True
+        };
+        let filter = match (held, filter) {
+            (Pred::True, p) | (p, Pred::True) => p,
+            (a, b) => Pred::All(vec![a, b]),
         };
         Expr::Agg {
             f,
@@ -587,7 +593,12 @@ impl Gen<'_> {
         let table = self.r.below(self.db.tables.len());
         self.joins_made += 1;
         let alias = format!("j{}", self.joins_made);
-        let on = self.on(table, s);
+        // Now and then the last row before a day.
+        let (on, held) = match self.r.below(8) {
+            0 | 1 if self.held => (vec![], self.so_far(&alias, table, s, false)),
+            2 => (self.on(table, s), self.so_far(&alias, table, s, false)),
+            _ => (self.on(table, s), Pred::True),
+        };
         let own = Scope {
             aliases: vec![(alias.clone(), table)],
             keys: vec![],
@@ -599,6 +610,10 @@ impl Gen<'_> {
             0 | 1 => self.pred(&own, 1),
             2 if self.r.one_in(2) => self.pred(&s.clone(), 1),
             _ => Pred::True,
+        };
+        let filter = match held {
+            Pred::True => filter,
+            held => held,
         };
         let cols = &self.db.tables[table].columns;
         Join {
@@ -612,9 +627,115 @@ impl Gen<'_> {
             required: self.r.one_in(4),
         }
     }
-    fn over(&mut self, s: &Scope) -> (Over, Scope) {
+    /// Rows matched by conditions alone: the same person, the same month, up to a day, since the last one.
+    fn so_far(&mut self, alias: &str, t: usize, s: &Scope, deep: bool) -> Pred {
+        let own = |c: &str| Expr::Col {
+            alias: alias.into(),
+            column: c.into(),
+        };
+        let cmp = |r: &mut Rng, left: Expr, op: Op, right: Expr| {
+            let back = match op {
+                Op::Lt => Op::Gt,
+                Op::Le => Op::Ge,
+                Op::Gt => Op::Lt,
+                Op::Ge => Op::Le,
+                op => op,
+            };
+            let (left, op, right) = if r.one_in(3) {
+                (right, back, left)
+            } else {
+                (left, op, right)
+            };
+            Pred::Cmp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            }
+        };
+        let mut all = vec![];
+        for _ in 0..self.r.below(3) {
+            let c = self.r.pick(&self.db.tables[t].columns).clone();
+            // The column of the same name, when the row outside has it.
+            let there = s.aliases.first().filter(|(_, t)| {
+                let columns = &self.db.tables[*t].columns;
+                columns.iter().any(|x| x.name == c.name)
+            });
+            let other = match there {
+                Some((a, _)) if !self.r.one_in(4) => Expr::Col {
+                    alias: a.clone(),
+                    column: c.name.clone(),
+                },
+                _ => match c.kind {
+                    Kind::Text => self.leaf(s, Want::Text),
+                    Kind::Date | Kind::DateTime => self.leaf(s, Want::Date),
+                    _ => self.leaf(s, Want::Num),
+                },
+            };
+            all.push(cmp(&mut self.r, own(&c.name), Op::Eq, other));
+        }
+        let days = self.db.tables[t].columns.iter().any(|c| c.name == "on day");
+        let day = if days && self.r.one_in(2) {
+            own("on day")
+        } else {
+            own("made")
+        };
+        let until = self.leaf(s, Want::Date);
+        for f in [Func::Year, Func::Month] {
+            if self.r.one_in(3) {
+                let (a, b) = (call(f, vec![day.clone()]), call(f, vec![until.clone()]));
+                all.push(cmp(&mut self.r, a, Op::Eq, b));
+            }
+        }
+        if !self.r.one_in(6) {
+            let op = *self.r.pick(&[Op::Le, Op::Le, Op::Lt]);
+            all.push(cmp(&mut self.r, day.clone(), op, until.clone()));
+        }
+        let op = *self.r.pick(&[Op::Gt, Op::Ge]);
+        match self.r.below(8) {
+            0 | 1 => {
+                let n = int(-(self.r.below(9) as i64));
+                let from = call(Func::AddDays, vec![until, n]);
+                all.push(cmp(&mut self.r, day, op, from));
+            }
+            2 if deep && s.lines.is_none() => {
+                let u = self.r.below(self.db.tables.len());
+                let filter = self.so_far("child", u, s, false);
+                let last = Expr::Agg {
+                    f: AggFunc::Max,
+                    of: Box::new(Expr::Col {
+                        alias: "child".into(),
+                        column: "made".into(),
+                    }),
+                    filter,
+                    over: Some(Box::new(Over {
+                        table: self.db.tables[u].name.clone(),
+                        on: vec![],
+                        joins: vec![],
+                        order_by: vec![],
+                    })),
+                };
+                all.push(cmp(&mut self.r, day, op, last));
+            }
+            3 => {
+                let mut inner = s.clone();
+                inner.lines = None;
+                inner.aliases.push((alias.into(), t));
+                all.push(self.pred(&inner, 0));
+            }
+            _ => {}
+        }
+        for i in (1..all.len()).rev() {
+            all.swap(i, self.r.below(i + 1));
+        }
+        Pred::All(all)
+    }
+    fn over(&mut self, s: &Scope) -> (Over, Scope, Pred) {
         let table = self.r.below(self.db.tables.len());
-        let on = self.on(table, s);
+        let (on, held) = match self.r.below(if self.held { 3 } else { 10 }) {
+            0 | 1 => (vec![], self.so_far("child", table, s, true)),
+            2 => (self.on(table, s), self.so_far("child", table, s, true)),
+            _ => (self.on(table, s), Pred::True),
+        };
         let mut own = Scope {
             aliases: vec![("child".into(), table)],
             keys: vec![],
@@ -639,6 +760,7 @@ impl Gen<'_> {
                 order_by: vec![],
             },
             own,
+            held,
         )
     }
     fn pred(&mut self, s: &Scope, depth: usize) -> Pred {
@@ -649,8 +771,12 @@ impl Gen<'_> {
                 1 => Pred::Any((0..2).map(|_| self.pred(s, d)).collect()),
                 2 => Pred::Not(Box::new(self.pred(s, d))),
                 _ => {
-                    let (o, inner) = self.over(s);
-                    Pred::Exists(Box::new(o), Box::new(self.pred(&inner, 0)))
+                    let (o, inner, held) = self.over(s);
+                    let filter = match held {
+                        Pred::True => self.pred(&inner, 0),
+                        held => held,
+                    };
+                    Pred::Exists(Box::new(o), Box::new(filter))
                 }
             };
         }
@@ -713,7 +839,7 @@ impl Gen<'_> {
             alias: "row".into(),
             column: column.into(),
         };
-        let day = if self.r.one_in(8) {
+        let day = if self.r.one_in(if self.held { 2 } else { 8 }) {
             None
         } else {
             let date = match self.r.below(10) {
@@ -810,6 +936,7 @@ pub fn random_case(ctx: &Ctx, dialect: Dialect, seed: u64) -> Result<Case, Strin
         db: ctx.db,
         dialect,
         joins_made: 0,
+        held: seed / 1000 % 2 == 1,
     };
     let (rule, fields) = g.rule();
     let r = &mut g.r;
@@ -839,16 +966,23 @@ pub fn random_case(ctx: &Ctx, dialect: Dialect, seed: u64) -> Result<Case, Strin
         .map(|t| t.ty)
         .collect();
     let q = sql::select_with(ctx, &rule, &fields, dialect, &opts)?;
-    let want = ctx.rows(
-        &rule,
-        &exprs,
-        period,
-        &eval::Opts {
-            weekly_off: opts.weekly_off.clone(),
-            holidays: opts.holidays.clone(),
-            dates: None,
-        },
-    )?;
+    let days = eval::Opts {
+        weekly_off: opts.weekly_off.clone(),
+        holidays: opts.holidays.clone(),
+        dates: None,
+    };
+    let want = ctx.rows(&rule, &exprs, period, &days)?;
+    // However many pairs are held at a time, the answer is the same to the letter.
+    for pairs_at_once in [0, 7] {
+        let mut other = Ctx::new(ctx.db);
+        other.pairs_at_once = pairs_at_once;
+        let got = other.rows(&rule, &exprs, period, &days)?;
+        assert_eq!(
+            format!("{want:?}"),
+            format!("{got:?}"),
+            "{pairs_at_once} pairs at once, seed {seed}: {rule:?} {exprs:?}"
+        );
+    }
     Ok(Case {
         rule,
         fields,

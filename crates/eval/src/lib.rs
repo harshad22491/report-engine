@@ -10,6 +10,7 @@
 //! A searcher that has the rows already starts from `ctx.row_set_of(&rule, row_ids, dates)`.
 pub mod frame;
 pub mod index;
+mod pairs;
 pub mod semantics;
 pub mod typed;
 
@@ -116,6 +117,8 @@ type LookupKey = (usize, Vec<(usize, Ty)>, String);
 /// A database with the indexes built so far. Cheap to make, safe to share between threads.
 pub struct Ctx<'a> {
     pub db: &'a Database,
+    /// How many pairs of rows a fold or a lookup may hold at a time. The answers do not depend on it.
+    pub pairs_at_once: usize,
     indexes: Mutex<HashMap<(usize, Vec<(usize, Ty)>), Arc<Index>>>,
     lookups: Mutex<HashMap<LookupKey, Arc<Index>>>,
 }
@@ -123,6 +126,7 @@ impl<'a> Ctx<'a> {
     pub fn new(db: &'a Database) -> Self {
         Ctx {
             db,
+            pairs_at_once: 1 << 18,
             indexes: Mutex::default(),
             lookups: Mutex::default(),
         }
