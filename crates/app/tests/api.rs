@@ -206,6 +206,7 @@ async fn signing_in_and_roles() {
         ),
         ("/api/setup/info", json!({})),
         ("/api/setup/start", json!({})),
+        ("/api/setup/quiet", json!({"from": "", "to": ""})),
         ("/api/setup/remove", json!({"name": "a.xlsx"})),
         (
             "/api/setup/database",
@@ -630,22 +631,6 @@ async fn hours_to_leave_the_server_alone() {
     let to = json!({"from": "09:00", "to": "12:00"});
     let info = c.ok("/api/setup/quiet", to.clone()).await;
     assert_eq!(info["quiet"]["from"], "09:00:00", "{info}");
-    c.ok(
-        "/api/people/add",
-        json!({"name": "Binu", "password": "a long password"}),
-    )
-    .await;
-    c.ok(
-        "/api/login",
-        json!({"name": "Binu", "password": "a long password"}),
-    )
-    .await;
-    assert_eq!(c.ask("/api/setup/quiet", to).await.0, 403);
-    c.ok(
-        "/api/login",
-        json!({"name": "Asha", "password": "correct horse"}),
-    )
-    .await;
     let info = c
         .ok("/api/setup/quiet", json!({"from": "", "to": ""}))
         .await;
